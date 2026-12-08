@@ -1,0 +1,9 @@
+target/
+data/
+.env
+apps/gui/node_modules/
+apps/gui/dist/
+.DS_Store
+*.db
+*.db-wal
+*.db-shm

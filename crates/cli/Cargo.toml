@@ -1,0 +1,18 @@
+[package]
+name = "vuln-radar-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "vuln-radar"
+path = "src/main.rs"
+
+[dependencies]
+vuln_radar_core = { path = "../core" }
+anyhow.workspace = true
+chrono.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true

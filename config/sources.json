@@ -1,0 +1,78 @@
+{
+  "sources": [
+    {
+      "id": "cisa_kev",
+      "name": "CISA KEV（已知在野利用漏洞目录）",
+      "kind": "cisa_kev",
+      "tier": "T1",
+      "enabled": true,
+      "config": {
+        "urls": [
+          "https://raw.githubusercontent.com/cisagov/kev-data/main/known_exploited_vulnerabilities.json",
+          "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
+        ],
+        "max_items": 200
+      }
+    },
+    {
+      "id": "ghsa",
+      "name": "GitHub Security Advisories（开源生态安全公告）",
+      "kind": "ghsa",
+      "tier": "T1",
+      "enabled": true,
+      "config": {
+        "severities": ["critical", "high"],
+        "per_page": 30
+      }
+    },
+    {
+      "id": "redhat_cve",
+      "name": "Red Hat Security Data（企业 Linux 高危 CVE）",
+      "kind": "redhat_cve",
+      "tier": "T1",
+      "enabled": true,
+      "config": {
+        "severities": ["critical", "important"],
+        "per_page": 50,
+        "lookback_days": 7
+      }
+    },
+    {
+      "id": "nvd_cve",
+      "name": "NIST NVD CVE 2.0（国家漏洞数据库）",
+      "kind": "nvd_cve",
+      "tier": "T1",
+      "enabled": true,
+      "config": {
+        "severities": ["CRITICAL", "HIGH"],
+        "results_per_page": 40,
+        "lookback_days": 7
+      }
+    },
+    {
+      "id": "rss_example",
+      "name": "通用安全公告 RSS 示例（按需启用）",
+      "kind": "rss",
+      "tier": "T2",
+      "enabled": false,
+      "config": {
+        "url": "https://msrc.microsoft.com/update-guide/rss",
+        "utc_offset": "+00:00",
+        "high_risk_only": true
+      }
+    },
+    {
+      "id": "avd_external",
+      "name": "阿里云 AVD 高危漏洞（外部授权导入/内部镜像）",
+      "kind": "external",
+      "tier": "T1_5",
+      "enabled": false,
+      "config": {
+        "notes": "https://avd.aliyun.com/high-risk/list 存在阿里云 WAF 反爬质询(Punish-Type: sigchl)，不直接做网页绕过抓取；请使用合规导出文件通过 `vuln-radar ingest --source avd_external --file <path>` 推入，或填入内部授权 JSON 接口 url。",
+        "file": "data/avd_export.jsonl",
+        "utc_offset": "+08:00",
+        "curated_focus": true
+      }
+    }
+  ]
+}
