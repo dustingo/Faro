@@ -28,29 +28,44 @@ impl Adapter for CliAdapter {
         source: &'a SourceSpec,
     ) -> BoxFuture<'a, Result<Vec<RawObservation>>> {
         Box::pin(async move {
-            let cp: CliTaskParams = serde_json::from_value(source.params.clone()).unwrap_or_default();
+            let cp: CliTaskParams =
+                serde_json::from_value(source.params.clone()).unwrap_or_default();
             let mut out = Vec::new();
 
             for (idx, step) in cp.steps.iter().enumerate() {
                 let tool_id = step.tool_id.trim();
-                if tool_id.is_empty() {
-                    continue;
-                }
-                let Some(tool) = ctx.db.get_tool(tool_id)? else {
-                    out.push(RawObservation::new(
-                        format!("step_{idx}"),
-                        "cli",
-                        json!({
-                            "step": idx,
-                            "tool_id": tool_id,
-                            "status": "failed",
-                            "error": "工具不存在或已删除",
-                            // Same convention as every other adapter, so the
-                            // default rule catches it without extra config.
-                            "failed": 1.0,
-                        }),
-                    ));
-                    continue;
+                let registered = ctx.db.get_tool(tool_id)?;
+                let tool = match registered {
+                    Some(tool)
+                        if tool.exclusive && !ctx.tool_ids.iter().any(|id| id == tool_id) =>
+                    {
+                        Err("独占工具未绑定到此 Bot")
+                    }
+                    Some(tool) => Ok(tool),
+                    None if tool_id.is_empty() => Err("该步骤未选择工具"),
+                    None => Err("工具不存在或已删除"),
+                };
+                let tool = match tool {
+                    Ok(tool) => tool,
+                    Err(error) => {
+                        out.push(RawObservation::new(
+                            format!("step_{idx}"),
+                            "cli",
+                            json!({
+                                "step": idx,
+                                "tool_id": tool_id,
+                                "status": "failed",
+                                "error": error,
+                                // Same convention as every other adapter, so the
+                                // default rule catches it without extra config.
+                                "failed": 1.0,
+                            }),
+                        ));
+                        if cp.stop_on_failure {
+                            break;
+                        }
+                        continue;
+                    }
                 };
 
                 let inv = invoke_tool(
@@ -59,10 +74,11 @@ impl Adapter for CliAdapter {
                     ctx.run_dir,
                     step.timeout_seconds,
                     step.accept_nonzero,
-                    cp.max_output_chars.max(500),
+                    cp.max_output_chars,
                 )
                 .await;
 
+                let failed = !inv.ok();
                 out.push(RawObservation::new(
                     format!("{}#{}", tool_id, idx),
                     "cli",
@@ -78,9 +94,12 @@ impl Adapter for CliAdapter {
                         "truncated": inv.truncated,
                         "error": inv.error,
                         // Numeric view so predicates can threshold on it.
-                        "failed": if inv.ok() { 0.0 } else { 1.0 },
+                        "failed": if failed { 1.0 } else { 0.0 },
                     }),
                 ));
+                if failed && cp.stop_on_failure {
+                    break;
+                }
             }
 
             if out.is_empty() {

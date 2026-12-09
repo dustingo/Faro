@@ -96,6 +96,7 @@ export function botTypeIconName(botType: string): IconName {
 
 export function botTypeLabel(botType: string): string {
   switch (botType) {
+    case "vuln_radar":
     case "faro":
     case "radar":
     case "sentinel":
@@ -107,8 +108,12 @@ export function botTypeLabel(botType: string): string {
       return "接口站点巡检";
     case "ai_brief":
       return "AI 定时简报";
+    case "cli_task":
+      return "CLI 工具编排";
+    case "agent_task":
+      return "Agent 推理任务";
     case "custom":
-      return "待配置";
+      return "自定义";
     default:
       return botType;
   }

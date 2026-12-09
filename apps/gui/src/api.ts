@@ -465,6 +465,16 @@ export const ADAPTER_CATALOG: Array<{ id: string; label: string; hint: string }>
   { id: "test", label: "自检源", hint: "固定样本，用于验证规则" },
 ];
 
+/** What the `agent` adapter would launch on this machine. */
+export interface AgentRuntimeInfo {
+  python: string | null;
+  sdk: boolean;
+  cli: string | null;
+  bridge_script: string;
+  summary: string;
+  available: boolean;
+}
+
 export function emptySpec(): BotSpec {
   return {
     sources: [],
@@ -575,7 +585,10 @@ function buildPreviewFallback(): WorkspaceBootstrapPayload {
     webhook_generic: "",
   };
   const bots: BotRecord[] = [
-    { id: "vuln_daily_radar", name: "高危漏洞雷达", description: "内置安全能力 Bot：聚合过去 24H 多源高危漏洞与外部 AVD 导入", bot_type: "faro", spec: emptySpec(), enabled: true, config: baseCfg, created_at: "2026-12-08T09:00:00+08:00", updated_at: "2026-12-08T09:00:00+08:00", last_run_at: "2026-12-08T09:00:16+08:00", last_status: "ok", last_focus_count: 1, last_secondary_count: 0, last_error: null },
+    { id: "vuln_daily_radar", name: "高危漏洞雷达", description: "内置安全能力 Bot：聚合过去 24H 多源高危漏洞与外部 AVD 导入", bot_type: "faro", spec: {
+      ...emptySpec(), sources: [{ id: "legacy", adapter: "legacy", target: "vuln_radar", enabled: true,
+        every_seconds: 3600, window_seconds: 86400, auth_ref: "", params: baseCfg.params }],
+    }, enabled: true, config: baseCfg, created_at: "2026-12-08T09:00:00+08:00", updated_at: "2026-12-08T09:00:00+08:00", last_run_at: "2026-12-08T09:00:16+08:00", last_status: "ok", last_focus_count: 1, last_secondary_count: 0, last_error: null },
   ];
   const schedules: ScheduleRecord[] = [
     { id: "morning_0900", name: "每日 09:00 定时巡检", enabled: true, hour: 9, minute: 0, weekdays: [1, 2, 3, 4, 5, 6, 7], bot_ids: ["vuln_daily_radar"], last_run_date: "2026-12-08", last_run_at: "2026-12-08T09:00:02+08:00", last_status: "ok", next_run_at: "2026-12-09T09:00:00+08:00", created_at: "2026-12-08T09:00:00+08:00", updated_at: "2026-12-08T09:00:00+08:00" },
@@ -954,6 +967,20 @@ export const api = {
   listTools: async (): Promise<ToolRecord[]> => {
     if (!isTauriRuntime()) return structuredClone(getPreviewStore().tools);
     return invoke<ToolRecord[]>("list_tools");
+  },
+  /** What the `agent` adapter would launch on this machine. */
+  detectAgentRuntime: async (): Promise<AgentRuntimeInfo> => {
+    if (!isTauriRuntime()) {
+      return {
+        python: "python3",
+        sdk: false,
+        cli: null,
+        bridge_script: "(预览模式)",
+        summary: "预览模式不会真实运行 Agent",
+        available: true,
+      };
+    }
+    return invoke<AgentRuntimeInfo>("detect_agent_runtime");
   },
   upsertTool: async (tool: ToolRecord): Promise<ToolRecord[]> => {
     if (!isTauriRuntime()) {

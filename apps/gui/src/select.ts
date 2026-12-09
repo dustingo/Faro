@@ -45,6 +45,8 @@ export function enhanceSelect(select: HTMLSelectElement): void {
   select.parentNode?.insertBefore(wrap, select);
   wrap.appendChild(select);
   select.classList.add("dd-native");
+  select.tabIndex = -1;
+  select.setAttribute("aria-hidden", "true");
 
   const trigger = document.createElement("button");
   trigger.type = "button";
@@ -67,6 +69,8 @@ export function enhanceSelect(select: HTMLSelectElement): void {
   const refresh = () => {
     text.textContent = currentLabel(select);
     trigger.title = text.textContent;
+    const label = select.getAttribute("aria-label") ?? select.labels?.[0]?.textContent?.trim();
+    if (label) trigger.setAttribute("aria-label", `${label}：${text.textContent}`);
   };
 
   const optionEls = (): HTMLButtonElement[] =>
@@ -83,13 +87,17 @@ export function enhanceSelect(select: HTMLSelectElement): void {
   };
 
   const onDocDown = (ev: MouseEvent) => {
-    if (wrap.contains(ev.target as Node)) return;
+    const target = ev.target as Node;
+    if (wrap.contains(target) || menu?.contains(target)) return;
     close(false);
   };
 
   const onDocKey = (ev: KeyboardEvent) => {
     if (!menu) return;
     switch (ev.key) {
+      case "Tab":
+        close(false);
+        break;
       case "Escape":
         ev.preventDefault();
         close(true);
@@ -117,7 +125,9 @@ export function enhanceSelect(select: HTMLSelectElement): void {
     }
   };
 
-  const onViewportChange = () => close(false);
+  const onViewportChange = (ev: Event) => {
+    if (ev.target !== menu) close(false);
+  };
 
   function close(restoreFocus: boolean): void {
     if (!menu) return;
@@ -186,9 +196,10 @@ export function enhanceSelect(select: HTMLSelectElement): void {
           item.type = "button";
           item.className = "dd-option";
           item.setAttribute("role", "option");
+          item.tabIndex = -1;
           item.dataset.value = opt.value;
           item.textContent = labelFor(opt);
-          item.disabled = opt.disabled;
+          item.disabled = opt.disabled || Boolean(opt.closest("optgroup")?.disabled);
           const selected = opt.value === select.value;
           item.setAttribute("aria-selected", String(selected));
           if (selected) item.classList.add("selected");
@@ -237,10 +248,9 @@ export function enhanceSelect(select: HTMLSelectElement): void {
 
   trigger.addEventListener("click", () => (menu ? close(true) : open()));
   trigger.addEventListener("keydown", (ev) => {
-    if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
+    if (!menu && (ev.key === "ArrowDown" || ev.key === "ArrowUp")) {
       ev.preventDefault();
-      if (menu) highlight(activeIndex + (ev.key === "ArrowDown" ? 1 : -1));
-      else open();
+      open();
     }
   });
 

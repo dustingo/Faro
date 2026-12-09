@@ -79,7 +79,7 @@ pub async fn dispatch_bot_run(
 
     // Migration bridge: these still run through the pre-unification pipeline
     // until their collectors are ported to first-class adapters.
-    let is_legacy = spec.sources.iter().any(|s| s.adapter == "legacy");
+    let is_legacy = spec.sources.iter().any(|s| s.enabled && s.adapter == "legacy");
     if is_legacy {
         return match bot.bot_type.as_str() {
             "vuln_radar" | "radar" | "sentinel" => {

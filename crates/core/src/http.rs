@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, CONTENT_TYPE, USER_AGENT};
-use reqwest::{redirect::Policy, Client, Proxy};
+use reqwest::{redirect::Policy, Client, Proxy, Response};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use thiserror::Error;
@@ -147,6 +147,23 @@ impl HttpClient {
     }
 
     pub async fn get_text(&self, raw_url: &str, extra_headers: &[(&str, &str)]) -> Result<String> {
+        let resp = self.get_response(raw_url, extra_headers, None).await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let url = resp.url().clone();
+            let body = self.read_text(resp).await.unwrap_or_default();
+            let preview: String = body.chars().take(240).collect();
+            return Err(anyhow!("HTTP {} from {}: {}", status.as_u16(), url, preview));
+        }
+        self.read_text(resp).await
+    }
+
+    pub(crate) async fn get_response(
+        &self,
+        raw_url: &str,
+        extra_headers: &[(&str, &str)],
+        timeout_seconds: Option<u64>,
+    ) -> Result<Response> {
         let mut current_url = raw_url.to_string();
         let mut headers = HeaderMap::new();
         headers.insert(USER_AGENT, HeaderValue::from_static(DEFAULT_USER_AGENT));
@@ -167,7 +184,7 @@ impl HttpClient {
                 .client
                 .get(&current_url)
                 .headers(headers.clone())
-                .timeout(self.timeout)
+                .timeout(timeout_seconds.map_or(self.timeout, |secs| Duration::from_secs(secs.max(1))))
                 .send()
                 .await
                 .with_context(|| format!("request failed for {current_url}"))?;
@@ -183,18 +200,20 @@ impl HttpClient {
                 current_url = base.join(loc)?.to_string();
                 continue;
             }
-            if !status.is_success() {
-                let body = resp.text().await.unwrap_or_default();
-                let preview: String = body.chars().take(240).collect();
-                return Err(anyhow!("HTTP {} from {}: {}", status.as_u16(), current_url, preview));
-            }
-            let bytes = resp.bytes().await?;
-            if bytes.len() > self.max_bytes {
-                return Err(HttpGuardError::ResponseTooLarge(self.max_bytes).into());
-            }
-            return Ok(String::from_utf8_lossy(&bytes).into_owned());
+            return Ok(resp);
         }
         Err(anyhow!("too many redirects for {raw_url}"))
+    }
+
+    pub(crate) async fn read_text(&self, mut resp: Response) -> Result<String> {
+        let mut bytes = Vec::new();
+        while let Some(chunk) = resp.chunk().await? {
+            if chunk.len() > self.max_bytes - bytes.len() {
+                return Err(HttpGuardError::ResponseTooLarge(self.max_bytes).into());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 
     pub async fn get_json<T: DeserializeOwned>(&self, raw_url: &str, extra_headers: &[(&str, &str)]) -> Result<T> {

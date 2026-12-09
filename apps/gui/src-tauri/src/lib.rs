@@ -115,13 +115,23 @@ fn slugify_id(raw_id: &str, name: &str, prefix: &str) -> String {
     format!("{prefix}_{ts}")
 }
 
+fn workspace_bots(db: &Database) -> Result<Vec<BotRecord>, String> {
+    let mut bots = db.list_bots().map_err(|err| err.to_string())?;
+    for bot in &mut bots {
+        if bot.spec.is_none() {
+            bot.spec = Some(bot.effective_spec());
+        }
+    }
+    Ok(bots)
+}
+
 #[tauri::command]
 async fn bootstrap_workspace(
     state: State<'_, AppState>,
 ) -> Result<WorkspaceBootstrapPayload, String> {
     let db = Database::open(&state.paths.db_path).map_err(|e| e.to_string())?;
     ensure_initialized(&db, &state.paths).map_err(|e| e.to_string())?;
-    let bots = db.list_bots().map_err(|e| e.to_string())?;
+    let bots = workspace_bots(&db)?;
     let schedules = list_schedules_with_next(&db).map_err(|e| e.to_string())?;
     let sources = db.list_sources(false).map_err(|e| e.to_string())?;
     let tools = db.list_tools().map_err(|e| e.to_string())?;
@@ -179,7 +189,7 @@ async fn create_bot(
             &now_iso,
         )
         .map_err(|e| e.to_string())?;
-    let bots = db.list_bots().map_err(|e| e.to_string())?;
+    let bots = workspace_bots(&db)?;
     Ok(BotMutatedPayload { bot, bots })
 }
 
@@ -208,7 +218,7 @@ async fn update_bot(
             &now_iso,
         )
         .map_err(|e| e.to_string())?;
-    let bots = db.list_bots().map_err(|e| e.to_string())?;
+    let bots = workspace_bots(&db)?;
     state.scheduler.wake();
     Ok(BotMutatedPayload { bot, bots })
 }
@@ -222,7 +232,7 @@ async fn delete_bot(
     let now_iso = format_beijing_sec(beijing_now());
     db.delete_bot(&bot_id, &now_iso)
         .map_err(|e| e.to_string())?;
-    let bots = db.list_bots().map_err(|e| e.to_string())?;
+    let bots = workspace_bots(&db)?;
     let schedules = list_schedules_with_next(&db).map_err(|e| e.to_string())?;
     state.scheduler.wake();
     Ok(BotDeletedPayload { bots, schedules })
@@ -268,7 +278,7 @@ async fn run_bot_now(
     state.scheduler.release_bot(&bot_id);
 
     let run = res.map_err(|e| e.to_string())?;
-    let bots = db.list_bots().map_err(|e| e.to_string())?;
+    let bots = workspace_bots(&db)?;
     let status = db.status_summary().map_err(|e| e.to_string())?;
     let scheduler = current_scheduler_state(&db, state.scheduler.is_running())
         .map_err(|e| e.to_string())?;
@@ -303,7 +313,7 @@ async fn delete_bot_run(
         .map_err(|e| e.to_string())?;
     let runs = db.list_bot_runs(&bot_id, 25).map_err(|e| e.to_string())?;
     let latest_run = runs.first().cloned();
-    let bots = db.list_bots().map_err(|e| e.to_string())?;
+    let bots = workspace_bots(&db)?;
     Ok(BotRunsMutatedPayload {
         runs,
         latest_run,
@@ -319,7 +329,7 @@ async fn clear_bot_runs(
     let db = Database::open(&state.paths.db_path).map_err(|e| e.to_string())?;
     db.clear_bot_runs(&bot_id).map_err(|e| e.to_string())?;
     let runs = Vec::new();
-    let bots = db.list_bots().map_err(|e| e.to_string())?;
+    let bots = workspace_bots(&db)?;
     Ok(BotRunsMutatedPayload {
         runs,
         latest_run: None,
@@ -416,7 +426,7 @@ async fn execute_schedule_now(
     )
     .await
     .map_err(|e| e.to_string())?;
-    let bots = db.list_bots().map_err(|e| e.to_string())?;
+    let bots = workspace_bots(&db)?;
     let schedules = list_schedules_with_next(&db).map_err(|e| e.to_string())?;
     let status = db.status_summary().map_err(|e| e.to_string())?;
     let scheduler = current_scheduler_state(&db, state.scheduler.is_running())
@@ -527,6 +537,79 @@ async fn list_tools(state: State<'_, AppState>) -> Result<Vec<ToolRecord>, Strin
     db.list_tools().map_err(|e| e.to_string())
 }
 
+/// What the `agent` adapter would actually launch on this machine.
+///
+/// The adapter shells out to a bridge script that prefers the Python
+/// `claude-agent-sdk` and falls back to the `claude` CLI. Which of those exist
+/// is machine-specific, so the editor asks rather than guessing — "Agent" is
+/// not a vendor picker, it is "whatever this box has".
+#[derive(serde::Serialize)]
+struct AgentRuntimeInfo {
+    python: Option<String>,
+    sdk: bool,
+    cli: Option<String>,
+    bridge_script: String,
+    /// Human-readable summary of what will be used, or what is missing.
+    summary: String,
+    available: bool,
+}
+
+#[tauri::command]
+async fn detect_agent_runtime(state: State<'_, AppState>) -> Result<AgentRuntimeInfo, String> {
+    use std::process::Command;
+
+    let which = |bin: &str| -> Option<String> {
+        let out = Command::new("sh")
+            .arg("-c")
+            .arg(format!("command -v {bin}"))
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        (!path.is_empty()).then_some(path)
+    };
+
+    let python = which("python3");
+    // The SDK is imported by the bridge, so ask that same interpreter.
+    let sdk = python
+        .as_ref()
+        .map(|py| {
+            Command::new(py)
+                .args(["-c", "import claude_agent_sdk"])
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        })
+        .unwrap_or(false);
+    let cli = which("claude");
+
+    let bridge = faro_core::bots::agent_task::resolve_bridge_script("", &state.paths);
+
+    let (summary, available) = if sdk {
+        ("通过 Python SDK（claude-agent-sdk）在进程内运行".to_string(), true)
+    } else if cli.is_some() {
+        ("通过本机 claude 命令行运行".to_string(), true)
+    } else if python.is_none() {
+        ("本机未找到 python3，Agent 数据源无法运行".to_string(), false)
+    } else {
+        (
+            "既无 claude-agent-sdk 也无 claude 命令，Agent 数据源无法运行".to_string(),
+            false,
+        )
+    };
+
+    Ok(AgentRuntimeInfo {
+        python,
+        sdk,
+        cli,
+        bridge_script: bridge.display().to_string(),
+        summary,
+        available,
+    })
+}
+
 #[tauri::command]
 async fn upsert_tool(
     state: State<'_, AppState>,
@@ -550,7 +633,7 @@ async fn delete_tool(
     db.detach_tool_from_bots(&tool_id, &now_iso)
         .map_err(|e| e.to_string())?;
     let tools = db.list_tools().map_err(|e| e.to_string())?;
-    let bots = db.list_bots().map_err(|e| e.to_string())?;
+    let bots = workspace_bots(&db)?;
     Ok(ToolDeletedPayload { tools, bots })
 }
 
@@ -703,6 +786,7 @@ pub fn run() {
             upsert_tool,
             delete_tool,
             test_tool,
+            detect_agent_runtime,
             open_reports_folder
         ])
         .run(tauri::generate_context!())

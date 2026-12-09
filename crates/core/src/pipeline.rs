@@ -222,9 +222,11 @@ pub async fn run_bot(
     opts: &BotRunOptions,
 ) -> Result<BotRunRecord> {
     let rec = crate::bots::dispatch_bot_run(db, paths, bot_id, opts).await?;
-    if let Ok(settings) = db.get_settings() {
-        if settings.max_runs_per_bot > 0 {
-            let _ = db.prune_bot_runs(bot_id, settings.max_runs_per_bot);
+    if !opts.dry_run {
+        if let Ok(settings) = db.get_settings() {
+            if settings.max_runs_per_bot > 0 {
+                let _ = db.prune_bot_runs(bot_id, settings.max_runs_per_bot);
+            }
         }
     }
     Ok(rec)

@@ -54,7 +54,7 @@ impl Adapter for BotFindingsAdapter {
                 .params
                 .get("within_seconds")
                 .and_then(|v| v.as_u64())
-                .unwrap_or(source.window_seconds.max(3600));
+                .unwrap_or(source.window_seconds.max(60));
 
             let limit = source
                 .params

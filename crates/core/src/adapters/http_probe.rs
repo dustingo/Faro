@@ -1,14 +1,11 @@
-//! `http-probe` — checks a set of URLs and reports status + latency.
-//!
-//! A worked example of what an adapter must NOT do: it records what the
-//! endpoint did, and leaves "is 1.8s too slow?" to the Bot's predicates.
+//! HTTP observations record the actual status and the result of the configured checks.
 
 use anyhow::Result;
-use serde_json::json;
+use serde_json::{json, Value};
+use std::time::Instant;
 
 use super::{Adapter, AdapterCtx, BoxFuture};
-use crate::models::{RawObservation, SourceSpec};
-use std::time::Instant;
+use crate::models::{HttpMonitorTarget, RawObservation, SourceSpec};
 
 pub struct HttpProbeAdapter;
 
@@ -27,62 +24,62 @@ impl Adapter for HttpProbeAdapter {
         source: &'a SourceSpec,
     ) -> BoxFuture<'a, Result<Vec<RawObservation>>> {
         Box::pin(async move {
-            // `targets` in params allows one source to cover many URLs;
-            // falls back to the single `target` field.
-            let mut urls: Vec<String> = source
-                .params
-                .get("targets")
-                .and_then(|v| v.as_array())
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|t| {
-                            t.as_str()
-                                .map(String::from)
-                                .or_else(|| t.get("url").and_then(|u| u.as_str()).map(String::from))
-                        })
-                        .collect()
+            let params = &source.params;
+            let targets = params.get("targets").and_then(Value::as_array);
+            let mut targets: Vec<HttpMonitorTarget> = targets
+                .into_iter()
+                .flatten()
+                .filter_map(|target| {
+                    if let Some(url) = target.as_str() {
+                        return Some(target_from_params(url, params));
+                    }
+                    let url = target.get("url")?.as_str()?;
+                    let mut fields = params.as_object().cloned().unwrap_or_default();
+                    fields.extend(target.as_object()?.clone());
+                    Some(target_from_params(url, &Value::Object(fields)))
                 })
-                .unwrap_or_default();
-            if urls.is_empty() && !source.target.trim().is_empty() {
-                urls.push(source.target.trim().to_string());
+                .filter(|target| !target.url.is_empty())
+                .collect();
+            if targets.is_empty() && !source.target.trim().is_empty() {
+                targets.push(target_from_params(&source.target, params));
+            }
+            if targets.is_empty() {
+                anyhow::bail!("http-probe 未配置任何目标 URL");
             }
 
-            let expect_status = source
-                .params
-                .get("expect_status")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(200) as i32;
-
-            let mut out = Vec::new();
-            for url in urls {
+            let timeout = params.get("timeout_seconds").and_then(Value::as_u64);
+            let mut observations = Vec::with_capacity(targets.len());
+            for target in targets {
                 let started = Instant::now();
-                // We only need to know whether it answered; the body is irrelevant.
-                let probe = ctx.http.get_text(&url, &[]).await;
-                let latency_ms = started.elapsed().as_millis() as i64;
-
-                let (ok, status_code, error) = match probe {
-                    Ok(_) => (true, Some(expect_status), None),
-                    Err(e) => {
-                        let msg = e.to_string();
-                        // Our HttpClient returns the status in the error when
-                        // the endpoint answered with a non-2xx.
-                        let code = msg
-                            .strip_prefix("HTTP ")
-                            .and_then(|rest| rest.split_whitespace().next())
-                            .and_then(|c| c.parse::<i32>().ok());
-                        (false, code, Some(msg))
-                    }
-                };
-
-                out.push(RawObservation::new(
-                    url.clone(),
+                let (status_code, error) =
+                    match ctx.http.get_response(&target.url, &[], timeout).await {
+                        Ok(response) => {
+                            let actual = response.status().as_u16();
+                            let error = if actual != target.expect_status {
+                                Some(format!("HTTP {actual}，预期 {}", target.expect_status))
+                            } else if target.keyword.is_empty() {
+                                None
+                            } else {
+                                match ctx.http.read_text(response).await {
+                                    Ok(body) if body.contains(&target.keyword) => None,
+                                    Ok(_) => Some(format!("未匹配关键字 '{}'", target.keyword)),
+                                    Err(err) => Some(err.to_string()),
+                                }
+                            };
+                            (Some(actual), error)
+                        }
+                        Err(error) => (None, Some(error.to_string())),
+                    };
+                let ok = error.is_none();
+                observations.push(RawObservation::new(
+                    &target.url,
                     "http_probe",
                     json!({
-                        "url": url,
+                        "url": target.url,
+                        "name": target.name,
                         "ok": ok,
                         "status_code": status_code,
-                        "latency_ms": latency_ms,
-                        // 0.0 = reachable, 1.0 = failed. Judged by predicate.
+                        "latency_ms": started.elapsed().as_millis() as i64,
                         "failed": if ok { 0.0 } else { 1.0 },
                         "status_ok": if ok { 0.0 } else { 1.0 },
                         "error": error,
@@ -90,11 +87,35 @@ impl Adapter for HttpProbeAdapter {
                     }),
                 ));
             }
-
-            if out.is_empty() {
-                anyhow::bail!("http-probe 未配置任何目标 URL");
-            }
-            Ok(out)
+            Ok(observations)
         })
+    }
+}
+
+fn target_from_params(url: &str, params: &Value) -> HttpMonitorTarget {
+    let url = url.trim().to_string();
+    let name = params
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    HttpMonitorTarget {
+        name: if name.is_empty() {
+            url.clone()
+        } else {
+            name.to_string()
+        },
+        url,
+        expect_status: params
+            .get("expect_status")
+            .and_then(Value::as_u64)
+            .and_then(|status| u16::try_from(status).ok())
+            .unwrap_or(200),
+        keyword: params
+            .get("keyword")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string(),
     }
 }

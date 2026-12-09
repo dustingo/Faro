@@ -24,7 +24,7 @@ use crate::models::{
     BotRecord, BotRunOutput, BotRunRecord, BotSpec, CompareOp, Finding, JudgeSpec, Observation,
     Predicate, Provenance, RouteSpec, Severity,
 };
-use crate::notifiers::deliver_markdown_for_bot;
+use crate::notifiers::deliver_markdown;
 use crate::pipeline::BotRunOptions;
 
 use crate::adapters::{self, AdapterCtx};
@@ -59,6 +59,7 @@ pub async fn observe(
 
     let ctx = AdapterCtx {
         bot_id: &bot.id,
+        tool_ids: &bot.config.tool_ids,
         run_dir: &run_dir,
         settings: &settings,
         http: &http,
@@ -72,7 +73,11 @@ pub async fn observe(
     for source in spec.sources.iter().filter(|s| s.enabled) {
         // Backoff: an upstream that keeps failing should not be hammered at the
         // same cadence as a healthy one.
-        if let Some(next) = db.source_next_attempt(&bot.id, &source.id)? {
+        if let Some(next) = if opts.dry_run {
+            None
+        } else {
+            db.source_next_attempt(&bot.id, &source.id)?
+        } {
             if next.as_str() > observed_at.as_str() {
                 errors.push((
                     source.id.clone(),
@@ -91,12 +96,26 @@ pub async fn observe(
         };
 
         match adapter.fetch(&ctx, source).await {
+            Ok(raws) if opts.dry_run => {
+                all.extend(raws.into_iter().map(|raw| Observation {
+                    id: 0,
+                    bot_id: bot.id.clone(),
+                    source_id: source.id.clone(),
+                    adapter: source.adapter.clone(),
+                    observed_at: observed_at.clone(),
+                    fingerprint: raw.fingerprint(),
+                    subject: raw.subject,
+                    kind: raw.kind,
+                    payload: raw.payload,
+                }));
+            }
             Ok(raws) => {
                 let saved =
                     db.save_observations(&bot.id, &source.id, &source.adapter, &raws, &observed_at)?;
                 all.extend(saved);
                 db.mark_source_ok(&bot.id, &source.id, &observed_at)?;
             }
+            Err(e) if opts.dry_run => errors.push((source.id.clone(), e.to_string())),
             Err(e) => {
                 let delay = db.mark_source_failed(
                     &bot.id,
@@ -328,6 +347,22 @@ pub fn judge(
     prior_lookup: &dyn Fn(&str) -> Option<Observation>,
     baseline_lookup: &dyn Fn(&str) -> Option<f64>,
 ) -> Vec<Finding> {
+    judge_with_history(
+        observations,
+        judge_spec,
+        &|current, _| prior_lookup(&current.subject).into_iter().collect(),
+        &|current, _, _| baseline_lookup(&current.subject),
+        false,
+    )
+}
+
+fn judge_with_history(
+    observations: &[Observation],
+    judge_spec: &JudgeSpec,
+    history_lookup: &dyn Fn(&Observation, usize) -> Vec<Observation>,
+    baseline_lookup: &dyn Fn(&Observation, &Predicate, Option<&Observation>) -> Option<f64>,
+    use_history_for_windows: bool,
+) -> Vec<Finding> {
     // Group by subject so aggregation windows work per-entity.
     let mut by_subject: Vec<(&str, Vec<&Observation>)> = Vec::new();
     for obs in observations {
@@ -348,20 +383,35 @@ pub fn judge(
     let mut findings = Vec::new();
     for (_subject, group) in by_subject {
         let current = *group.last().expect("group is non-empty");
-        let prior = prior_lookup(&current.subject);
-        let baseline_value = if use_baseline {
-            baseline_lookup(&current.subject)
+        let history_len = predicates.iter().map(|p| n_of(p) as usize - 1).max().unwrap_or(0);
+        let needs_prior = judge_spec.baseline == "previous_run"
+            || predicates.iter().any(|p| matches!(p.op, CompareOp::IsNew | CompareOp::Changed));
+        let history = if needs_prior || (use_history_for_windows && history_len > 0) {
+            history_lookup(group[0], history_len.max(1))
         } else {
-            None
+            Vec::new()
         };
+        let prior = history.last();
 
         for pred in &predicates {
+            let baseline_value = if use_baseline {
+                baseline_lookup(current, pred, prior)
+            } else {
+                None
+            };
+            let window = if use_history_for_windows && n_of(pred) > 1 {
+                let missing = (n_of(pred) as usize).saturating_sub(group.len());
+                history.iter().skip(history.len().saturating_sub(missing))
+                    .chain(group.iter().copied()).collect()
+            } else {
+                group.clone()
+            };
             if let Some(mut f) = evaluate(
                 pred,
                 current,
-                prior.as_ref(),
+                prior,
                 judge_spec,
-                &group,
+                &window,
                 baseline_value,
             ) {
                 f.summary = describe(current, pred);
@@ -489,94 +539,86 @@ pub async fn notify(
     if !opts.deliver || findings.is_empty() {
         return Ok(Vec::new());
     }
-    let settings = effective_settings_for_bot(&db.get_settings()?, bot);
+    let mut settings = effective_settings_for_bot(&db.get_settings()?, bot);
     let http = build_http_client(&settings)?;
     let now = beijing_now();
     let digest_date = opts.date.clone().unwrap_or_else(|| beijing_today_str(now));
+    let fallback = [RouteSpec {
+        channels: settings.notify_channels.clone(),
+        ..RouteSpec::default()
+    }];
+    let routes = if spec.routes.is_empty() { &fallback[..] } else { &spec.routes };
 
-    let routes: Vec<RouteSpec> = if spec.routes.is_empty() {
-        vec![RouteSpec::default()]
-    } else {
-        spec.routes.clone()
-    };
-
-    // Which findings qualify for at least one route?
-    let mut deliverable: Vec<&Finding> = Vec::new();
-    for f in findings {
-        let hit = routes.iter().any(|r| f.severity >= r.min_severity);
-        if !hit {
-            continue;
-        }
-        let already = routes.iter().any(|r| {
-            r.dedupe == "fingerprint"
-                && r.channels.iter().any(|ch| {
-                    db.finding_delivery_seen(&f.id, ch, &f.fingerprint)
-                        .unwrap_or(false)
-                })
-        });
-        if !already {
-            deliverable.push(f);
+    let mut by_channel = std::collections::BTreeMap::<String, Vec<&RouteSpec>>::new();
+    for route in routes {
+        for channel in &route.channels {
+            let channel = channel.trim().to_ascii_lowercase();
+            if !channel.is_empty() {
+                by_channel.entry(channel).or_default().push(route);
+            }
         }
     }
 
-    if deliverable.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    deliverable.sort_by(|a, b| b.severity.cmp(&a.severity));
-
-    let mut md = format!("# {} ({digest_date})\n\n", bot.name);
-    for f in &deliverable {
-        md.push_str(&format!(
-            "## [{}] {}\n\n{}\n\n",
-            f.severity, f.title, f.summary
-        ));
-        if let Some(url) = &f.url {
-            md.push_str(&format!("[查看原文]({url})\n\n"));
-        }
-    }
-
-    let summary_line = format!("{} 条新发现", deliverable.len());
-    let content_hash = sha256_hex(&md);
-
-    let results = deliver_markdown_for_bot(
-        &bot.name,
-        &digest_date,
-        &summary_line,
-        &md,
-        &content_hash,
-        &settings,
-        db,
-        &http,
-        &paths.reports_dir,
-        &bot.id,
-        opts.dry_run,
-    )
-    .await?;
-
-    if !opts.dry_run {
-        // Only record what was actually delivered. Marking a channel as sent
-        // when it was disabled (or failed) would silently suppress that finding
-        // forever once the channel is switched on.
-        let sent_channels: std::collections::HashSet<String> = results
-            .iter()
-            .filter(|r| r.status == "sent")
-            .map(|r| r.channel_id.clone())
-            .collect();
-
-        let sent_at = format_beijing_sec(beijing_now());
-        for f in &deliverable {
-            for r in &routes {
-                if f.severity < r.min_severity {
+    let mut results = Vec::new();
+    for (channel, routes) in by_channel {
+        let sent_today = !opts.dry_run
+            && routes.iter().any(|r| r.dedupe == "day")
+            && db.has_sent_delivery(&digest_date, &format!("{}:{channel}", bot.id))?;
+        let mut deliverable = Vec::new();
+        for finding in findings {
+            for route in &routes {
+                if finding.severity < route.min_severity {
                     continue;
                 }
-                for ch in &r.channels {
-                    if sent_channels.contains(ch) {
-                        db.record_finding_delivery(&f.id, ch, &f.fingerprint, &sent_at)?;
+                let already_sent = match route.dedupe.as_str() {
+                    "day" => sent_today,
+                    "fingerprint" if !opts.dry_run => {
+                        db.finding_delivery_seen(&finding.id, &channel, &finding.fingerprint)?
                     }
+                    _ => false,
+                };
+                if !already_sent {
+                    deliverable.push(finding);
+                    break;
                 }
             }
         }
+        if deliverable.is_empty() {
+            continue;
+        }
+
+        deliverable.sort_by(|a, b| b.severity.cmp(&a.severity));
+        let mut md = format!("# {} ({digest_date})\n\n", bot.name);
+        for finding in &deliverable {
+            md.push_str(&format!("## [{}] {}\n\n{}\n\n", finding.severity, finding.title, finding.summary));
+            if let Some(url) = &finding.url {
+                md.push_str(&format!("[查看原文]({url})\n\n"));
+            }
+        }
+
+        settings.notify_channels = vec![channel.clone()];
+        let delivered = deliver_markdown(
+            &bot.name,
+            &digest_date,
+            &format!("{} 条新发现", deliverable.len()),
+            &md,
+            &sha256_hex(&md),
+            &settings,
+            db,
+            &http,
+            &paths.reports_dir,
+            &bot.id,
+            opts.dry_run,
+            false,
+        )
+        .await?;
+        if delivered.iter().any(|r| r.status == "sent") {
+            let sent_at = format_beijing_sec(beijing_now());
+            for finding in deliverable {
+                db.record_finding_delivery(&finding.id, &channel, &finding.fingerprint, &sent_at)?;
+            }
+        }
+        results.extend(delivered);
     }
 
     Ok(results)
@@ -668,43 +710,31 @@ pub async fn run(
     let (observations, mut source_errors) = observe(db, paths, bot, spec, opts).await?;
 
     // --- 2. judge (pure, with prior lookups supplied from the DB)
-    let earliest = observations
-        .iter()
-        .map(|o| o.observed_at.as_str())
-        .min()
-        .unwrap_or(started_at.as_str())
-        .to_string();
-    let prior_lookup = |subject: &str| -> Option<Observation> {
-        db.previous_observation(&bot.id, subject, &earliest)
-            .ok()
-            .flatten()
+    let history_lookup = |first: &Observation, limit: usize| {
+        db.observations_before(first, limit).unwrap_or_default()
     };
-
-    // Baseline window depends on the spec: previous run vs. same time last week.
-    let baseline_lookup = |subject: &str| -> Option<f64> {
-        let (from, to) = match spec.judge.baseline.as_str() {
-            "same_time_last_week" => (
-                format_beijing_sec(now - Duration::days(8)),
-                format_beijing_sec(now - Duration::days(7)),
-            ),
-            "previous_run" => (String::new(), earliest.clone()),
-            _ => return None,
-        };
-        let metric = spec
-            .judge
-            .predicates
-            .first()
-            .map(|p| p.metric.clone())
-            .unwrap_or_else(|| "failed".to_string());
-        db.aggregate_metric(&bot.id, subject, &metric, &from, &to)
-            .ok()
-            .flatten()
+    let baseline_lookup = |current: &Observation, predicate: &Predicate, prior: Option<&Observation>| {
+        match spec.judge.baseline.as_str() {
+            "same_time_last_week" => db.aggregate_metric(
+                &bot.id,
+                &current.subject,
+                &predicate.metric,
+                &format_beijing_sec(now - Duration::days(8)),
+                &format_beijing_sec(now - Duration::days(7)),
+            ).ok().flatten(),
+            "previous_run" => prior.and_then(|obs| metric_of(obs, &predicate.metric)),
+            _ => None,
+        }
     };
+    let mut findings = judge_with_history(
+        &observations, &spec.judge, &history_lookup, &baseline_lookup, true,
+    );
 
-    let mut findings = judge(&observations, &spec.judge, &prior_lookup, &baseline_lookup);
+    let source_count = spec.sources.iter().filter(|source| source.enabled).count();
+    let all_failed = source_errors.len() == source_count;
 
     // --- 2b. escalation: only the items no rule could decide
-    if spec.judge.escalate_below > 0.0 {
+    if !opts.dry_run && spec.judge.escalate_below > 0.0 {
         let pending = crate::escalation::undecided(&observations, &findings);
         if !pending.is_empty() {
             if let Some(esc) = escalator_for(db, bot)? {
@@ -731,13 +761,14 @@ pub async fn run(
         }
     }
 
-    db.upsert_findings(&findings)?;
+    if !opts.dry_run {
+        db.upsert_findings(&findings)?;
+    }
 
     // --- 3. notify
     let deliveries = notify(db, paths, bot, spec, &findings, opts).await?;
 
     // --- status
-    let all_failed = !spec.sources.is_empty() && source_errors.len() >= spec.sources.len();
     let status = if all_failed {
         "failed"
     } else if !source_errors.is_empty() {
@@ -766,7 +797,7 @@ pub async fn run(
     let mut md = format!(
         "# {} ({digest_date})\n\n运行 {} 个数据源，产出 {} 条结论（其中高及以上 {} 条）。\n\n",
         bot.name,
-        observations.len(),
+        source_count,
         findings.len(),
         high_count
     );
@@ -821,10 +852,10 @@ pub async fn run(
         0
     };
 
-    // Retention: keep raw observations bounded by default.
-    let _ = db.prune_observations(&format_beijing_sec(now - Duration::days(7)));
-    // Promote verdicts that have proven themselves into hard rules.
-    let _ = db.promote_ready_escalations(3, 7, &finished_at);
+    if !opts.dry_run {
+        let _ = db.prune_observations(&format_beijing_sec(now - Duration::days(8)));
+        let _ = db.promote_ready_escalations(3, 7, &finished_at);
+    }
 
     Ok(BotRunRecord {
         id: run_id,

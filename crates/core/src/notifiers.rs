@@ -196,6 +196,28 @@ pub async fn deliver_markdown_for_bot(
     bot_id: &str,
     dry_run: bool,
 ) -> anyhow::Result<Vec<DeliveryResult>> {
+    deliver_markdown(
+        title, digest_date, summary_line, markdown, content_hash, settings, db, http,
+        reports_dir, bot_id, dry_run, true,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn deliver_markdown(
+    title: &str,
+    digest_date: &str,
+    summary_line: &str,
+    markdown: &str,
+    content_hash: &str,
+    settings: &AppSettings,
+    db: &Database,
+    http: &HttpClient,
+    reports_dir: &Path,
+    bot_id: &str,
+    dry_run: bool,
+    daily_webhook_dedupe: bool,
+) -> anyhow::Result<Vec<DeliveryResult>> {
     let channels: Vec<String> = if settings.notify_channels.is_empty() {
         vec!["file".to_string()]
     } else {
@@ -253,7 +275,7 @@ pub async fn deliver_markdown_for_bot(
             continue;
         }
 
-        if !dry_run && db.has_sent_delivery(digest_date, &delivery_channel_key)? {
+        if daily_webhook_dedupe && !dry_run && db.has_sent_delivery(digest_date, &delivery_channel_key)? {
             results.push(DeliveryResult {
                 channel_id: ch,
                 status: "skipped_duplicate".to_string(),

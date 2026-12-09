@@ -53,7 +53,7 @@ pub fn resolve_bridge_script(custom: &str, paths: &RuntimePaths) -> PathBuf {
 
 /// Build the tool manifest handed to the agent. MCP/Skill entries are described
 /// rather than executed here — the agent runtime owns MCP session handling.
-fn build_tool_manifest(
+pub(crate) fn build_tool_manifest(
     tools: &[ToolRecord],
     allowed_ids: &[String],
 ) -> Vec<serde_json::Value> {

@@ -990,12 +990,28 @@ impl Database {
 
     pub fn seed_default_bots_and_schedules(&self, now_iso: &str) -> Result<usize> {
         let conn = self.connect()?;
-        let bot_count: i64 = conn.query_row("SELECT COUNT(*) FROM bots", [], |r| r.get(0))?;
-        let sched_count: i64 = conn.query_row("SELECT COUNT(*) FROM schedules", [], |r| r.get(0))?;
-        drop(conn);
+        let initialized = conn
+            .query_row("SELECT 1 FROM settings WHERE key = 'bot_workspace_initialized'", [], |_| Ok(()))
+            .optional()?
+            .is_some();
+        if initialized {
+            return Ok(0);
+        }
+
+        let legacy = self.get_settings()?;
+        let tx = conn.unchecked_transaction()?;
+        // Reserve initialization before counting so concurrent entry points cannot reseed.
+        let inserted = tx.execute(
+            "INSERT OR IGNORE INTO settings (key, value_json, updated_at) VALUES ('bot_workspace_initialized', 'true', ?)",
+            params![now_iso],
+        )?;
+        if inserted == 0 {
+            return Ok(0);
+        }
+        let bot_count: i64 = tx.query_row("SELECT COUNT(*) FROM bots", [], |r| r.get(0))?;
+        let sched_count: i64 = tx.query_row("SELECT COUNT(*) FROM schedules", [], |r| r.get(0))?;
 
         if bot_count == 0 {
-            let legacy = self.get_settings().unwrap_or_default();
             let radar_params = VulnScanParams {
                 source_ids: vec![
                     "cisa_kev".into(),
@@ -1025,31 +1041,36 @@ impl Database {
                 webhook_generic: legacy.webhook_generic,
                 ..BotConfig::default()
             };
-            self.upsert_bot(
-                "vuln_daily_radar",
-                "高危漏洞雷达",
-                "内置安全能力 Bot：聚合 CISA KEV、GHSA、Red Hat、NVD 过去 24H 高危漏洞并支持外部 AVD 导入。",
-                "vuln_radar",
-                true,
-                &radar_cfg,
-                now_iso,
+            tx.execute(
+                "INSERT INTO bots (id, name, description, bot_type, enabled, config_json, created_at, updated_at)
+                 VALUES ('vuln_daily_radar', ?, ?, 'vuln_radar', 1, ?, ?, ?)",
+                params![
+                    "高危漏洞雷达",
+                    "内置安全能力 Bot：聚合 CISA KEV、GHSA、Red Hat、NVD 过去 24H 高危漏洞并支持外部 AVD 导入。",
+                    serde_json::to_string(&radar_cfg)?,
+                    now_iso,
+                    now_iso,
+                ],
             )?;
         }
 
-        if sched_count == 0 {
-            let legacy = self.get_settings().unwrap_or_default();
-            self.upsert_schedule(
-                "morning_0900",
-                "每日 09:00 定时巡检",
-                legacy.schedule_enabled,
-                legacy.schedule_hour,
-                legacy.schedule_minute,
-                &[1, 2, 3, 4, 5, 6, 7],
-                &["vuln_daily_radar".to_string()],
-                now_iso,
+        if sched_count == 0 && bot_count == 0 {
+            tx.execute(
+                "INSERT INTO schedules (id, name, enabled, hour, minute, weekdays_json, bot_ids_json, created_at, updated_at)
+                 VALUES ('morning_0900', ?, ?, ?, ?, '[1,2,3,4,5,6,7]', ?, ?, ?)",
+                params![
+                    "每日 09:00 定时巡检",
+                    i32::from(legacy.schedule_enabled),
+                    legacy.schedule_hour.min(23),
+                    legacy.schedule_minute.min(59),
+                    r#"["vuln_daily_radar"]"#,
+                    now_iso,
+                    now_iso,
+                ],
             )?;
         }
 
+        tx.commit()?;
         Ok(usize::from(bot_count == 0))
     }
 
@@ -1870,10 +1891,7 @@ impl Database {
         let mut out = Vec::with_capacity(raws.len());
         for raw in raws {
             let payload_json = serde_json::to_string(&raw.payload)?;
-            let fingerprint = crate::bots::sha256_hex(&format!(
-                "{}\u{1}{}",
-                raw.subject, payload_json
-            ));
+            let fingerprint = raw.fingerprint();
             tx.execute(
                 "INSERT INTO observations (bot_id, source_id, adapter, subject, kind, observed_at, fingerprint, payload_json)
                  VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -1906,6 +1924,26 @@ impl Database {
             out.push(r?);
         }
         Ok(out)
+    }
+
+    pub(crate) fn observations_before(
+        &self,
+        first: &Observation,
+        limit: usize,
+    ) -> Result<Vec<Observation>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT * FROM observations
+             WHERE bot_id = ? AND source_id = ? AND subject = ? AND (? = 0 OR id < ?)
+             ORDER BY id DESC LIMIT ?",
+        )?;
+        let rows = stmt.query_map(
+            params![first.bot_id, first.source_id, first.subject, first.id, first.id, limit as i64],
+            row_to_observation,
+        )?;
+        let mut history = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        history.reverse();
+        Ok(history)
     }
 
     /// The most recent observation of `subject` strictly before `before_iso`.

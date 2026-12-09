@@ -664,6 +664,20 @@ body {
   padding: 16px;
 }
 
+.insp-footer {
+  padding: 10px 16px;
+  border-top: 1px solid var(--hairline);
+}
+
+.insp-footer button { width: 100%; }
+
+.bot-actions {
+  display: flex;
+  gap: 6px;
+  margin-inline-start: auto;
+  padding-inline: 8px;
+}
+
 .avatar-picker {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -1106,6 +1120,60 @@ textarea:focus {
 .pref-hint {
   font-size: var(--fs-sm);
   color: var(--ink-muted);
+}
+
+/* 说明入口与按需展开的说明面板 */
+.help-toggle {
+  appearance: none;
+  width: 15px;
+  height: 15px;
+  padding: 0;
+  margin-left: 6px;
+  border: 1px solid var(--hairline-strong);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--ink-muted);
+  font-family: inherit;
+  font-size: 10px;
+  line-height: 1;
+  font-weight: 600;
+  vertical-align: middle;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background-color 120ms var(--ease), color 120ms var(--ease);
+}
+
+.help-toggle:hover,
+.help-toggle.open {
+  background: var(--hover-bg);
+  color: var(--ink);
+}
+
+.help-toggle:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 1px;
+}
+
+.help-panel {
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--ink-muted);
+  padding: 8px 10px;
+  margin: 6px 0 8px;
+  border-left: 2px solid var(--hairline-strong);
+  border-radius: 0 6px 6px 0;
+  background: var(--well-bg);
+}
+
+.help-panel code {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--pill-bg);
+  color: var(--ink);
 }
 
 .switch {
@@ -1594,6 +1662,7 @@ textarea:focus {
 }
 
 .toast {
+  pointer-events: none;
   position: fixed;
   right: 20px;
   bottom: 20px;
@@ -1642,11 +1711,30 @@ textarea:focus {
   background: var(--well-bg);
 }
 
+/* 数据源卡片里的一行事实说明（本机 Agent 运行时、缺少工具等）。
+   只在有具体信息时出现，不作为常驻帮助文字。 */
+.source-note {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--ink-muted);
+  padding: 5px 8px;
+  margin: 6px 0 4px;
+  border-radius: 6px;
+  background: var(--pill-bg);
+}
+
+.source-note.warn {
+  color: var(--amber);
+  background: var(--amber-tint);
+}
+
 .source-card-head {
   display: flex;
   align-items: center;
   gap: 6px;
 }
+
+.radar-source-option + .radar-source-option { margin-top: 4px; }
 
 .source-card-head select {
   flex: 1;

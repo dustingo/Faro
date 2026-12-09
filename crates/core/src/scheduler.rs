@@ -283,6 +283,7 @@ pub async fn run_schedule_now(
             continue;
         }
         if !controller.try_acquire_bot(bot_id) {
+            any_err = true;
             continue;
         }
         let opts = BotRunOptions {
@@ -296,11 +297,8 @@ pub async fn run_schedule_now(
         controller.release_bot(bot_id);
         match res {
             Ok(rec) => {
-                if rec.status == "failed" {
-                    any_err = true;
-                } else {
-                    any_ok = true;
-                }
+                any_err |= rec.status != "ok";
+                any_ok |= rec.status != "failed";
                 results.push(rec);
             }
             Err(_) => {
@@ -309,7 +307,7 @@ pub async fn run_schedule_now(
         }
     }
 
-    let status = if any_err && !any_ok {
+    let status = if !any_ok {
         "failed"
     } else if any_err {
         "partial"

@@ -566,7 +566,15 @@ impl BotRecord {
     pub fn effective_spec(&self) -> BotSpec {
         self.spec
             .clone()
-            .unwrap_or_else(|| BotSpec::from_legacy(&self.bot_type, &self.config.params))
+            .unwrap_or_else(|| {
+                let mut spec = BotSpec::from_legacy(&self.bot_type, &self.config.params);
+                for route in &mut spec.routes {
+                    if !self.config.notify_channels.is_empty() {
+                        route.channels = self.config.notify_channels.clone();
+                    }
+                }
+                spec
+            })
     }
 }
 
@@ -719,6 +727,17 @@ pub struct RawObservation {
 }
 
 impl RawObservation {
+    pub(crate) fn fingerprint(&self) -> String {
+        let mut payload = self.payload.clone();
+        if self.kind == "http_probe" {
+            if let Some(fields) = payload.as_object_mut() {
+                fields.remove("checked_at");
+                fields.remove("latency_ms");
+            }
+        }
+        crate::bots::sha256_hex(&format!("{}\u{1}{}", self.subject, payload))
+    }
+
     pub fn new(subject: impl Into<String>, kind: impl Into<String>, payload: Value) -> Self {
         Self {
             subject: subject.into(),
@@ -976,23 +995,22 @@ impl BotSpec {
         let p = params.clone();
         match bot_type {
             "http_monitor" => {
-                let targets: Vec<String> = p
-                    .get("targets")
-                    .and_then(|v| v.as_array())
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|t| t.get("url").and_then(|u| u.as_str()).map(String::from))
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let params: HttpMonitorParams = serde_json::from_value(p).unwrap_or_default();
                 BotSpec {
-                    sources: targets
-                        .into_iter()
+                    sources: params.targets
+                        .iter()
                         .enumerate()
-                        .map(|(i, url)| SourceSpec {
+                        .filter(|(_, target)| !target.url.trim().is_empty())
+                        .map(|(i, target)| SourceSpec {
                             id: format!("probe_{i}"),
                             adapter: "http-probe".to_string(),
-                            target: url,
+                            target: target.url.clone(),
+                            params: serde_json::json!({
+                                "name": target.name,
+                                "expect_status": target.expect_status,
+                                "keyword": target.keyword,
+                                "timeout_seconds": params.timeout_seconds,
+                            }),
                             ..SourceSpec::default()
                         })
                         .collect(),

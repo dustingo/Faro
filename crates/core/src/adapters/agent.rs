@@ -12,7 +12,8 @@ use serde_json::json;
 use std::process::Stdio;
 
 use super::{Adapter, AdapterCtx, BoxFuture};
-use crate::models::{AgentTaskParams, RawObservation, SourceSpec, ToolRecord};
+use crate::bots::agent_task::build_tool_manifest;
+use crate::models::{AgentTaskParams, RawObservation, SourceSpec};
 
 pub struct AgentAdapter;
 
@@ -53,18 +54,11 @@ impl Adapter for AgentAdapter {
             }
 
             // Only Tools the Bot is bound to *and* the source explicitly allows.
-            let bound: Vec<ToolRecord> = ctx.db.resolve_bot_tools(&ctx_source_tools(ctx, source))?;
-            let manifest: Vec<serde_json::Value> = bound
-                .iter()
-                .filter(|t| t.enabled && t.allow_exec)
-                .map(|t| {
-                    json!({
-                        "id": t.id, "name": t.name, "kind": t.kind,
-                        "command": t.command, "args": t.args_template,
-                        "description": t.description,
-                    })
-                })
-                .collect();
+            let mut bound = ctx.db.resolve_bot_tools(ctx.tool_ids)?;
+            if let Some(ids) = source.params.get("tool_ids").and_then(|v| v.as_array()) {
+                bound.retain(|tool| ids.iter().any(|id| id.as_str() == Some(&tool.id)));
+            }
+            let manifest = build_tool_manifest(&bound, &ap.allowed_tool_ids);
 
             let script = bridge_script(&ap.bridge_script, ctx);
             let interp = if ap.bridge_command.trim().is_empty() {
@@ -161,17 +155,4 @@ impl Adapter for AgentAdapter {
             )])
         })
     }
-}
-
-fn ctx_source_tools(_ctx: &AdapterCtx<'_>, source: &SourceSpec) -> Vec<String> {
-    source
-        .params
-        .get("tool_ids")
-        .and_then(|v| v.as_array())
-        .map(|a| {
-            a.iter()
-                .filter_map(|t| t.as_str().map(String::from))
-                .collect()
-        })
-        .unwrap_or_default()
 }

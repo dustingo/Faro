@@ -14,10 +14,12 @@ import {
   specOf,
   toolIdsOf,
   type AppSettings,
+  type AgentRuntimeInfo,
   type BotConfig,
   type BotRecord,
   type BotRunRecord,
   type BotSpec,
+  type CliTaskStep,
   type DailyDigest,
   type Finding,
   type Predicate,
@@ -41,8 +43,9 @@ import {
   type BotTemplate,
 } from "./templates";
 import { closeAnySelect, enhanceSelectsIn } from "./select";
+import { collectSourceFields, esc, renderSourceFields } from "./bot-fields";
 
-/** "custom" = 创建时未套用任何模板，能力类型留待编辑面板再定。 */
+/** "custom" = 由用户直接配置数据源和规则。 */
 type BotKind =
   | "vuln_radar"
   | "rss_digest"
@@ -93,7 +96,8 @@ interface EditBotDraft {
   name: string;
   description: string;
   promptOverride: string;
-  aiInstruction: string;
+  spec?: BotSpec;
+  config?: BotConfig;
 }
 
 interface CreateDraft {
@@ -143,6 +147,10 @@ interface UiState {
   tools: ToolRecord[];
   toolDraft: ToolDraft | null;
   toolTestResult: ToolInvocation | null;
+  /** 本机 agent 运行环境检测结果，用于解释 Agent 数据源到底是什么。 */
+  agentRuntime: AgentRuntimeInfo | null;
+  /** 已展开的说明面板 id。按需查看，不常驻。 */
+  helpOpen: Set<string>;
   settings: AppSettings | null;
   status: StatusSummary | null;
   scheduler: SchedulerState | null;
@@ -186,6 +194,8 @@ const state: UiState = {
   tools: [],
   toolDraft: null,
   toolTestResult: null,
+  agentRuntime: null,
+  helpOpen: new Set(),
   settings: null,
   status: null,
   scheduler: null,
@@ -219,21 +229,13 @@ function notify(msg: string) {
   if (toastTimer) window.clearTimeout(toastTimer);
   toastTimer = window.setTimeout(() => {
     state.toast = null;
-    render();
+    document.querySelector(".toast")?.remove();
   }, 3200);
 }
 
 function applyTheme() {
   document.documentElement.setAttribute("data-theme", state.theme);
   localStorage.setItem("vr_theme", state.theme);
-}
-
-function esc(raw: string | null | undefined): string {
-  return (raw ?? "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
 }
 
 function pad2(n: number): string {
@@ -394,13 +396,29 @@ interface AttentionItem {
   findingId: string | null;
 }
 
+function unifiedFindings(run: BotRunRecord): Finding[] {
+  return (run.output.payload?.findings ?? []) as Finding[];
+}
+
 function collectAttentionItems(): AttentionItem[] {
   const out: AttentionItem[] = [];
   for (const bot of state.bots) {
     const run = state.latestRuns[bot.id];
     if (!run) continue;
     const kind = normalizeBotType(bot.bot_type);
-    if (kind === "vuln_radar" && run.digest) {
+    if (run.output.kind === "observation") {
+      for (const finding of unifiedFindings(run)) {
+        if (finding.severity !== "high" && finding.severity !== "critical") continue;
+        out.push({
+          botId: bot.id, botName: bot.name,
+          title: `${finding.title} · ${finding.subject}`,
+          tag: finding.severity, findingId: `observation:${finding.id}`,
+        });
+      }
+      if (run.error) {
+        out.push({ botId: bot.id, botName: bot.name, title: run.error, tag: "数据源异常", findingId: null });
+      }
+    } else if (kind === "vuln_radar" && run.digest) {
       for (const e of run.digest.items) {
         if (e.vuln.is_kev || e.vuln.severity === "CRITICAL") {
           out.push({
@@ -463,8 +481,24 @@ function collectAttentionItems(): AttentionItem[] {
 /** Bot 列表 / 搜索结果里的档位徽标：一眼区分推理与非推理。 */
 function renderTierBadge(botType: string): string {
   const tier = tierOfBotType(botType);
-  if (!tier) return `<span class="tier-badge none" title="尚未选择能力类型">待配置</span>`;
+  if (!tier) return "";
   return `<span class="tier-badge ${tier}" title="${esc(TIER_HINT[tier])}">${TIER_LABEL[tier]}</span>`;
+}
+
+/**
+ * 说明入口：一个小小的 ? ，点开才显示解释。
+ *
+ * 编辑面板是拿来操作的，不该常驻大段解释——需要的人在需要时点一下就够了。
+ */
+function helpToggle(id: string): string {
+  const open = state.helpOpen.has(id);
+  return `<button type="button" class="help-toggle ${open ? "open" : ""}" data-help-toggle="${esc(id)}"
+    aria-expanded="${open}" aria-controls="${esc(id)}" aria-label="查看说明">?</button>`;
+}
+
+function helpPanel(id: string, body: string): string {
+  if (!state.helpOpen.has(id)) return "";
+  return `<div class="help-panel" id="${esc(id)}">${body}</div>`;
 }
 
 function botAttentionCount(botId: string): number {
@@ -632,7 +666,7 @@ function renderBotTimeline(bot: BotRecord): string {
   const run = currentRunFor(bot);
   const digest = state.previewDigest ?? run?.digest ?? null;
 
-  if (kind === "custom") {
+  if (!run && kind === "custom" && !specOf(bot).sources.some((source) => source.enabled)) {
     return `
       <div class="timeline-wrap">
         <div class="trigger-bar">
@@ -640,8 +674,8 @@ function renderBotTimeline(bot: BotRecord): string {
           <span class="num">待配置</span>
         </div>
         <div class="empty-state">
-          这个 Bot 还没有选择能力类型。<br />
-          在右侧编辑面板的「能力类型」下拉里选一个即可继续配置数据源、工具与通知。
+          这个 Bot 还没有启用的数据源。<br />
+          在配置面板添加数据源并保存，然后启用 Bot。
           <div style="margin-top:14px">
             <button id="btn-open-inspector-empty" class="btn btn-primary">${icon("sliders", 14)}<span>打开配置面板</span></button>
           </div>
@@ -658,7 +692,10 @@ function renderBotTimeline(bot: BotRecord): string {
           <span class="num">${bot.enabled ? "已启用" : "已暂停"}</span>
         </div>
         <div class="empty-state">
-          该 Bot 还没有运行记录。右键或双指点击左侧 Bot 可立即运行或编辑配置。
+          该 Bot 还没有运行记录。
+          <div style="margin-top:14px">
+            <button id="btn-open-inspector-empty" class="btn btn-primary">打开配置面板</button>
+          </div>
         </div>
       </div>
     `;
@@ -667,9 +704,10 @@ function renderBotTimeline(bot: BotRecord): string {
   const triggerText = run
     ? `${run.trigger_type === "schedule" ? "定时触发" : "手动运行"} · ${run.finished_at.slice(5, 19).replace("T", " ")}`
     : "本地窗口预览";
+  const attention = run?.output.kind === "observation" ? run.focus_count : 0;
   const statusTag = run
     ? run.status === "ok"
-      ? `<span class="sev-ok">正常完成</span>`
+      ? `<span class="${attention ? "sev-warn" : "sev-ok"}">执行完成${attention ? ` · ${attention} 项待关注` : ""}</span>`
       : `<span class="sev-crit">${esc(run.status)}</span>`
     : "";
 
@@ -678,7 +716,50 @@ function renderBotTimeline(bot: BotRecord): string {
   let findingsHtml = "";
   let proseHtml = "";
 
-  if (kind === "vuln_radar" && digest) {
+  if (run?.output.kind === "observation" && !digest) {
+    const observations = (run.output.payload?.observations ?? []) as Array<{
+      subject: string; source_id: string; kind: string; payload: Record<string, unknown>;
+    }>;
+    const lines = observations.map(({ subject, source_id, kind: sampleKind, payload }) => {
+      const name = String(payload.name ?? payload.tool_name ?? subject);
+      const detail = sampleKind === "http_probe"
+        ? [payload.status_code, payload.latency_ms == null ? null : `${payload.latency_ms} ms`, payload.error].filter((value) => value != null).join(" · ")
+        : [payload.status, payload.exit_code, payload.error].filter((value) => value != null).join(" · ");
+      const body = [payload.text, payload.stdout, payload.stderr]
+        .filter((value) => typeof value === "string" && value.trim())
+        .join("\n");
+      return `<details class="finding-item">
+        <summary class="finding-row">
+          <span class="finding-main"><strong>${esc(name)}</strong><br />${esc(detail || source_id)}</span>
+        </summary>
+        <pre class="finding-detail" style="white-space:pre-wrap">${esc(body || JSON.stringify(payload, null, 2))}</pre>
+      </details>`;
+    });
+    workToggleLabel = `查看 ${observations.length} 条观察详情`;
+    workStepsHtml = lines.join("");
+    for (const { kind: sampleKind, payload } of observations) {
+      if (sampleKind === "agent_text" && typeof payload.text === "string" && payload.text.trim()) {
+        proseHtml += `<pre class="timeline-prose" style="white-space:pre-wrap">${esc(payload.text)}</pre>`;
+      }
+    }
+    proseHtml = `<p class="timeline-prose">${esc(run.output.summary)}</p>${run.error
+      ? `<p class="timeline-prose sev-crit">${esc(run.error)}</p>` : ""}${proseHtml}`;
+    findingsHtml = unifiedFindings(run).map((finding) => {
+      const id = `observation:${finding.id}`;
+      const expanded = state.expandedFindingId === id;
+      return `<div class="finding-item ${expanded ? "selected" : ""}">
+        <div class="finding-row" data-toggle-finding="${esc(id)}">
+          <div class="finding-main">
+            <span class="mono-pill">${esc(finding.severity)}</span>
+            <div class="finding-title">${esc(finding.title)}</div>
+            <div class="finding-sub">${esc(finding.subject)}</div>
+          </div>
+          <span>${icon(expanded ? "chevronDown" : "chevronRight", 15)}</span>
+        </div>
+        ${expanded ? `<div class="finding-detail">${esc(finding.summary)}</div>` : ""}
+      </div>`;
+    }).join("");
+  } else if (kind === "vuln_radar" && digest) {
     const stats = digest.source_stats;
     const totalMs = stats.reduce((acc, s) => acc + s.latency_ms, 0);
     workToggleLabel = `Worked across ${stats.length} 个情报源 · 累计耗时 ${(totalMs / 1000).toFixed(1)}s`;
@@ -1060,6 +1141,7 @@ function renderCenterAutomations(): string {
                     <div style="font-size:var(--fs-sm);color:var(--ink-secondary);margin-top:4px">${esc(targets || "未选择 Bot")}</div>
                   </div>
                   <div style="display:flex;align-items:center;gap:8px;flex-shrink:0">
+                    <button class="icon-btn" data-edit-sched="${esc(s.id)}" title="编辑计划">${icon("sliders", 14)}</button>
                     <button class="icon-btn" data-run-sched="${esc(s.id)}" title="立即执行">${icon("play", 14)}</button>
                     <label class="switch sched-switch-wrap">
                       <input type="checkbox" class="toggle-sched" data-id="${esc(s.id)}" ${s.enabled ? "checked" : ""} />
@@ -1077,7 +1159,7 @@ function renderCenterAutomations(): string {
       <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:18px">
         <div>
           <h2 style="margin:0 0 4px;font-size:18px;font-weight:600">Automations</h2>
-          <p style="margin:0;font-size:var(--fs-sm);color:var(--ink-muted)">统一管理内置定时计划，右键或双指点击计划可编辑或删除。</p>
+          <p style="margin:0;font-size:var(--fs-sm);color:var(--ink-muted)">查看、编辑和执行定时计划。</p>
         </div>
         <button id="btn-new-sched" class="btn btn-primary">${icon("plus", 14)}<span>新建计划</span></button>
       </div>
@@ -1268,18 +1350,18 @@ function renderCenterTools(): string {
         <div class="field"><label>环境变量（每行 KEY=VALUE）</label><textarea id="tool-draft-env" rows="2" placeholder="GH_TOKEN=ghp_xxx">${esc(d.envText)}</textarea></div>
         <div class="pref-row">
           <div>
-            <div class="pref-label">允许执行</div>
-            <div class="pref-hint">默认关闭。关闭时任何引用该工具的 Bot 都会被拦截，需要你显式授权</div>
+            <div class="pref-label">允许执行 ${helpToggle("tool-allow-help")}</div>
           </div>
           <label class="switch"><input id="tool-draft-allow-exec" type="checkbox" ${d.allowExec ? "checked" : ""} /><span class="slider"></span></label>
         </div>
+        ${helpPanel("tool-allow-help", "默认关闭。关闭时任何引用该工具的 Bot 都会被拦截，需要你显式授权。")}
         <div class="pref-row">
           <div>
-            <div class="pref-label">独占此工具</div>
-            <div class="pref-hint">开启后只允许一个 Bot 绑定它，修改或删除都不会影响别的 Bot。关闭则多个 Bot 共享同一份定义</div>
+            <div class="pref-label">独占此工具 ${helpToggle("tool-exclusive-help")}</div>
           </div>
           <label class="switch"><input id="tool-draft-exclusive" type="checkbox" ${d.exclusive ? "checked" : ""} /><span class="slider"></span></label>
         </div>
+        ${helpPanel("tool-exclusive-help", "开启后只允许一个 Bot 绑定它，修改或删除都不会影响别的 Bot。关闭则多个 Bot 共享同一份定义。")}
         <div class="pref-row">
           <span class="pref-label">启用该工具</span>
           <label class="switch"><input id="tool-draft-enabled" type="checkbox" ${d.enabled ? "checked" : ""} /><span class="slider"></span></label>
@@ -1358,7 +1440,8 @@ function renderCenterGlobalSettings(): string {
       <div class="pref-row">
         <div>
           <div class="pref-label">允许访问内网或环回地址</div>
-          <div class="pref-hint">默认关闭防 SSRF，仅当 Bot 监控内网自建服务时开启</div>
+          <div class="pref-hint">默认关闭防 SSRF ${helpToggle("ssrf-help")}</div>
+          ${helpPanel("ssrf-help", "默认关闭私网访问以防 SSRF。仅当 Bot 需要监控内网自建服务时开启。")}
         </div>
         <label class="switch">
           <input id="glob-private" type="checkbox" ${s.allow_private_network ? "checked" : ""} />
@@ -1414,6 +1497,12 @@ function renderCenterPane(): string {
             : ""
         }
       </div>
+      ${bot && state.center.kind === "bot" ? `<div class="bot-actions">
+        ${bot.enabled
+          ? `<button id="btn-run-active-bot" class="btn" ${state.runningBots.has(bot.id) || !specOf(bot).sources.some((source) => source.enabled) ? "disabled" : ""}>${state.runningBots.has(bot.id) ? "运行中" : "立即运行"}</button>`
+          : `<button id="btn-enable-active-bot" class="btn">启用 Bot</button>`}
+        <button id="btn-edit-active-bot" class="btn">${icon("sliders", 14)}<span>编辑配置</span></button>
+      </div>` : ""}
     </div>
   `;
 
@@ -1472,9 +1561,10 @@ function renderRightInspector(): string {
     return "";
   }
 
-  const c = bot.config;
-  const spec = specOf(bot);
   const draft = state.editDraft && state.editDraft.botId === bot.id ? state.editDraft : null;
+  const c = draft?.config ?? bot.config;
+  const spec = draft?.spec ?? specOf(bot);
+  const legacy = spec.sources.some((source) => source.adapter === "legacy");
   const selectedAvatar = draft?.avatar || resolveAvatarDef(c.avatar).id;
   const nameVal = draft?.name ?? bot.name;
   const descVal = draft?.description ?? bot.description;
@@ -1484,50 +1574,97 @@ function renderRightInspector(): string {
   const llmOn = state.cfgLlmExpanded ?? c.llm_enabled;
   const notifyOn = state.cfgNotifyExpanded ?? c.notify_enabled;
 
-  // ---- sources -----------------------------------------------------------
   const sourcesHtml = `
     <div class="insp-section">
-      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">
+      <div class="source-card-head" style="justify-content:space-between;margin-bottom:8px">
         <h4 class="insp-section-title" style="margin:0">数据源 (${spec.sources.length})</h4>
-        <button id="btn-add-source" class="btn btn-ghost" style="height:24px;padding:0 8px">${icon("plus", 12)}<span>添加</span></button>
+        ${legacy && bot.bot_type === "vuln_radar"
+          ? `<button id="btn-open-ingest" class="btn btn-ghost">导入 AVD</button>
+             <button id="btn-toggle-add-vuln-source" class="btn btn-ghost">${state.showAddVulnSourceForm ? "取消新增" : "新增 RSS 源"}</button>`
+          : ""}
+        ${legacy ? "" : `<button id="btn-add-source" class="btn btn-ghost">${icon("plus", 12)}<span>添加数据源</span></button>`}
       </div>
-      ${
-        spec.sources.length === 0
-          ? `<div class="pref-hint">还没有数据源。添加一个 adapter，Bot 才知道去看什么。</div>`
-          : spec.sources
-              .map((s, i) => {
-                const meta = ADAPTER_CATALOG.find((a) => a.id === s.adapter);
-                return `
-              <div class="source-card">
-                <div class="source-card-head">
-                  <select class="source-adapter" data-src-idx="${i}">
-                    ${ADAPTER_CATALOG.map(
-                      (a) => `<option value="${a.id}" ${a.id === s.adapter ? "selected" : ""}>${a.label}</option>`
-                    ).join("")}
-                  </select>
-                  <label class="switch" title="启用/停用">
-                    <input type="checkbox" class="source-enabled" data-src-idx="${i}" ${s.enabled ? "checked" : ""} />
-                    <span class="slider"></span>
-                  </label>
-                  <button class="icon-btn" data-del-source="${i}" title="删除">${icon("trash", 13)}</button>
-                </div>
-                <div class="field" style="margin:6px 0 4px">
-                  <input class="source-target" data-src-idx="${i}" type="text" value="${esc(s.target)}"
-                    placeholder="${s.adapter === "bot-findings" ? "上游 Bot ID" : s.adapter === "cli" ? "（参数见下方 JSON）" : "目标 URL 或标识"}" />
-                </div>
-                <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px">
-                  <div class="field" style="margin:0"><label style="font-size:11px">周期(秒)</label>
-                    <input class="source-every" data-src-idx="${i}" type="number" min="30" value="${s.every_seconds}" /></div>
-                  <div class="field" style="margin:0"><label style="font-size:11px">窗口(秒)</label>
-                    <input class="source-window" data-src-idx="${i}" type="number" min="60" value="${s.window_seconds}" /></div>
-                </div>
-                <div class="field" style="margin:6px 0 0"><label style="font-size:11px">参数 JSON</label>
-                  <textarea class="source-params" data-src-idx="${i}" rows="2">${esc(JSON.stringify(s.params ?? {}))}</textarea></div>
-                <div class="pref-hint" style="font-size:11px">${meta ? esc(meta.hint) : ""}</div>
-              </div>`;
-              })
-              .join("")
-      }
+      ${legacy && bot.bot_type === "vuln_radar" && state.showAddVulnSourceForm ? `
+        <div class="source-card">
+          <div class="field"><label for="new-src-id">来源 ID</label><input id="new-src-id" type="text"></div>
+          <div class="field"><label for="new-src-name">来源名称</label><input id="new-src-name" type="text"></div>
+          <div class="field"><label for="new-src-url">RSS 订阅地址</label><input id="new-src-url" type="url"></div>
+          <button id="btn-submit-add-source" class="btn">保存 RSS 来源</button>
+        </div>` : ""}
+      ${spec.sources.length === 0 ? `<div class="pref-hint">添加数据源后可配置并执行 Bot。</div>` : ""}
+      ${spec.sources.map((source, index) => {
+        const builtIn = source.adapter === "legacy";
+        const kind = builtIn ? normalizeBotType(bot.bot_type) : source.adapter;
+        const params = builtIn && !draft?.spec ? bot.config.params : source.params;
+        const fields = renderSourceFields(kind, index, params, state.sources, state.tools);
+        const title = ADAPTER_CATALOG.find((adapter) => adapter.id === source.adapter)?.label;
+        const upstreamBots = state.bots.filter((b) => b.id !== bot.id);
+        const targetField =
+          source.adapter === "http-probe"
+            ? `<div class="field">
+                 <label for="source-target-${index}">目标 URL</label>
+                 <input id="source-target-${index}" class="source-target" type="text" value="${esc(source.target)}" placeholder="https://example.com/health" />
+               </div>`
+            : source.adapter === "bot-findings"
+              ? `<div class="field">
+                   <label for="source-target-${index}">上游 Bot</label>
+                   <select id="source-target-${index}" class="source-target">
+                     <option value="">选择要读取的 Bot</option>
+                     ${upstreamBots
+                       .map((b) => `<option value="${esc(b.id)}" ${b.id === source.target ? "selected" : ""}>${esc(b.name)}</option>`)
+                       .join("")}
+                     ${source.target && !upstreamBots.some((b) => b.id === source.target)
+                       ? `<option value="${esc(source.target)}" selected>${esc(source.target)}（已删除）</option>`
+                       : ""}
+                   </select>
+                 </div>`
+              : "";
+        const agentNote =
+          source.adapter === "agent"
+            ? `<div class="source-note ${state.agentRuntime && !state.agentRuntime.available ? "warn" : ""}">
+                 ${
+                   state.agentRuntime
+                     ? `${esc(state.agentRuntime.summary)}${
+                         state.agentRuntime.cli && !state.agentRuntime.sdk
+                           ? `（${esc(state.agentRuntime.cli)}）`
+                           : ""
+                       }`
+                     : "检测本机 Agent 运行环境…"
+                 }
+               </div>`
+            : "";
+        const cliNote =
+          source.adapter === "cli" && state.tools.filter((t) => t.kind === "cli").length === 0
+            ? `<div class="source-note warn">还没有注册 CLI 工具，先到「工具 · MCP · Skill」页注册，这里才有可选项。</div>`
+            : "";
+        return `<div class="source-card" data-source-card="${index}">
+          <div class="source-card-head">
+            ${builtIn ? "" : `<select class="source-adapter" aria-label="数据源类型">
+              ${title ? "" : `<option value="${esc(source.adapter)}" selected>${esc(source.adapter)}</option>`}
+              ${ADAPTER_CATALOG.filter((adapter) => adapter.id !== "test").map((adapter) =>
+                `<option value="${adapter.id}" ${adapter.id === source.adapter ? "selected" : ""}>${adapter.label}</option>`
+              ).join("")}
+            </select>`}
+            <label class="check-inline"><input type="checkbox" class="source-enabled" ${source.enabled ? "checked" : ""}>启用</label>
+            ${builtIn ? "" : `<button class="icon-btn" data-del-source="${index}" title="删除数据源">${icon("trash", 13)}</button>`}
+          </div>
+          ${agentNote}
+          ${cliNote}
+          ${targetField}
+          ${builtIn ? "" : `<div class="field">
+            <label for="source-every-${index}">检查间隔（秒）</label>
+            <input id="source-every-${index}" class="source-every" type="number" min="60" value="${source.every_seconds}">
+          </div>`}
+          ${source.adapter === "bot-findings" ? `<div class="field">
+            <label for="source-window-${index}">只读取最近多少秒内的结论</label>
+            <input id="source-window-${index}" class="source-window" type="number" min="60" value="${source.window_seconds}">
+          </div>` : ""}
+          ${fields ?? `<div class="field">
+            <label for="source-params-${index}">参数 JSON</label>
+            <textarea id="source-params-${index}" class="source-params" rows="4">${esc(JSON.stringify(params ?? {}, null, 2))}</textarea>
+          </div>`}
+        </div>`;
+      }).join("")}
     </div>
   `;
 
@@ -1541,7 +1678,7 @@ function renderRightInspector(): string {
       </div>
       ${
         state.tools.length === 0
-          ? `<div class="pref-hint">还没有注册工具。先到「工具 · MCP · Skill」页注册，CLI 与 Agent adapter 都依赖它。</div>`
+          ? `<div class="pref-hint">还没有注册工具。先去「工具 · MCP · Skill」页注册，再回来绑定。</div>`
           : `<div class="check-list">
               ${state.tools
                 .map((t) => {
@@ -1576,23 +1713,34 @@ function renderRightInspector(): string {
   `;
 
   // ---- judge -------------------------------------------------------------
+  // 运算符与级别用可读文案，减少对说明的依赖。
+  const OP_LABELS: Record<string, string> = {
+    gt: ">", gte: "≥", lt: "<", lte: "≤", eq: "=", ne: "≠",
+    is_new: "新出现", changed: "有变化", missing: "缺失",
+  };
+  const SEV_LABELS: Record<string, string> = {
+    info: "提示", low: "低", medium: "中", high: "高", critical: "严重",
+  };
+  const AGG_LABELS: Record<string, string> = {
+    last: "最近一次", avg: "平均", max: "最大", p95: "P95", sum: "求和",
+  };
   const predsHtml = spec.judge.predicates
     .map(
       (p, i) => `
       <div class="pred-row">
-        <input class="pred-metric" data-pred-idx="${i}" type="text" value="${esc(p.metric)}" placeholder="metric" />
-        <select class="pred-op" data-pred-idx="${i}">
+        <input class="pred-metric" data-pred-idx="${i}" type="text" value="${esc(p.metric)}" placeholder="指标" aria-label="指标" />
+        <select class="pred-op" data-pred-idx="${i}" aria-label="运算">
           ${["gt", "gte", "lt", "lte", "eq", "ne", "is_new", "changed"]
-            .map((op) => `<option value="${op}" ${op === p.op ? "selected" : ""}>${op}</option>`)
+            .map((op) => `<option value="${op}" ${op === p.op ? "selected" : ""}>${OP_LABELS[op] ?? op}</option>`)
             .join("")}
         </select>
-        <input class="pred-value" data-pred-idx="${i}" type="number" step="any" value="${p.value}" />
-        <select class="pred-sev" data-pred-idx="${i}">
+        <input class="pred-value" data-pred-idx="${i}" type="number" step="any" value="${p.value}" aria-label="阈值" />
+        <select class="pred-sev" data-pred-idx="${i}" aria-label="级别">
           ${["info", "low", "medium", "high", "critical"]
-            .map((v) => `<option value="${v}" ${v === p.severity ? "selected" : ""}>${v}</option>`)
+            .map((v) => `<option value="${v}" ${v === p.severity ? "selected" : ""}>${SEV_LABELS[v] ?? v}</option>`)
             .join("")}
         </select>
-        <input class="pred-windows" data-pred-idx="${i}" type="number" min="1" max="10" value="${p.require_windows}" title="连续窗口数" />
+        <input class="pred-windows" data-pred-idx="${i}" type="number" min="1" max="10" value="${p.require_windows}" title="连续满足几个检查窗口才报" aria-label="连续窗口数" />
         <button class="icon-btn" data-del-pred="${i}" title="删除">${icon("x", 12)}</button>
       </div>`
     )
@@ -1601,30 +1749,32 @@ function renderRightInspector(): string {
   const judgeHtml = `
     <div class="insp-section">
       <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">
-        <h4 class="insp-section-title" style="margin:0">判定规则</h4>
+        <h4 class="insp-section-title" style="margin:0">判定规则 ${helpToggle("judge-help")}</h4>
         <button id="btn-add-pred" class="btn btn-ghost" style="height:24px;padding:0 8px">${icon("plus", 12)}<span>规则</span></button>
       </div>
+      ${helpPanel("judge-help", "观测到的每个数值都会过一遍这些规则。没有规则时用内置默认：出现 <code>failed</code> 大于 0 就判为「高」。<br />「连续」表示要连续几个检查窗口都满足才上报，用来压掉抖动。")}
       <div class="pred-head">
         <span>指标</span><span>运算</span><span>阈值</span><span>级别</span><span>连续</span><span></span>
       </div>
-      ${predsHtml || `<div class="pref-hint">未配置规则时，使用内置默认规则：<code>failed &gt; 0 → high</code>。</div>`}
+      ${predsHtml || `<div class="pref-hint">尚未配置规则，使用内置默认：失败即判为「高」。</div>`}
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:10px">
         <div class="field" style="margin:0"><label style="font-size:11px">聚合方式</label>
           <select id="judge-agg">
             ${["last", "avg", "max", "p95", "sum"]
-              .map((v) => `<option value="${v}" ${v === spec.judge.aggregation ? "selected" : ""}>${v}</option>`)
+              .map((v) => `<option value="${v}" ${v === spec.judge.aggregation ? "selected" : ""}>${AGG_LABELS[v] ?? v}</option>`)
               .join("")}
           </select></div>
         <div class="field" style="margin:0"><label style="font-size:11px">基线对比</label>
           <select id="judge-baseline">
-            <option value="none" ${spec.judge.baseline === "none" ? "selected" : ""}>无（绝对阈值）</option>
-            <option value="previous_run" ${spec.judge.baseline === "previous_run" ? "selected" : ""}>上次运行（相对变化）</option>
-            <option value="same_time_last_week" ${spec.judge.baseline === "same_time_last_week" ? "selected" : ""}>上周同期</option>
+            <option value="none" ${spec.judge.baseline === "none" ? "selected" : ""}>绝对阈值</option>
+            <option value="previous_run" ${spec.judge.baseline === "previous_run" ? "selected" : ""}>对比上次运行</option>
+            <option value="same_time_last_week" ${spec.judge.baseline === "same_time_last_week" ? "selected" : ""}>对比上周同期</option>
           </select></div>
       </div>
-      <div class="field" style="margin-top:8px"><label style="font-size:11px">低置信升级阈值（0 关闭）</label>
+      <div class="field" style="margin-top:8px"><label style="font-size:11px">低置信升级阈值</label>
+        ${helpToggle("escalate-help")}
         <input id="judge-escalate" type="number" min="0" max="1" step="0.05" value="${spec.judge.escalate_below}" /></div>
-      <div class="pref-hint">推理档：规则判不了的条目录低于此阈值时交给模型裁决，裁决结果会缓存复用。</div>
+      ${helpPanel("escalate-help", "规则判不出、置信度低于此值的条目交给模型裁决，裁决结果会缓存复用。填 0 表示不升级。")}
     </div>
   `;
 
@@ -1632,11 +1782,11 @@ function renderRightInspector(): string {
   const route = spec.routes[0] ?? emptySpec().routes[0];
   const routesHtml = `
     <div class="insp-section">
-      <h4 class="insp-section-title">投递规则</h4>
+      <h4 class="insp-section-title">投递规则 ${helpToggle("route-help")}</h4>
       <div class="field" style="margin:0 0 8px"><label style="font-size:11px">最低级别</label>
         <select id="route-minsv">
           ${["info", "low", "medium", "high", "critical"]
-            .map((v) => `<option value="${v}" ${v === route.min_severity ? "selected" : ""}>${v}</option>`)
+            .map((v) => `<option value="${v}" ${v === route.min_severity ? "selected" : ""}>${SEV_LABELS[v] ?? v}</option>`)
             .join("")}
         </select></div>
       <div class="check-inline-row" style="margin-bottom:8px">
@@ -1647,12 +1797,12 @@ function renderRightInspector(): string {
           )
           .join("")}
       </div>
-      <div class="pref-hint">按 fingerprint 去重：重复的问题不重发，内容变化一定发。</div>
+      ${helpPanel("route-help", "只有达到「最低级别」的结论才会投递。同一问题按指纹去重：内容没变不重发，变了就发。")}
     </div>
   `;
 
   return `
-    <aside class="inspector">
+    <aside class="inspector" data-inspector-bot="${esc(bot.id)}">
       <div class="insp-head" style="padding:10px 14px;border-bottom:1px solid var(--hairline);margin-bottom:0">
         <div style="font-weight:600;font-size:var(--fs-sm);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">编辑 · ${esc(bot.name)}</div>
         <button id="btn-close-inspector" class="icon-btn" title="收起编辑面板">${icon("x", 15)}</button>
@@ -1667,8 +1817,8 @@ function renderRightInspector(): string {
 
         ${sourcesHtml}
         ${toolsHtml}
-        ${judgeHtml}
-        ${routesHtml}
+        ${legacy ? "" : judgeHtml}
+        ${legacy ? "" : routesHtml}
 
         <div class="insp-section">
           <h4 class="insp-section-title">健康</h4>
@@ -1693,14 +1843,14 @@ function renderRightInspector(): string {
         </div>
 
         <div class="insp-section">
-          <h4 class="insp-section-title">通知投递渠道</h4>
-          <div class="check-inline-row" style="margin-bottom:8px">
+          <h4 class="insp-section-title">${legacy ? "通知投递渠道" : "Webhook 设置"}</h4>
+          ${legacy ? `<div class="check-inline-row" style="margin-bottom:8px">
             ${["file", "feishu", "dingtalk", "wecom", "generic"]
               .map(
                 (ch) => `<label class="check-inline"><input type="checkbox" class="bot-cfg-channel" value="${ch}" ${selectedChannels.has(ch) ? "checked" : ""} /><span>${ch}</span></label>`
               )
               .join("")}
-          </div>
+          </div>` : ""}
           <div class="pref-row">
             <span class="pref-label">开启 Webhook 发送</span>
             <label class="switch"><input id="bot-cfg-notify-enabled" type="checkbox" ${notifyOn ? "checked" : ""} /><span class="slider"></span></label>
@@ -1715,7 +1865,10 @@ function renderRightInspector(): string {
           }
         </div>
 
-        <button id="btn-save-bot" class="btn btn-primary" style="width:100%">保存配置</button>
+      </div>
+      <div class="insp-footer">
+        <div id="bot-edit-error" class="sev-crit" role="status"></div>
+        <button id="btn-save-bot" class="btn btn-primary">保存配置</button>
       </div>
     </aside>
   `;
@@ -1918,6 +2071,8 @@ function render() {
   const root = document.getElementById("app");
   if (!root) return;
   // 整树重写会丢掉挂在旧节点上的弹层，先收掉，避免残留浮在屏幕上。
+  const priorInspector = root.querySelector<HTMLElement>(".inspector");
+  const inspectorScroll = priorInspector?.querySelector(".insp-body")?.scrollTop ?? 0;
   closeAnySelect();
   root.innerHTML = `
     <div class="ide-shell">
@@ -1935,6 +2090,10 @@ function render() {
   clampContextMenu();
   // 所有 select 换成自绘外观；原生元素保留为数据源，现有读写逻辑不变。
   enhanceSelectsIn(root);
+  const inspector = root.querySelector<HTMLElement>(".inspector");
+  if (inspector && inspector.dataset.inspectorBot === priorInspector?.dataset.inspectorBot) {
+    inspector.querySelector(".insp-body")?.scrollTo(0, inspectorScroll);
+  }
   bindEvents();
 }
 
@@ -1945,8 +2104,8 @@ async function runBot(botId: string) {
   if (state.runningBots.has(botId)) return;
   const target = state.bots.find((b) => b.id === botId);
   if (!target) return;
-  if (normalizeBotType(target.bot_type) === "custom") {
-    notify("该 Bot 尚未选择能力类型，请先在编辑面板中配置");
+  if (!specOf(target).sources.some((source) => source.enabled)) {
+    notify("该 Bot 尚未配置启用的数据源");
     return;
   }
   if (!target.enabled) {
@@ -1963,14 +2122,17 @@ async function runBot(botId: string) {
     state.latestRuns[botId] = res.run;
     const cached = state.botRunsCache[botId];
     state.botRunsCache[botId] = cached
-      ? [res.run, ...cached.filter((r) => r.id !== res.run.id)]
+      ? [res.run, ...cached.filter((r) => r.id !== res.run.id)].slice(0, 25)
       : await api.getBotRuns(botId, 25);
-    state.selectedSnapshot = null;
-    state.previewDigest = null;
-    state.previewLookbackHours = null;
-    state.previewAllHigh = null;
-    state.expandedFindingId = null;
-    notify(`运行完成：${res.run.output.summary}`);
+    if (activeBot()?.id === botId) {
+      state.selectedSnapshot = null;
+      state.previewDigest = null;
+      state.previewLookbackHours = null;
+      state.previewAllHigh = null;
+      state.expandedFindingId = null;
+    }
+    const statusLabel = res.run.status === "failed" ? "运行失败" : res.run.status === "partial" ? "部分完成" : "运行完成";
+    notify(`${statusLabel}：${res.run.error ?? res.run.output.summary}`);
   } catch (err) {
     notify(`运行失败: ${err}`);
   } finally {
@@ -2019,8 +2181,8 @@ async function clearBotRunsAction(botId: string) {
 }
 
 async function toggleBotEnabledAction(bot: BotRecord, nextEnabled: boolean) {
-  if (nextEnabled && normalizeBotType(bot.bot_type) === "custom") {
-    notify("请先在编辑面板中为该 Bot 选择能力类型");
+  if (nextEnabled && !specOf(bot).sources.some((source) => source.enabled)) {
+    notify("请先添加并保存至少一个启用的数据源");
     return;
   }
   try {
@@ -2073,7 +2235,6 @@ function initEditDraft(bot: BotRecord): EditBotDraft {
     name: bot.name,
     description: bot.description,
     promptOverride: bot.config.prompt_override,
-    aiInstruction: "",
   };
 }
 
@@ -2171,29 +2332,36 @@ function openScheduleModalFor(s: ScheduleRecord) {
   render();
 }
 
+async function runSchedule(scheduleId: string) {
+  notify("正在按计划执行目标 Bots...");
+  try {
+    const res = await api.executeScheduleNow(scheduleId);
+    state.bots = res.bots;
+    state.schedules = res.schedules;
+    state.status = res.status;
+    state.scheduler = res.scheduler;
+    for (const run of res.runs) {
+      state.latestRuns[run.bot_id] = run;
+      const cached = state.botRunsCache[run.bot_id];
+      if (cached) {
+        state.botRunsCache[run.bot_id] = [run, ...cached.filter((item) => item.id !== run.id)].slice(0, 25);
+      }
+    }
+    const status = res.schedules.find((schedule) => schedule.id === scheduleId)?.last_status;
+    const label = status === "failed" ? "调度失败" : status === "partial" ? "调度部分完成" : "调度完成";
+    notify(`${label}，共运行 ${res.runs.length} 个 Bot`);
+  } catch (err) {
+    notify(`执行失败: ${err}`);
+  }
+}
+
 function openScheduleContextMenu(s: ScheduleRecord, x: number, y: number) {
   const items: ContextMenuItem[] = [
     {
       kind: "action",
       label: "立即执行",
       iconName: "play",
-      onSelect: async () => {
-        notify("正在按计划执行目标 Bots...");
-        try {
-          const res = await api.executeScheduleNow(s.id);
-          state.bots = res.bots;
-          state.schedules = res.schedules;
-          state.status = res.status;
-          state.scheduler = res.scheduler;
-          for (const r of res.runs) {
-            state.latestRuns[r.bot_id] = r;
-          }
-          notify(`调度执行完成，共运行 ${res.runs.length} 个 Bot`);
-          render();
-        } catch (err) {
-          notify(`执行失败: ${err}`);
-        }
-      },
+      onSelect: () => runSchedule(s.id),
     },
     {
       kind: "action",
@@ -2326,41 +2494,28 @@ async function reloadPreview(bot: BotRecord) {
 }
 
 function collectSpec(bot: BotRecord): BotSpec {
-  const base = specOf(bot);
+  const base = state.editDraft?.botId === bot.id && state.editDraft.spec
+    ? state.editDraft.spec
+    : specOf(bot);
 
-  // --- sources
-  const sources: SourceSpec[] = [];
-  document.querySelectorAll<HTMLElement>("[data-src-idx]").forEach((el) => {});
-  const idxs = new Set<number>();
-  document.querySelectorAll<HTMLElement>(".source-adapter").forEach((el) => {
-    idxs.add(Number((el as HTMLElement).dataset.srcIdx));
-  });
-  for (const i of Array.from(idxs).sort((a, b) => a - b)) {
-    const adapter = (document.querySelector<HTMLSelectElement>(`.source-adapter[data-src-idx="${i}"]`)?.value ?? "").trim();
-    if (!adapter) continue;
-    const target = document.querySelector<HTMLInputElement>(`.source-target[data-src-idx="${i}"]`)?.value?.trim() ?? "";
-    const every = Number(document.querySelector<HTMLInputElement>(`.source-every[data-src-idx="${i}"]`)?.value || 300);
-    const win = Number(document.querySelector<HTMLInputElement>(`.source-window[data-src-idx="${i}"]`)?.value || 3600);
-    const enabled = document.querySelector<HTMLInputElement>(`.source-enabled[data-src-idx="${i}"]`)?.checked ?? true;
-    const paramsRaw = document.querySelector<HTMLTextAreaElement>(`.source-params[data-src-idx="${i}"]`)?.value ?? "{}";
-    let params: Record<string, unknown> = {};
-    try {
-      params = JSON.parse(paramsRaw || "{}");
-    } catch {
-      params = base.sources[i]?.params ?? {};
-    }
-    const prev = base.sources[i];
-    sources.push({
-      id: prev?.id || `src_${i}`,
+  const sources = [...document.querySelectorAll<HTMLElement>("[data-source-card]")].map((card) => {
+    const index = Number(card.dataset.sourceCard);
+    const previous = base.sources[index];
+    const adapter = card.querySelector<HTMLSelectElement>(".source-adapter")?.value ?? previous.adapter;
+    const every = card.querySelector<HTMLInputElement>(".source-every");
+    const window = card.querySelector<HTMLInputElement>(".source-window");
+    const params = collectSourceFields(card, adapter === "legacy" && !state.editDraft?.spec
+      ? bot.config.params
+      : previous.params, adapter === "legacy" ? normalizeBotType(bot.bot_type) : adapter);
+    return {
+      ...previous,
       adapter,
-      target,
-      enabled,
-      every_seconds: Math.max(30, every),
-      window_seconds: Math.max(60, win),
-      auth_ref: prev?.auth_ref ?? "",
-      params,
-    });
-  }
+      target: (card.querySelector<HTMLInputElement | HTMLSelectElement>(".source-target")?.value ?? "").trim() || previous.target,
+      enabled: card.querySelector<HTMLInputElement>(".source-enabled")?.checked ?? previous.enabled,
+      every_seconds: every ? Math.max(60, Math.trunc(Number(every.value || previous.every_seconds))) : previous.every_seconds,
+      window_seconds: window ? Math.max(60, Math.trunc(Number(window.value || previous.window_seconds))) : previous.window_seconds,      params,
+    };
+  });
 
   // --- predicates
   const predicates: Predicate[] = [];
@@ -2385,6 +2540,13 @@ function collectSpec(bot: BotRecord): BotSpec {
     .filter((c) => c.checked)
     .map((c) => c.value);
 
+  if (sources.some((source) => source.adapter === "legacy")) {
+    return { ...base, sources, health: {
+      ...base.health,
+      expected_every_seconds: Math.max(0, Number(document.querySelector<HTMLInputElement>("#health-every")?.value || 0)),
+    } };
+  }
+  const defaultRoute = emptySpec().routes[0];
   return {
     sources,
     judge: {
@@ -2397,11 +2559,12 @@ function collectSpec(bot: BotRecord): BotSpec {
     },
     routes: [
       {
+        ...defaultRoute,
+        ...base.routes[0],
         min_severity: (document.querySelector<HTMLSelectElement>("#route-minsv")?.value ?? "high") as Severity,
-        channels: channels.length ? channels : ["file"],
-        dedupe: "fingerprint",
-        throttle_per_hour: 0,
+        channels,
       },
+      ...base.routes.slice(1),
     ],
     health: {
       expected_every_seconds: Math.max(0, Number(document.querySelector<HTMLInputElement>("#health-every")?.value || 0)),
@@ -2411,10 +2574,11 @@ function collectSpec(bot: BotRecord): BotSpec {
 }
 
 function collectConnectorsConfig(bot: BotRecord): BotConfig {
-  const existing = bot.config;
-  const notify_channels = Array.from(document.querySelectorAll<HTMLInputElement>(".bot-cfg-channel"))
-    .filter((c) => c.checked)
-    .map((c) => c.value);
+  const existing = state.editDraft?.botId === bot.id ? state.editDraft.config ?? bot.config : bot.config;
+  const channelInputs = Array.from(document.querySelectorAll<HTMLInputElement>(".bot-cfg-channel"));
+  const notifyChannels = channelInputs.length
+    ? channelInputs.filter((input) => input.checked).map((input) => input.value)
+    : existing.notify_channels;
   const llmEl = document.getElementById("bot-cfg-llm-enabled") as HTMLInputElement | null;
   const notifyEl = document.getElementById("bot-cfg-notify-enabled") as HTMLInputElement | null;
   const promptEl = document.getElementById("edit-bot-prompt") as HTMLTextAreaElement | null;
@@ -2426,13 +2590,15 @@ function collectConnectorsConfig(bot: BotRecord): BotConfig {
   return {
     ...existing,
     avatar: chosenAvatar,
+    tool_ids: Array.from(document.querySelectorAll<HTMLInputElement>(".bot-tool-switch:checked"))
+      .map((element) => element.dataset.id!),
     prompt_override: promptEl ? promptEl.value.trim() : existing.prompt_override,
     llm_enabled: llmEl?.checked ?? existing.llm_enabled,
     llm_base_url: (document.getElementById("bot-cfg-llm-url") as HTMLInputElement)?.value.trim() ?? existing.llm_base_url,
     llm_api_key: (document.getElementById("bot-cfg-llm-key") as HTMLInputElement)?.value.trim() ?? existing.llm_api_key,
     llm_model: (document.getElementById("bot-cfg-llm-model") as HTMLInputElement)?.value.trim() ?? existing.llm_model,
     notify_enabled: notifyEl?.checked ?? existing.notify_enabled,
-    notify_channels: notify_channels.length > 0 ? notify_channels : ["file"],
+    notify_channels: notifyChannels.length ? notifyChannels : ["file"],
     webhook_feishu: (document.getElementById("bot-cfg-wh-feishu") as HTMLInputElement)?.value.trim() ?? existing.webhook_feishu,
     webhook_dingtalk: (document.getElementById("bot-cfg-wh-dingtalk") as HTMLInputElement)?.value.trim() ?? existing.webhook_dingtalk,
     webhook_wecom: (document.getElementById("bot-cfg-wh-wecom") as HTMLInputElement)?.value.trim() ?? existing.webhook_wecom,
@@ -2448,6 +2614,17 @@ function syncCreateDraftFromDom() {
 }
 
 function bindEvents() {
+  // 说明面板：全局绑定，展开状态存在 state 里，重渲染后保持。
+  document.querySelectorAll<HTMLElement>("[data-help-toggle]").forEach((el) => {
+    el.addEventListener("click", (ev) => {
+      ev.preventDefault();
+      const id = el.dataset.helpToggle!;
+      if (state.helpOpen.has(id)) state.helpOpen.delete(id);
+      else state.helpOpen.add(id);
+      render();
+    });
+  });
+
   document.getElementById("btn-theme")?.addEventListener("click", () => {
     state.theme = state.theme === "dark" ? "light" : "dark";
     render();
@@ -2667,18 +2844,11 @@ function bindEvents() {
       state.center = { kind: "bot", botId: res.bot.id };
       state.selectedSnapshot = null;
       state.previewDigest = null;
-      state.editDraft = null;
+      state.editDraft = initEditDraft(res.bot);
       state.cfgLlmExpanded = null;
       state.cfgNotifyExpanded = null;
-      // 右侧配置栏默认保持收起：中间窗口的引导按钮才是唯一的下一步入口，
-      // 两者同时出现会让人不知道该点哪个。
-      state.inspectorCollapsed = true;
-      notify(
-        tpl
-          ? `已创建「${res.bot.name}」，点击中间窗口的按钮补充具体配置`
-          : `已创建空白 Bot「${res.bot.name}」，点击中间窗口的按钮选择能力类型`
-      );
-      render();
+      state.inspectorCollapsed = false;
+      notify(`已创建「${res.bot.name}」`);
     } catch (err) {
       notify(`创建失败: ${err}`);
     }
@@ -2824,13 +2994,18 @@ function bindEvents() {
   // Active Bot & Edit Drawer Events
   const bot = activeBot();
   if (bot && state.center.kind === "bot") {
-    document.getElementById("btn-open-inspector-empty")?.addEventListener("click", () => {
+    const openEditor = () => {
+      if (!state.inspectorCollapsed) return;
       state.editDraft = initEditDraft(bot);
       state.cfgLlmExpanded = null;
       state.cfgNotifyExpanded = null;
       state.inspectorCollapsed = false;
       render();
-    });
+    };
+    document.getElementById("btn-open-inspector-empty")?.addEventListener("click", openEditor);
+    document.getElementById("btn-edit-active-bot")?.addEventListener("click", openEditor);
+    document.getElementById("btn-run-active-bot")?.addEventListener("click", () => runBot(bot.id));
+    document.getElementById("btn-enable-active-bot")?.addEventListener("click", () => toggleBotEnabledAction(bot, true));
 
     document.getElementById("btn-toggle-work")?.addEventListener("click", () => {
       state.workExpanded = !state.workExpanded;
@@ -2854,105 +3029,123 @@ function bindEvents() {
       state.editDraft = null;
       render();
     });
-    document.querySelectorAll<HTMLInputElement>(".bot-tool-switch").forEach((chk) => {
-      chk.addEventListener("change", async () => {
-        const toolId = chk.dataset.id!;
-        try {
-          syncEditDraftFromDom(bot);
-          const nextCfg = collectConnectorsConfig(bot);
-          const res = await api.updateBot({
-            id: bot.id,
-            name: bot.name,
-            description: bot.description,
-            botType: normalizeBotType(bot.bot_type),
-            enabled: bot.enabled,
-            config: nextCfg,
-          });
-          state.bots = res.bots;
-          notify(chk.checked ? `已绑定工具 ${toolId}` : `已移除工具 ${toolId}`);
-          render();
-        } catch (err) {
-          notify(`绑定失败: ${err}`);
-        }
-      });
-    });
-    document.getElementById("btn-open-ingest")?.addEventListener("click", () => {
+    const showEditError = (message: string) => {
+      const error = document.getElementById("bot-edit-error");
+      if (error) error.textContent = message;
+    };
+    // 任何一次成功保存/交互都把上一次的错误清掉，避免一条旧消息永远留在页脚。
+    const clearEditError = () => {
+      const error = document.getElementById("bot-edit-error");
+      if (error && error.textContent) error.textContent = "";
+    };
+    const editDraftSpec = (update: (spec: BotSpec) => void, expand?: () => void) => {
       syncEditDraftFromDom(bot);
-      state.showIngestModal = true;
-      render();
+      try {
+        const spec = collectSpec(bot);
+        update(spec);
+        state.editDraft!.spec = spec;
+        state.editDraft!.config = collectConnectorsConfig(bot);
+        expand?.();
+        clearEditError();
+        render();
+      } catch (err) {
+        showEditError(String(err));
+      }
+    };
+    document.getElementById("btn-open-ingest")?.addEventListener("click", () => {
+      editDraftSpec(() => {}, () => { state.showIngestModal = true; });
     });
     document.getElementById("btn-toggle-add-vuln-source")?.addEventListener("click", () => {
-      syncEditDraftFromDom(bot);
-      state.showAddVulnSourceForm = !state.showAddVulnSourceForm;
-      render();
+      editDraftSpec(() => {}, () => { state.showAddVulnSourceForm = !state.showAddVulnSourceForm; });
     });
-    document.querySelectorAll<HTMLInputElement>(".vp-src-switch").forEach((chk) => {
-      chk.addEventListener("change", async () => {
-        const srcId = chk.dataset.id!;
+    document.querySelectorAll<HTMLButtonElement>("[data-enable-radar-source]").forEach((button) => {
+      button.addEventListener("click", async () => {
+        const id = button.dataset.enableRadarSource!;
         try {
           syncEditDraftFromDom(bot);
-          if (chk.checked) {
-            const targetSrc = state.sources.find((s) => s.id === srcId);
-            if (targetSrc && !targetSrc.enabled) {
-              state.sources = await api.toggleSource(srcId, true);
-            }
-          }
-          const nextCfg = collectConnectorsConfig(bot);
-          const res = await api.updateBot({
-            id: bot.id,
-            name: bot.name,
-            description: bot.description,
-            botType: normalizeBotType(bot.bot_type),
-            enabled: bot.enabled,
-            config: nextCfg,
-          });
-          state.bots = res.bots;
-          notify(`${chk.checked ? "已启用" : "已关闭"}情报源 ${srcId}`);
+          const spec = collectSpec(bot);
+          const source = spec.sources.find((item) => item.adapter === "legacy")!;
+          const existing = Array.isArray(source.params.source_ids) ? source.params.source_ids : [];
+          source.params.source_ids = [...new Set([...existing.filter((item) => item !== "__none__"), id])];
+          state.editDraft!.spec = spec;
+          state.editDraft!.config = collectConnectorsConfig(bot);
+          state.sources = await api.toggleSource(id, true);
           render();
         } catch (err) {
-          notify(`切换失败: ${err}`);
+          showEditError(`启用失败：${err}`);
         }
       });
     });
     document.getElementById("btn-submit-add-source")?.addEventListener("click", async () => {
-      const id = (document.getElementById("new-src-id") as HTMLInputElement)?.value.trim();
-      const name = (document.getElementById("new-src-name") as HTMLInputElement)?.value.trim();
-      const kind = (document.getElementById("new-src-kind") as HTMLSelectElement)?.value;
-      const configJson = (document.getElementById("new-src-cfg") as HTMLTextAreaElement)?.value.trim() || "{}";
-      if (!id || !name) {
-        notify("请填写 ID 和名称");
+      const id = document.querySelector<HTMLInputElement>("#new-src-id")?.value.trim();
+      const name = document.querySelector<HTMLInputElement>("#new-src-name")?.value.trim();
+      const url = document.querySelector<HTMLInputElement>("#new-src-url");
+      if (!id || !name || !url?.value || !url.checkValidity() || !/^https?:\/\//i.test(url.value)) {
+        showEditError("请填写来源 ID、名称和有效的 HTTP(S) 订阅地址");
+        return;
+      }
+      if (state.sources.some((source) => source.id === id)) {
+        showEditError("已有来源使用此 ID");
         return;
       }
       try {
-        state.sources = await api.addCustomSource({ id, name, kind, tier: "T1_5", configJson });
+        syncEditDraftFromDom(bot);
+        const spec = collectSpec(bot);
+        const params = spec.sources.find((source) => source.adapter === "legacy")!.params;
+        const selected = Array.isArray(params.source_ids) ? params.source_ids : [];
+        params.source_ids = [...selected.filter((sourceId) => sourceId !== "__none__"), id];
+        state.editDraft!.spec = spec;
+        state.editDraft!.config = collectConnectorsConfig(bot);
+        state.sources = await api.addCustomSource({
+          id, name, kind: "rss", tier: "T1_5", configJson: JSON.stringify({ url: url.value.trim() }),
+        });
         state.showAddVulnSourceForm = false;
-        notify(`已添加漏洞源 ${name}`);
         render();
       } catch (err) {
-        notify(`添加失败: ${err}`);
+        showEditError(`添加失败：${err}`);
       }
     });
+    document.querySelectorAll(".source-adapter").forEach((select) => {
+      select.addEventListener("change", () => editDraftSpec(() => {}));
+    });
+    document.querySelectorAll<HTMLButtonElement>("[data-add-step]").forEach((button) => {
+      button.addEventListener("click", () => editDraftSpec((spec) => {
+        const params = spec.sources[Number(button.dataset.addStep)].params;
+        const steps = params.steps as CliTaskStep[];
+        steps.push({ tool_id: "", args: [], timeout_seconds: null, accept_nonzero: false });
+      }));
+    });
+    document.querySelectorAll<HTMLButtonElement>("[data-delete-step]").forEach((button) => {
+      button.addEventListener("click", () => editDraftSpec((spec) => {
+        const [source, step] = button.dataset.deleteStep!.split(":").map(Number);
+        (spec.sources[source].params.steps as CliTaskStep[]).splice(step, 1);
+      }));
+    });
+    document.querySelectorAll<HTMLButtonElement>("[data-edit-avatar]").forEach((button) => {
+      button.addEventListener("click", () => {
+        editDraftSpec(() => {}, () => { state.editDraft!.avatar = button.dataset.editAvatar!; });
+      });
+    });
     document.getElementById("bot-cfg-llm-enabled")?.addEventListener("change", (ev) => {
-      syncEditDraftFromDom(bot);
-      state.cfgLlmExpanded = (ev.target as HTMLInputElement).checked;
-      render();
+      editDraftSpec(() => {}, () => { state.cfgLlmExpanded = (ev.target as HTMLInputElement).checked; });
     });
     document.getElementById("bot-cfg-notify-enabled")?.addEventListener("change", (ev) => {
-      syncEditDraftFromDom(bot);
-      state.cfgNotifyExpanded = (ev.target as HTMLInputElement).checked;
-      render();
+      editDraftSpec(() => {}, () => { state.cfgNotifyExpanded = (ev.target as HTMLInputElement).checked; });
     });
     document.getElementById("btn-save-bot")?.addEventListener("click", async () => {
       syncEditDraftFromDom(bot);
       const name = (document.getElementById("edit-bot-name") as HTMLInputElement)?.value.trim();
       const desc = (document.getElementById("edit-bot-desc") as HTMLInputElement)?.value.trim() ?? "";
       if (!name) {
-        notify("Bot 名称不能为空");
+        showEditError("Bot 名称不能为空");
         return;
       }
-      const nextCfg = collectConnectorsConfig(bot);
-      const nextSpec = collectSpec(bot);
+      clearEditError();
       try {
+        const nextCfg = collectConnectorsConfig(bot);
+        const nextSpec = collectSpec(bot);
+        const legacySource = nextSpec.sources.find((source) => source.adapter === "legacy");
+        if (legacySource) nextCfg.params = legacySource.params;
         const res = await api.updateBot({
           id: bot.id,
           name,
@@ -2969,16 +3162,12 @@ function bindEvents() {
         notify("已保存 Bot 配置");
         render();
       } catch (err) {
-        notify(`保存失败: ${err}`);
+        showEditError(`保存失败：${err}`);
       }
     });
 
-    // ---- spec editor: sources
-    document.getElementById("btn-add-source")?.addEventListener("click", () => {
-      syncEditDraftFromDom(bot);
-      const spec = specOf(bot);
-      spec.sources.push({
-        id: `src_${Date.now().toString(36)}`,
+    document.getElementById("btn-add-source")?.addEventListener("click", () => {      editDraftSpec((spec) => spec.sources.push({
+        id: `src_${crypto.randomUUID()}`,
         adapter: "http-probe",
         target: "",
         enabled: true,
@@ -2986,90 +3175,26 @@ function bindEvents() {
         window_seconds: 3600,
         auth_ref: "",
         params: {},
-      });
-      // Persist immediately so the added row survives re-render.
-      void api
-        .updateBot({
-          id: bot.id,
-          name: bot.name,
-          description: bot.description,
-          botType: normalizeBotType(bot.bot_type),
-          enabled: bot.enabled,
-          config: bot.config,
-          spec,
-        })
-        .then((res) => {
-          state.bots = res.bots;
-          render();
-        });
+      }));
     });
     document.querySelectorAll<HTMLButtonElement>("[data-del-source]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        const i = Number(btn.dataset.delSource);
-        const spec = specOf(bot);
-        spec.sources.splice(i, 1);
-        void api
-          .updateBot({
-            id: bot.id,
-            name: bot.name,
-            description: bot.description,
-            botType: normalizeBotType(bot.bot_type),
-            enabled: bot.enabled,
-            config: bot.config,
-            spec,
-          })
-          .then((res) => {
-            state.bots = res.bots;
-            render();
-          });
+        editDraftSpec((spec) => spec.sources.splice(Number(btn.dataset.delSource), 1));
       });
     });
-
-    // ---- spec editor: predicates
     document.getElementById("btn-add-pred")?.addEventListener("click", () => {
-      const spec = specOf(bot);
-      spec.judge.predicates.push({
+      editDraftSpec((spec) => spec.judge.predicates.push({
         metric: "failed",
         op: "gt",
         value: 0,
         severity: "high",
         require_windows: 1,
         title_template: "",
-      });
-      void api
-        .updateBot({
-          id: bot.id,
-          name: bot.name,
-          description: bot.description,
-          botType: normalizeBotType(bot.bot_type),
-          enabled: bot.enabled,
-          config: bot.config,
-          spec,
-        })
-        .then((res) => {
-          state.bots = res.bots;
-          render();
-        });
+      }));
     });
     document.querySelectorAll<HTMLButtonElement>("[data-del-pred]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        const i = Number(btn.dataset.delPred);
-        const spec = specOf(bot);
-        spec.judge.predicates.splice(i, 1);
-        void api
-          .updateBot({
-            id: bot.id,
-            name: bot.name,
-            description: bot.description,
-            botType: normalizeBotType(bot.bot_type),
-            enabled: bot.enabled,
-            config: bot.config,
-            spec,
-          })
-          .then((res) => {
-            state.bots = res.bots;
-            render();
-          });
+        editDraftSpec((spec) => spec.judge.predicates.splice(Number(btn.dataset.delPred), 1));
       });
     });
   }
@@ -3116,25 +3241,16 @@ function bindEvents() {
       }
     });
   });
+  document.querySelectorAll<HTMLButtonElement>("[data-edit-sched]").forEach((button) => {
+    button.addEventListener("click", () => {
+      const schedule = state.schedules.find((item) => item.id === button.dataset.editSched);
+      if (schedule) openScheduleModalFor(schedule);
+    });
+  });
   document.querySelectorAll<HTMLButtonElement>("[data-run-sched]").forEach((btn) => {
     btn.addEventListener("click", async (ev) => {
       ev.stopPropagation();
-      const sid = btn.dataset.runSched!;
-      notify("正在按计划执行目标 Bots...");
-      try {
-        const res = await api.executeScheduleNow(sid);
-        state.bots = res.bots;
-        state.schedules = res.schedules;
-        state.status = res.status;
-        state.scheduler = res.scheduler;
-        for (const r of res.runs) {
-          state.latestRuns[r.bot_id] = r;
-        }
-        notify(`调度执行完成，共运行 ${res.runs.length} 个 Bot`);
-        render();
-      } catch (err) {
-        notify(`执行失败: ${err}`);
-      }
+      await runSchedule(btn.dataset.runSched!);
     });
   });
   document.querySelectorAll<HTMLButtonElement>("[data-wd]").forEach((btn) => {
@@ -3249,6 +3365,14 @@ async function refreshWorkspace() {
   state.scheduler = boot.scheduler;
   state.reportsDir = boot.reports_dir;
   state.runningBots = new Set(boot.running_bot_ids);
+  // 检测只影响说明文案；失败不应阻断启动。
+  if (!state.agentRuntime) {
+    try {
+      state.agentRuntime = await api.detectAgentRuntime();
+    } catch {
+      state.agentRuntime = null;
+    }
+  }
   if (state.center.kind === "bot" && !state.bots.some((b) => b.id === (state.center as { botId: string }).botId)) {
     if (state.bots[0]) {
       state.center = { kind: "bot", botId: state.bots[0].id };

@@ -438,6 +438,12 @@ fn bots_and_multi_target_schedules_crud_and_prune() {
     assert!(db.delete_bot("custom_ghsa_bot", "2026-12-08T09:01:00+08:00").unwrap());
     let updated_sched = db.get_schedule("morning_0900").unwrap().unwrap();
     assert_eq!(updated_sched.bot_ids, vec!["vuln_daily_radar".to_string()]);
+
+    assert!(db.delete_bot("vuln_daily_radar", "2026-12-08T09:02:00+08:00").unwrap());
+    assert!(db.delete_schedule("morning_0900").unwrap());
+    ensure_initialized(&db, &paths).unwrap();
+    assert!(db.list_bots().unwrap().is_empty());
+    assert!(db.list_schedules().unwrap().is_empty());
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -1078,14 +1084,17 @@ async fn cli_tool_captures_output_and_nonzero_semantics() {
         id: "false".into(),
         name: "False".into(),
         kind: "cli".into(),
-        command: "/bin/false".into(),
+        command: "/bin/sh".into(),
+        args_template: vec!["-c".into(), "exit 1".into()],
         allow_exec: true,
         ..ToolRecord::default()
     };
     let strict = invoke_tool(&failing, &[], &run_dir, None, false, 1000).await;
     assert_eq!(strict.status, "failed");
+    assert_eq!(strict.exit_code, Some(1));
     let lenient = invoke_tool(&failing, &[], &run_dir, None, true, 1000).await;
     assert_eq!(lenient.status, "ok");
+    assert_eq!(lenient.exit_code, Some(1));
 
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -1135,6 +1144,7 @@ async fn cli_task_bot_runs_registered_tools_and_reports() {
         &ToolRecord {
             id: "echo_tool".into(),
             name: "Echo".into(),
+            exclusive: true,
             kind: "cli".into(),
             command: "/bin/echo".into(),
             allow_exec: true,
@@ -1149,10 +1159,11 @@ async fn cli_task_bot_runs_registered_tools_and_reports() {
         params: serde_json::json!({
             "steps": [
                 {"tool_id": "echo_tool", "args": ["step-one"], "timeout_seconds": null, "accept_nonzero": false},
-                {"tool_id": "missing_tool", "args": [], "timeout_seconds": null, "accept_nonzero": false}
+                {"tool_id": "missing_tool", "args": [], "timeout_seconds": null, "accept_nonzero": false},
+                {"tool_id": "echo_tool", "args": ["step-three"], "timeout_seconds": null, "accept_nonzero": false}
             ],
             "max_output_chars": 2000,
-            "stop_on_failure": false
+            "stop_on_failure": true
         }),
         tool_ids: vec!["echo_tool".into()],
         ..BotConfig::default()
@@ -1193,6 +1204,25 @@ async fn cli_task_bot_runs_registered_tools_and_reports() {
     assert_eq!(steps[1]["payload"]["status"], "failed");
     // A failed step surfaces as a finding (the adapter itself observed fine).
     assert!(rec.focus_count >= 1, "failed step must raise a finding");
+
+    let mut keep_going = cfg;
+    keep_going.params["stop_on_failure"] = json!(false);
+    db.upsert_bot("cli_bot", "CLI Bot", "", "cli_task", true, &keep_going, "2026-12-08T09:00:00+08:00").unwrap();
+    let uninterrupted = run_bot(&db, &paths, "cli_bot", &BotRunOptions {
+        deliver: false, ..BotRunOptions::default()
+    }).await.unwrap();
+    let observed = uninterrupted.output.payload["observations"].as_array().unwrap();
+    assert_eq!(observed.len(), 3);
+    assert_eq!(observed[2]["payload"]["stdout"].as_str().unwrap().trim(), "step-three");
+
+    keep_going.tool_ids.clear();
+    db.upsert_bot("unbound_cli", "Unbound CLI", "", "cli_task", true, &keep_going, "2026-12-08T09:00:00+08:00").unwrap();
+    let refused = run_bot(&db, &paths, "unbound_cli", &BotRunOptions {
+        deliver: false, ..BotRunOptions::default()
+    }).await.unwrap();
+    let first = &refused.output.payload["observations"][0]["payload"];
+    assert_eq!(first["status"], "failed");
+    assert_eq!(first["error"], "独占工具未绑定到此 Bot");
 
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -1523,15 +1553,22 @@ async fn a_failing_source_never_reports_all_clear() {
 
     // Unknown adapter -> the run must surface an error, not zero findings.
     let spec = BotSpec {
-        sources: vec![SourceSpec {
-            id: "bad".into(),
-            adapter: "does-not-exist".into(),
-            ..SourceSpec::default()
-        }],
+        sources: vec![
+            SourceSpec {
+                id: "bad".into(),
+                adapter: "http-probe".into(),
+                ..SourceSpec::default()
+            },
+            SourceSpec {
+                id: "off".into(),
+                adapter: "test".into(),
+                enabled: false,
+                ..SourceSpec::default()
+            },
+        ],
         ..BotSpec::default()
     };
-    let bot = db
-        .upsert_bot_with_spec(
+    db.upsert_bot_with_spec(
             "broken",
             "坏源",
             "",
@@ -1555,6 +1592,14 @@ async fn a_failing_source_never_reports_all_clear() {
     assert_eq!(rec.status, "failed");
     assert!(rec.all_sources_failed);
     assert!(rec.error.is_some());
+
+    let preview = run_bot(
+        &db, &paths, "broken",
+        &BotRunOptions { dry_run: true, ..BotRunOptions::default() },
+    ).await.unwrap();
+    assert_eq!(preview.status, "failed");
+    assert!(!preview.error.unwrap().contains("退避中"));
+    assert_eq!(db.list_bot_runs("broken", 10).unwrap().len(), 1);
 
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -1915,4 +1960,382 @@ fn data_dir_migrates_from_pre_rename_location() {
     assert!(legacy.join("vuln_radar.db").exists());
 
     let _ = fs::remove_dir_all(base);
+}
+
+async fn http_fixture(
+    replies: Vec<(&'static str, &'static str)>,
+) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move {
+        let mut bodies = Vec::new();
+        for (status, body) in replies {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                if stream.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some(raw) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = raw.trim().parse().unwrap();
+                }
+            }
+            let mut request = vec![0; length];
+            stream.read_exact(&mut request).await.unwrap();
+            bodies.push(String::from_utf8(request).unwrap());
+            stream
+                .get_mut()
+                .write_all(
+                    format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len(),
+            )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        }
+        bodies
+    });
+    (url, task)
+}
+
+#[tokio::test]
+async fn http_bot_checks_real_status_and_keywords_from_legacy_config() {
+    let dir = temp_dir("http_status_keyword");
+    let paths = RuntimePaths::from_data_dir(&dir);
+    let db = Database::open(&paths.db_path).unwrap();
+    let now = "2026-12-08T09:00:00+08:00";
+    db.save_settings(
+        &AppSettings {
+            allow_private_network: true,
+            ..AppSettings::default()
+        },
+        now,
+    )
+    .unwrap();
+    let (url, server) = http_fixture(vec![
+        ("201 Created", ""),
+        ("200 OK", "healthy"),
+        ("404 Not Found", ""),
+    ])
+    .await;
+    let config = BotConfig {
+        params: json!({"targets": [
+            {"name": "Wrong status", "url": format!("{url}/status"), "expect_status": 200},
+            {"name": "Missing keyword", "url": format!("{url}/body"), "keyword": "ready"},
+            {"name": "Expected 404", "url": format!("{url}/missing"), "expect_status": 404}
+        ]}),
+        ..BotConfig::default()
+    };
+    db.upsert_bot("http_qa", "HTTP QA", "", "http_monitor", true, &config, now)
+        .unwrap();
+
+    let run = run_bot(
+        &db,
+        &paths,
+        "http_qa",
+        &BotRunOptions {
+            dry_run: true,
+            ..BotRunOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    server.await.unwrap();
+    let probes = run.output.payload["observations"].as_array().unwrap();
+    assert_eq!(probes[0]["payload"]["status_code"], 201);
+    assert_eq!(probes[0]["payload"]["ok"], false);
+    assert_eq!(probes[1]["payload"]["name"], "Missing keyword");
+    assert!(probes[1]["payload"]["error"]
+        .as_str()
+        .unwrap()
+        .contains("ready"));
+    assert_eq!(probes[2]["payload"]["status_code"], 404);
+    assert_eq!(probes[2]["payload"]["ok"], true);
+    assert_eq!(run.focus_count, 2);
+    assert_eq!(run.id, 0);
+    assert_eq!(run.deliveries[0].status, "preview");
+    assert!(db.list_observations("http_qa", "").unwrap().is_empty());
+    assert!(db.list_findings("http_qa", 10).unwrap().is_empty());
+    assert!(db.list_bot_runs("http_qa", 10).unwrap().is_empty());
+    assert!(!paths.reports_dir.join("http_qa").exists());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn notification_routes_filter_and_dedupe_each_channel_independently() {
+    use faro_core::models::RouteSpec;
+
+    let dir = temp_dir("route_isolation");
+    let paths = RuntimePaths::from_data_dir(&dir);
+    let db = Database::open(&paths.db_path).unwrap();
+    let now = "2026-12-08T09:00:00+08:00";
+    let (url, server) = http_fixture(vec![("200 OK", "{}"), ("200 OK", "{}")]).await;
+    db.save_settings(
+        &AppSettings {
+            allow_private_network: true,
+            ..AppSettings::default()
+        },
+        now,
+    )
+    .unwrap();
+    let config = BotConfig {
+        notify_enabled: true,
+        notify_channels: vec!["file".into()],
+        webhook_generic: url,
+        ..BotConfig::default()
+    };
+    let mut spec = BotSpec {
+        sources: vec![SourceSpec {
+            id: "fixture".into(),
+            adapter: "test".into(),
+            params: json!({"samples":[
+                {"subject": "webhook-only", "urgent": 1, "content": "v1"},
+                {"subject": "archive-only", "info": 1},
+            ]}),
+            ..SourceSpec::default()
+        }],
+        judge: JudgeSpec {
+            predicates: vec![
+                Predicate {
+                    metric: "urgent".into(),
+                    severity: Severity::Critical,
+                    title_template: "Webhook route".into(),
+                    require_windows: 1,
+                    ..Predicate::default()
+                },
+                Predicate {
+                    metric: "info".into(),
+                    severity: Severity::Medium,
+                    title_template: "Archive route".into(),
+                    require_windows: 1,
+                    ..Predicate::default()
+                },
+            ],
+            ..JudgeSpec::default()
+        },
+        routes: vec![RouteSpec {
+            min_severity: Severity::Medium,
+            ..RouteSpec::default()
+        }],
+        ..BotSpec::default()
+    };
+    let save = |spec: &BotSpec| {
+        db.upsert_bot_with_spec(
+            "routes",
+            "Routes QA",
+            "",
+            "custom",
+            true,
+            &config,
+            Some(spec),
+            now,
+        )
+        .unwrap();
+    };
+    save(&spec);
+    let opts = BotRunOptions {
+        date: Some("2026-12-08".into()),
+        ..BotRunOptions::default()
+    };
+    let first = run_bot(&db, &paths, "routes", &opts).await.unwrap();
+    assert_eq!(first.deliveries[0].channel_id, "file");
+    assert_eq!(first.focus_count + first.secondary_count, 2);
+
+    spec.routes.push(RouteSpec {
+        min_severity: Severity::Critical,
+        channels: vec!["generic".into()],
+        ..RouteSpec::default()
+    });
+    save(&spec);
+    let second = run_bot(&db, &paths, "routes", &opts).await.unwrap();
+    assert_eq!(second.deliveries.len(), 1);
+    assert_eq!(second.deliveries[0].channel_id, "generic");
+    assert_eq!(second.deliveries[0].status, "sent");
+    let repeat = run_bot(&db, &paths, "routes", &opts).await.unwrap();
+    assert!(repeat.deliveries.is_empty());
+
+    spec.sources[0].params["samples"][0]["content"] = json!("v2");
+    save(&spec);
+    let changed = run_bot(&db, &paths, "routes", &opts).await.unwrap();
+    assert!(changed
+        .deliveries
+        .iter()
+        .any(|r| r.channel_id == "generic" && r.status == "sent"));
+    let bodies = server.await.unwrap();
+    assert_eq!(bodies.len(), 2);
+    for body in bodies {
+        assert!(body.contains("Webhook route"));
+        assert!(!body.contains("Archive route"));
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn schedules_surface_partial_and_skipped_bot_runs() {
+    use faro_core::scheduler::{run_schedule_now, SchedulerController};
+
+    let dir = temp_dir("schedule_partial");
+    let paths = RuntimePaths::from_data_dir(&dir);
+    let db = Database::open(&paths.db_path).unwrap();
+    let now = "2026-12-08T09:00:00+08:00";
+    let spec = BotSpec {
+        sources: vec![
+            SourceSpec {
+                id: "working".into(),
+                adapter: "test".into(),
+                ..SourceSpec::default()
+            },
+            SourceSpec {
+                id: "missing".into(),
+                adapter: "unknown".into(),
+                ..SourceSpec::default()
+            },
+        ],
+        ..BotSpec::default()
+    };
+    db.upsert_bot_with_spec(
+        "mixed",
+        "Mixed",
+        "",
+        "custom",
+        true,
+        &BotConfig::default(),
+        Some(&spec),
+        now,
+    )
+    .unwrap();
+    db.upsert_schedule("qa", "QA", true, 9, 0, &[1], &["mixed".into()], now)
+        .unwrap();
+    let controller = SchedulerController::new();
+
+    let runs = run_schedule_now(&db, &paths, &controller, "qa", "manual", None)
+        .await
+        .unwrap();
+    assert_eq!(runs[0].status, "partial");
+    assert_eq!(
+        db.get_schedule("qa")
+            .unwrap()
+            .unwrap()
+            .last_status
+            .as_deref(),
+        Some("partial")
+    );
+
+    assert!(controller.try_acquire_bot("mixed"));
+    let blocked = run_schedule_now(&db, &paths, &controller, "qa", "manual", None)
+        .await
+        .unwrap();
+    assert!(blocked.is_empty());
+    assert_eq!(
+        db.get_schedule("qa")
+            .unwrap()
+            .unwrap()
+            .last_status
+            .as_deref(),
+        Some("failed")
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn consecutive_windows_use_latest_persisted_samples() {
+    let dir = temp_dir("window_history");
+    let paths = RuntimePaths::from_data_dir(&dir);
+    let db = Database::open(&paths.db_path).unwrap();
+    let mut spec = BotSpec {
+        sources: vec![SourceSpec {
+            id: "source".into(),
+            adapter: "test".into(),
+            ..SourceSpec::default()
+        }],
+        judge: JudgeSpec {
+            predicates: vec![Predicate {
+                metric: "value".into(),
+                value: 10.0,
+                require_windows: 2,
+                ..Predicate::default()
+            }],
+            ..JudgeSpec::default()
+        },
+        ..BotSpec::default()
+    };
+    for (value, expected) in [(20, 0), (5, 0), (30, 0), (40, 1)] {
+        spec.sources[0].params = json!({"samples":[{"subject": "sample", "value": value}]});
+        db.upsert_bot_with_spec(
+            "windows",
+            "Windows",
+            "",
+            "custom",
+            true,
+            &BotConfig::default(),
+            Some(&spec),
+            "2026-12-08T09:00:00+08:00",
+        )
+        .unwrap();
+        let run = run_bot(&db, &paths, "windows", &BotRunOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(run.output.item_count, expected, "value {value}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn agent_manifest_uses_bot_bindings_and_source_allowlist() {
+    let dir = temp_dir("agent_manifest");
+    let paths = RuntimePaths::from_data_dir(&dir);
+    let db = Database::open(&paths.db_path).unwrap();
+    let now = "2026-12-08T09:00:00+08:00";
+    let bridge = dir.join("stub-bridge.sh");
+    std::fs::write(
+        &bridge,
+        r#"request=$(cat)
+case "$request" in
+  *'"id":"unbound"'*|*'"id":"filtered"'*) exit 2 ;;
+  *'"id":"bound"'*) printf '%s\n' '{"type":"text","text":"stub report"}' ;;
+  *) exit 3 ;;
+esac
+"#,
+    )
+    .unwrap();
+    for id in ["bound", "filtered", "unbound"] {
+        db.upsert_tool(
+            &ToolRecord {
+                id: id.into(),
+                name: id.into(),
+                kind: "cli".into(),
+                command: "/bin/echo".into(),
+                allow_exec: true,
+                ..ToolRecord::default()
+            },
+            now,
+        )
+        .unwrap();
+    }
+    let cfg = BotConfig {
+        params: json!({
+            "instruction": "Summarize test output",
+            "bridge_command": "/bin/sh",
+            "bridge_script": bridge,
+            "allowed_tool_ids": ["bound", "unbound"],
+        }),
+        tool_ids: vec!["bound".into(), "filtered".into()],
+        ..BotConfig::default()
+    };
+    db.upsert_bot("agent_qa", "Agent QA", "", "agent_task", true, &cfg, now)
+        .unwrap();
+    let run = run_bot(&db, &paths, "agent_qa", &BotRunOptions::default())
+        .await
+        .unwrap();
+    let report = &run.output.payload["observations"][0]["payload"];
+    assert_eq!(report["tools_available"], 1);
+    assert_eq!(report["text"], "stub report");
+    assert!(report["error"].is_null());
+    let _ = std::fs::remove_dir_all(dir);
 }
