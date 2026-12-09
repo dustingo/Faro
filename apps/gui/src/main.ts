@@ -40,6 +40,7 @@ import {
   tierOfBotType,
   type BotTemplate,
 } from "./templates";
+import { closeAnySelect, enhanceSelectsIn } from "./select";
 
 /** "custom" = 创建时未套用任何模板，能力类型留待编辑面板再定。 */
 type BotKind =
@@ -1916,6 +1917,8 @@ function render() {
   applyTheme();
   const root = document.getElementById("app");
   if (!root) return;
+  // 整树重写会丢掉挂在旧节点上的弹层，先收掉，避免残留浮在屏幕上。
+  closeAnySelect();
   root.innerHTML = `
     <div class="ide-shell">
       ${renderLeftRail()}
@@ -1930,6 +1933,8 @@ function render() {
     ${state.toast ? `<div class="toast">${esc(state.toast)}</div>` : ""}
   `;
   clampContextMenu();
+  // 所有 select 换成自绘外观；原生元素保留为数据源，现有读写逻辑不变。
+  enhanceSelectsIn(root);
   bindEvents();
 }
 
