@@ -156,7 +156,8 @@ export interface AppSettings {
   max_runs_per_bot: number;
 }
 
-export interface VulnRadarParams {
+/** Mirrors the Rust `VulnScanParams` in `crates/core/src/models.rs`. */
+export interface VulnScanParams {
   source_ids: string[];
   lookback_hours: number;
   all_high: boolean;

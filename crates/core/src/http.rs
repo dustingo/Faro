@@ -10,7 +10,7 @@ use thiserror::Error;
 use tokio::net::lookup_host;
 use url::Url;
 
-pub const DEFAULT_USER_AGENT: &str = "VulnRadar/0.2 (+https://github.com/KKKKhazix/AIHOT-inspired)";
+pub const DEFAULT_USER_AGENT: &str = "Faro/0.2 (+https://github.com/KKKKhazix/AIHOT-inspired)";
 pub const DEFAULT_MAX_BYTES: usize = 10 * 1024 * 1024;
 
 #[derive(Debug, Error)]

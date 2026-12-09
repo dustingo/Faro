@@ -68,7 +68,7 @@
       "tier": "T1_5",
       "enabled": false,
       "config": {
-        "notes": "https://avd.aliyun.com/high-risk/list 存在阿里云 WAF 反爬质询(Punish-Type: sigchl)，不直接做网页绕过抓取；请使用合规导出文件通过 `vuln-radar ingest --source avd_external --file <path>` 推入，或填入内部授权 JSON 接口 url。",
+        "notes": "https://avd.aliyun.com/high-risk/list 存在阿里云 WAF 反爬质询(Punish-Type: sigchl)，不直接做网页绕过抓取；请使用合规导出文件通过 `faro ingest --source avd_external --file <path>` 推入，或填入内部授权 JSON 接口 url。",
         "file": "data/avd_export.jsonl",
         "utc_offset": "+08:00",
         "curated_focus": true

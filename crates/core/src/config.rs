@@ -120,7 +120,7 @@ impl Default for AppSettings {
 impl AppSettings {
     /// 允许环境变量覆盖持久化设置（方便 Linux CI / 容器场景；安全阀仅 `'true'` 生效）。
     pub fn apply_env_overrides(&mut self) {
-        if let Ok(v) = std::env::var("VULN_RADAR_SCHEDULE_ENABLED") {
+        if let Some(v) = env_var_any(&["FARO_SCHEDULE_ENABLED", "VULN_RADAR_SCHEDULE_ENABLED"]) {
             self.schedule_enabled = v.trim() == "true";
         }
         if let Ok(v) = std::env::var("LLM_ENABLED") {
@@ -274,10 +274,13 @@ impl RuntimePaths {
         }
     }
 
+    /// Explicit data dir, used by tests and by callers that already resolved one.
+    /// Kept consistent with `discover()`: the database is `faro.db`, not the
+    /// pre-rename `vuln_radar.db`.
     pub fn from_data_dir(data_dir: impl AsRef<Path>) -> Self {
         let dir = data_dir.as_ref().to_path_buf();
         Self {
-            db_path: dir.join("vuln_radar.db"),
+            db_path: dir.join("faro.db"),
             reports_dir: dir.join("reports"),
             sources_path: None,
             prompts_dir: None,
