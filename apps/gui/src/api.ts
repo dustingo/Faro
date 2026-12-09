@@ -191,9 +191,63 @@ export interface AiBriefParams {
   max_context_chars: number;
 }
 
+export interface CliTaskStep {
+  tool_id: string;
+  args: string[];
+  timeout_seconds: number | null;
+  accept_nonzero: boolean;
+}
+
+export interface CliTaskParams {
+  steps: CliTaskStep[];
+  max_output_chars: number;
+  stop_on_failure: boolean;
+}
+
+export interface AgentTaskParams {
+  instruction: string;
+  bridge_command: string;
+  bridge_script: string;
+  timeout_seconds: number;
+  max_turns: number;
+  allowed_tool_ids: string[];
+}
+
+export interface ToolRecord {
+  id: string;
+  name: string;
+  kind: string;
+  description: string;
+  enabled: boolean;
+  command: string;
+  args_template: string[];
+  working_dir: string;
+  env: Array<[string, string]>;
+  timeout_seconds: number;
+  allow_exec: boolean;
+  exclusive: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ToolInvocation {
+  tool_id: string;
+  tool_name: string;
+  kind: string;
+  status: string;
+  exit_code: number | null;
+  duration_ms: number;
+  stdout: string;
+  stderr: string;
+  truncated: boolean;
+  error: string | null;
+  parsed_json: Record<string, unknown> | null;
+}
+
 export interface BotConfig {
   params: Record<string, unknown>;
   avatar?: string;
+  tool_ids?: string[];
   llm_enabled: boolean;
   llm_base_url: string;
   llm_api_key: string;
@@ -215,6 +269,7 @@ export interface BotRecord {
   bot_type: string;
   enabled: boolean;
   config: BotConfig;
+  spec?: BotSpec | null;
   created_at: string;
   updated_at: string;
   last_run_at: string | null;
@@ -273,6 +328,7 @@ export interface WorkspaceBootstrapPayload {
   bots: BotRecord[];
   schedules: ScheduleRecord[];
   sources: SourceRecord[];
+  tools: ToolRecord[];
   settings: AppSettings;
   latest_runs: Record<string, BotRunRecord>;
   status: StatusSummary;
@@ -323,44 +379,122 @@ export interface SettingsSavedPayload {
   scheduler: SchedulerState;
 }
 
-export function extractVulnParams(cfg: BotConfig): VulnRadarParams {
-  const p = (cfg.params ?? {}) as Partial<VulnRadarParams>;
+export interface ToolDeletedPayload {
+  tools: ToolRecord[];
+  bots: BotRecord[];
+}
+
+// ============================================================================
+// Unified Bot spec — mirrors crates/core/src/models.rs
+// ============================================================================
+
+export type Severity = "info" | "low" | "medium" | "high" | "critical";
+
+export interface SourceSpec {
+  id: string;
+  adapter: string;
+  target: string;
+  enabled: boolean;
+  every_seconds: number;
+  window_seconds: number;
+  auth_ref: string;
+  params: Record<string, unknown>;
+}
+
+export interface Predicate {
+  metric: string;
+  op: string;
+  value: number;
+  severity: Severity;
+  require_windows: number;
+  title_template: string;
+}
+
+export interface JudgeSpec {
+  aggregation: string;
+  baseline: string;
+  predicates: Predicate[];
+  corroboration: string;
+  on_source_error: string;
+  escalate_below: number;
+}
+
+export interface RouteSpec {
+  min_severity: Severity;
+  channels: string[];
+  dedupe: string;
+  throttle_per_hour: number;
+}
+
+export interface HealthSpec {
+  expected_every_seconds: number;
+  grace_seconds: number;
+}
+
+export interface BotSpec {
+  sources: SourceSpec[];
+  judge: JudgeSpec;
+  routes: RouteSpec[];
+  health: HealthSpec;
+}
+
+export interface Finding {
+  id: string;
+  bot_id: string;
+  kind: string;
+  subject: string;
+  severity: Severity;
+  title: string;
+  summary: string;
+  url: string | null;
+  attributes: Record<string, unknown>;
+  confidence: number;
+  provenance: string;
+  state: string;
+  fingerprint: string;
+  first_seen_at: string;
+  last_seen_at: string;
+}
+
+export const ADAPTER_CATALOG: Array<{ id: string; label: string; hint: string }> = [
+  { id: "http-probe", label: "HTTP 探测", hint: "探测端点状态码与延迟" },
+  { id: "cli", label: "CLI 工具", hint: "执行已注册的 CLI 工具" },
+  { id: "agent", label: "Agent", hint: "交由 Agent 运行时调研" },
+  { id: "bot-findings", label: "上游 Bot", hint: "读取另一个 Bot 的结论" },
+  { id: "test", label: "自检源", hint: "固定样本，用于验证规则" },
+];
+
+export function emptySpec(): BotSpec {
   return {
-    source_ids: Array.isArray(p.source_ids) ? p.source_ids : ["cisa_kev", "ghsa", "redhat_cve", "nvd_cve"],
-    lookback_hours: typeof p.lookback_hours === "number" ? p.lookback_hours : 24,
-    all_high: Boolean(p.all_high),
-    include_backfill: Boolean(p.include_backfill),
-    github_token: p.github_token ?? "",
-    nvd_api_key: p.nvd_api_key ?? "",
+    sources: [],
+    judge: {
+      aggregation: "last",
+      baseline: "none",
+      predicates: [],
+      corroboration: "any",
+      on_source_error: "unknown",
+      escalate_below: 0,
+    },
+    routes: [{ min_severity: "high", channels: ["file"], dedupe: "fingerprint", throttle_per_hour: 0 }],
+    health: { expected_every_seconds: 0, grace_seconds: 900 },
   };
 }
 
-export function extractRssParams(cfg: BotConfig): RssDigestParams {
-  const p = (cfg.params ?? {}) as Partial<RssDigestParams>;
+/** Normalise whatever the backend returned into a complete spec. */
+export function specOf(bot: BotRecord): BotSpec {
+  const raw = (bot.spec ?? null) as Partial<BotSpec> | null;
+  const base = emptySpec();
+  if (!raw) return base;
   return {
-    feed_urls: Array.isArray(p.feed_urls) ? p.feed_urls : [],
-    lookback_hours: typeof p.lookback_hours === "number" ? p.lookback_hours : 24,
-    keywords: Array.isArray(p.keywords) ? p.keywords : [],
-    max_items: typeof p.max_items === "number" ? p.max_items : 25,
+    sources: Array.isArray(raw.sources) ? raw.sources : [],
+    judge: { ...base.judge, ...(raw.judge ?? {}) },
+    routes: Array.isArray(raw.routes) && raw.routes.length ? raw.routes : base.routes,
+    health: { ...base.health, ...(raw.health ?? {}) },
   };
 }
 
-export function extractHttpParams(cfg: BotConfig): HttpMonitorParams {
-  const p = (cfg.params ?? {}) as Partial<HttpMonitorParams>;
-  return {
-    targets: Array.isArray(p.targets) ? p.targets : [],
-    timeout_seconds: typeof p.timeout_seconds === "number" ? p.timeout_seconds : 15,
-    notify_on_failure_only: p.notify_on_failure_only ?? true,
-  };
-}
-
-export function extractAiParams(cfg: BotConfig): AiBriefParams {
-  const p = (cfg.params ?? {}) as Partial<AiBriefParams>;
-  return {
-    instruction: p.instruction ?? "",
-    reference_urls: Array.isArray(p.reference_urls) ? p.reference_urls : [],
-    max_context_chars: typeof p.max_context_chars === "number" ? p.max_context_chars : 4000,
-  };
+export function toolIdsOf(cfg: BotConfig): string[] {
+  return Array.isArray(cfg.tool_ids) ? cfg.tool_ids : [];
 }
 
 const isTauriRuntime = (): boolean =>
@@ -440,7 +574,7 @@ function buildPreviewFallback(): WorkspaceBootstrapPayload {
     webhook_generic: "",
   };
   const bots: BotRecord[] = [
-    { id: "vuln_daily_radar", name: "高危漏洞雷达", description: "内置安全能力 Bot：聚合过去 24H 多源高危漏洞与外部 AVD 导入", bot_type: "vuln_radar", enabled: true, config: baseCfg, created_at: "2026-12-08T09:00:00+08:00", updated_at: "2026-12-08T09:00:00+08:00", last_run_at: "2026-12-08T09:00:16+08:00", last_status: "ok", last_focus_count: 1, last_secondary_count: 0, last_error: null },
+    { id: "vuln_daily_radar", name: "高危漏洞雷达", description: "内置安全能力 Bot：聚合过去 24H 多源高危漏洞与外部 AVD 导入", bot_type: "faro", spec: emptySpec(), enabled: true, config: baseCfg, created_at: "2026-12-08T09:00:00+08:00", updated_at: "2026-12-08T09:00:00+08:00", last_run_at: "2026-12-08T09:00:16+08:00", last_status: "ok", last_focus_count: 1, last_secondary_count: 0, last_error: null },
   ];
   const schedules: ScheduleRecord[] = [
     { id: "morning_0900", name: "每日 09:00 定时巡检", enabled: true, hour: 9, minute: 0, weekdays: [1, 2, 3, 4, 5, 6, 7], bot_ids: ["vuln_daily_radar"], last_run_date: "2026-12-08", last_run_at: "2026-12-08T09:00:02+08:00", last_status: "ok", next_run_at: "2026-12-09T09:00:00+08:00", created_at: "2026-12-08T09:00:00+08:00", updated_at: "2026-12-08T09:00:00+08:00" },
@@ -459,7 +593,7 @@ function buildPreviewFallback(): WorkspaceBootstrapPayload {
     focus_count: 1,
     secondary_count: 0,
     all_sources_failed: false,
-    output: { kind: "vuln_radar", title: "高危漏洞雷达", summary: "重点高危 1 条 · 次要 0 条", item_count: 1, markdown: sampleDigest.markdown, payload: sampleDigest as unknown as Record<string, unknown> },
+    output: { kind: "faro", title: "高危漏洞雷达", summary: "重点高危 1 条 · 次要 0 条", item_count: 1, markdown: sampleDigest.markdown, payload: sampleDigest as unknown as Record<string, unknown> },
     digest: sampleDigest,
     deliveries: [{ channel_id: "file", status: "sent", detail: "data/reports/vuln_daily_radar/2026-12-08.md" }],
     error: null,
@@ -483,6 +617,7 @@ function buildPreviewFallback(): WorkspaceBootstrapPayload {
     bots,
     schedules,
     sources,
+    tools: [],
     settings: { schedule_enabled: true, schedule_hour: 9, schedule_minute: 0, lookback_hours: 24, all_high: false, llm_enabled: false, llm_base_url: "https://api.deepseek.com/v1", llm_api_key: "", llm_model: "deepseek-chat", llm_timeout_seconds: 45, notify_enabled: false, notify_channels: ["file"], webhook_feishu: "", webhook_dingtalk: "", webhook_wecom: "", webhook_generic: "", webhook_ops: "", egress_proxy_url: "", http_timeout_seconds: 20, allow_private_network: false, github_token: "", nvd_api_key: "", max_runs_per_bot: 30 },
     latest_runs,
     status: { db_path: "preview.db", sources, vulnerabilities_total: 240, high_risk_total: 240, completed_llm_receipts: 0, last_scheduled_run_date: "2026-12-08", recent_deliveries: [] },
@@ -557,6 +692,7 @@ export const api = {
     botType: string;
     enabled: boolean;
     config: BotConfig;
+    spec?: BotSpec | null;
   }): Promise<BotMutatedPayload> => {
     if (!isTauriRuntime()) {
       const store = getPreviewStore();
@@ -568,6 +704,7 @@ export const api = {
         bot_type: params.botType,
         enabled: params.enabled,
         config: params.config,
+        spec: params.spec ?? null,
         created_at: new Date().toISOString(),
         updated_at: new Date().toISOString(),
         last_run_at: null,
@@ -586,6 +723,7 @@ export const api = {
       botType: params.botType,
       enabled: params.enabled,
       config: params.config,
+      spec: params.spec ?? null,
     });
   },
   updateBot: async (params: {
@@ -595,12 +733,13 @@ export const api = {
     botType: string;
     enabled: boolean;
     config: BotConfig;
+    spec?: BotSpec | null;
   }): Promise<BotMutatedPayload> => {
     if (!isTauriRuntime()) {
       const store = getPreviewStore();
       const idx = store.bots.findIndex((b) => b.id === params.id);
       if (idx >= 0) {
-        store.bots[idx] = { ...store.bots[idx], name: params.name, description: params.description, bot_type: params.botType, enabled: params.enabled, config: params.config };
+        store.bots[idx] = { ...store.bots[idx], name: params.name, description: params.description, bot_type: params.botType, enabled: params.enabled, config: params.config, spec: params.spec ?? store.bots[idx].spec ?? null };
       }
       return { bot: structuredClone(store.bots[idx]), bots: structuredClone(store.bots) };
     }
@@ -611,6 +750,7 @@ export const api = {
       botType: params.botType,
       enabled: params.enabled,
       config: params.config,
+      spec: params.spec ?? null,
     });
   },
   deleteBot: async (botId: string): Promise<BotDeletedPayload> => {
@@ -809,6 +949,49 @@ export const api = {
   openReportsFolder: async (): Promise<string> => {
     if (!isTauriRuntime()) return "data/reports";
     return invoke<string>("open_reports_folder");
+  },
+  listTools: async (): Promise<ToolRecord[]> => {
+    if (!isTauriRuntime()) return structuredClone(getPreviewStore().tools);
+    return invoke<ToolRecord[]>("list_tools");
+  },
+  upsertTool: async (tool: ToolRecord): Promise<ToolRecord[]> => {
+    if (!isTauriRuntime()) {
+      const store = getPreviewStore();
+      const idx = store.tools.findIndex((t) => t.id === tool.id);
+      if (idx >= 0) store.tools[idx] = { ...store.tools[idx], ...tool };
+      else store.tools.push(tool);
+      return structuredClone(store.tools);
+    }
+    return invoke<ToolRecord[]>("upsert_tool", { tool });
+  },
+  deleteTool: async (toolId: string): Promise<ToolDeletedPayload> => {
+    if (!isTauriRuntime()) {
+      const store = getPreviewStore();
+      store.tools = store.tools.filter((t) => t.id !== toolId);
+      store.bots.forEach((b) => {
+        b.config.tool_ids = (b.config.tool_ids ?? []).filter((id) => id !== toolId);
+      });
+      return { tools: structuredClone(store.tools), bots: structuredClone(store.bots) };
+    }
+    return invoke<ToolDeletedPayload>("delete_tool", { toolId });
+  },
+  testTool: async (toolId: string, args: string[] = []): Promise<ToolInvocation> => {
+    if (!isTauriRuntime()) {
+      return {
+        tool_id: toolId,
+        tool_name: toolId,
+        kind: "cli",
+        status: "ok",
+        exit_code: 0,
+        duration_ms: 12,
+        stdout: "(预览模式不会真实执行命令)",
+        stderr: "",
+        truncated: false,
+        error: null,
+        parsed_json: null,
+      };
+    }
+    return invoke<ToolInvocation>("test_tool", { toolId, args });
   },
   onSchedulerEvent: async (cb: (payload: unknown) => void): Promise<UnlistenFn> => {
     if (!isTauriRuntime()) return () => {};

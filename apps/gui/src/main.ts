@@ -8,34 +8,73 @@ import {
   type IconName,
 } from "./icons";
 import {
+  ADAPTER_CATALOG,
   api,
-  extractAiParams,
-  extractHttpParams,
-  extractRssParams,
-  extractVulnParams,
-  type AiBriefParams,
+  emptySpec,
+  specOf,
+  toolIdsOf,
   type AppSettings,
   type BotConfig,
   type BotRecord,
   type BotRunRecord,
+  type BotSpec,
   type DailyDigest,
-  type HttpMonitorParams,
-  type HttpMonitorTarget,
-  type RssDigestParams,
+  type Finding,
+  type Predicate,
   type ScheduleRecord,
   type SchedulerState,
+  type Severity,
   type SourceRecord,
+  type SourceSpec,
   type StatusSummary,
-  type VulnRadarParams,
+  type ToolInvocation,
+  type ToolRecord,
 } from "./api";
+import {
+  BOT_TEMPLATES,
+  NO_TEMPLATE,
+  TIER_HINT,
+  TIER_LABEL,
+  applyTemplateToConfig,
+  findTemplate,
+  tierOfBotType,
+  type BotTemplate,
+} from "./templates";
 
-type BotKind = "vuln_radar" | "rss_digest" | "http_monitor" | "ai_brief";
+/** "custom" = 创建时未套用任何模板，能力类型留待编辑面板再定。 */
+type BotKind =
+  | "vuln_radar"
+  | "rss_digest"
+  | "http_monitor"
+  | "ai_brief"
+  | "cli_task"
+  | "agent_task"
+  | "custom";
 type CenterMode =
   | { kind: "bot"; botId: string }
   | { kind: "search" }
   | { kind: "needs_you" }
   | { kind: "automations" }
+  | { kind: "inbox" }
+  | { kind: "tools" }
   | { kind: "settings" };
+
+/** 编辑面板里「工具」区块的草稿（新建 / 编辑同一个 Tool） */
+interface ToolDraft {
+  id: string;
+  name: string;
+  kind: string;
+  description: string;
+  command: string;
+  argsText: string;
+  workingDir: string;
+  envText: string;
+  timeoutSeconds: number;
+  allowExec: boolean;
+  exclusive: boolean;
+  enabled: boolean;
+  isNew: boolean;
+}
 
 interface ScheduleDraft {
   id: string;
@@ -57,24 +96,11 @@ interface EditBotDraft {
 }
 
 interface CreateDraft {
-  botType: BotKind;
   avatar: string;
   name: string;
   description: string;
-  vulnSourceIds: string[];
-  vulnHours: number;
-  rssUrlsText: string;
-  rssHours: number;
-  rssKeywords: string;
-  httpTargetsText: string;
-  httpTimeout: number;
-  httpFailOnly: boolean;
-  aiInstruction: string;
-  aiRefUrlsText: string;
-  llmEnabled: boolean;
-  llmBaseUrl: string;
-  llmModel: string;
-  llmApiKey: string;
+  /** 下拉选中的模板 ID；空串 = 不套用模板，创建空白 Bot */
+  templateId: string;
 }
 
 type ContextMenuItem =
@@ -113,6 +139,9 @@ interface UiState {
   expandedHistoryBots: Set<string>;
   schedules: ScheduleRecord[];
   sources: SourceRecord[];
+  tools: ToolRecord[];
+  toolDraft: ToolDraft | null;
+  toolTestResult: ToolInvocation | null;
   settings: AppSettings | null;
   status: StatusSummary | null;
   scheduler: SchedulerState | null;
@@ -153,6 +182,9 @@ const state: UiState = {
   expandedHistoryBots: new Set(),
   schedules: [],
   sources: [],
+  tools: [],
+  toolDraft: null,
+  toolTestResult: null,
   settings: null,
   status: null,
   scheduler: null,
@@ -211,6 +243,9 @@ function normalizeBotType(raw: string): BotKind {
   if (raw === "rss_digest" || raw === "rss") return "rss_digest";
   if (raw === "http_monitor") return "http_monitor";
   if (raw === "ai_brief") return "ai_brief";
+  if (raw === "cli_task") return "cli_task";
+  if (raw === "agent_task") return "agent_task";
+  if (raw === "custom") return "custom";
   return "vuln_radar";
 }
 
@@ -242,29 +277,112 @@ function parseLines(raw: string): string[] {
     .filter((s) => s.length > 0);
 }
 
-function parseHttpTargetsText(raw: string): HttpMonitorTarget[] {
-  return parseLines(raw).map((line) => {
-    const parts = line.split("|").map((p) => p.trim());
-    if (parts.length >= 2) {
-      return {
-        name: parts[0],
-        url: parts[1],
-        expect_status: Number(parts[2] || 200) || 200,
-        keyword: parts[3] || "",
-      };
-    }
-    return { name: line, url: line, expect_status: 200, keyword: "" };
-  });
+// ============================================================================
+// Tool registry helpers
+// ============================================================================
+function toolById(id: string): ToolRecord | undefined {
+  return state.tools.find((t) => t.id === id);
 }
 
-function formatHttpTargetsText(targets: HttpMonitorTarget[]): string {
-  return targets
-    .map((t) => {
-      const base = t.name && t.name !== t.url ? `${t.name} | ${t.url}` : t.url;
-      if (t.keyword) return `${base} | ${t.expect_status || 200} | ${t.keyword}`;
-      return base;
+function parseEnvText(raw: string): Array<[string, string]> {
+  return parseLines(raw)
+    .map((line) => {
+      const idx = line.indexOf("=");
+      return idx > 0 ? [line.slice(0, idx).trim(), line.slice(idx + 1)] : null;
     })
-    .join("\n");
+    .filter((v): v is [string, string] => v !== null && v[0].length > 0);
+}
+
+function formatEnvText(env: Array<[string, string]>): string {
+  return env.map(([k, v]) => `${k}=${v}`).join("\n");
+}
+
+function newToolDraft(): ToolDraft {
+  return {
+    id: "",
+    name: "",
+    kind: "cli",
+    description: "",
+    command: "",
+    argsText: "",
+    workingDir: "",
+    envText: "",
+    timeoutSeconds: 120,
+    allowExec: false,
+    exclusive: false,
+    enabled: true,
+    isNew: true,
+  };
+}
+
+function draftFromTool(t: ToolRecord): ToolDraft {
+  return {
+    id: t.id,
+    name: t.name,
+    kind: t.kind,
+    description: t.description,
+    command: t.command,
+    argsText: t.args_template.join(" "),
+    workingDir: t.working_dir,
+    envText: formatEnvText(t.env),
+    timeoutSeconds: t.timeout_seconds,
+    allowExec: t.allow_exec,
+    exclusive: t.exclusive,
+    enabled: t.enabled,
+    isNew: false,
+  };
+}
+
+function syncToolDraftFromDom() {
+  const d = state.toolDraft;
+  if (!d) return;
+  const g = (id: string) => (document.getElementById(id) as HTMLInputElement | null)?.value ?? null;
+  const c = (id: string) => (document.getElementById(id) as HTMLInputElement | null)?.checked ?? null;
+  const v = g("tool-draft-id");
+  if (v !== null) d.id = v.trim();
+  const n = g("tool-draft-name");
+  if (n !== null) d.name = n;
+  const k = g("tool-draft-kind");
+  if (k !== null) d.kind = k;
+  const desc = g("tool-draft-desc");
+  if (desc !== null) d.description = desc;
+  const cmd = g("tool-draft-command");
+  if (cmd !== null) d.command = cmd;
+  const args = g("tool-draft-args");
+  if (args !== null) d.argsText = args;
+  const wd = g("tool-draft-workdir");
+  if (wd !== null) d.workingDir = wd;
+  const env = g("tool-draft-env");
+  if (env !== null) d.envText = env;
+  const to = g("tool-draft-timeout");
+  if (to !== null) d.timeoutSeconds = Math.max(1, Number(to || 120));
+  const ae = c("tool-draft-allow-exec");
+  if (ae !== null) d.allowExec = ae;
+  const ex = c("tool-draft-exclusive");
+  if (ex !== null) d.exclusive = ex;
+  const en = c("tool-draft-enabled");
+  if (en !== null) d.enabled = en;
+}
+
+function toolDraftToRecord(d: ToolDraft): ToolRecord {
+  const now = new Date().toISOString();
+  const existing = toolById(d.id);
+  return {
+    id: d.id,
+    name: d.name.trim(),
+    kind: d.kind,
+    description: d.description.trim(),
+    enabled: d.enabled,
+    command: d.command.trim(),
+    args_template: d.argsText.split(/\s+/).filter((s) => s.length > 0),
+    working_dir: d.workingDir.trim(),
+    env: parseEnvText(d.envText),
+    timeout_seconds: Math.max(1, d.timeoutSeconds),
+    allow_exec: d.allowExec,
+    exclusive: d.exclusive,
+    created_at: existing?.created_at ?? now,
+    updated_at: now,
+  };
 }
 
 interface AttentionItem {
@@ -315,6 +433,19 @@ function collectAttentionItems(): AttentionItem[] {
           });
         }
       });
+    } else if (kind === "cli_task") {
+      const steps = (run.output.payload?.steps ?? []) as ToolInvocation[];
+      steps.forEach((s, idx) => {
+        if (s.status !== "ok") {
+          out.push({
+            botId: bot.id,
+            botName: bot.name,
+            title: `${s.tool_name} · ${s.error ?? s.status}`,
+            tag: s.status === "timeout" ? "超时" : "失败",
+            findingId: `cli:${idx}`,
+          });
+        }
+      });
     } else if (run.status === "failed") {
       out.push({
         botId: bot.id,
@@ -328,32 +459,24 @@ function collectAttentionItems(): AttentionItem[] {
   return out;
 }
 
+/** Bot 列表 / 搜索结果里的档位徽标：一眼区分推理与非推理。 */
+function renderTierBadge(botType: string): string {
+  const tier = tierOfBotType(botType);
+  if (!tier) return `<span class="tier-badge none" title="尚未选择能力类型">待配置</span>`;
+  return `<span class="tier-badge ${tier}" title="${esc(TIER_HINT[tier])}">${TIER_LABEL[tier]}</span>`;
+}
+
 function botAttentionCount(botId: string): number {
   return collectAttentionItems().filter((a) => a.botId === botId).length;
 }
 
 function openCreateBotModal() {
   state.createDraft = {
-    botType: "rss_digest",
     avatar: BOT_AVATARS[0].id,
     name: "",
     description: "",
-    vulnSourceIds: ["cisa_kev", "ghsa", "redhat_cve", "nvd_cve"].filter((id) =>
-      state.sources.some((s) => s.id === id)
-    ),
-    vulnHours: 24,
-    rssUrlsText: "",
-    rssHours: 24,
-    rssKeywords: "",
-    httpTargetsText: "",
-    httpTimeout: 15,
-    httpFailOnly: true,
-    aiInstruction: "",
-    aiRefUrlsText: "",
-    llmEnabled: false,
-    llmBaseUrl: state.settings?.llm_base_url ?? "https://api.deepseek.com/v1",
-    llmModel: state.settings?.llm_model ?? "deepseek-chat",
-    llmApiKey: "",
+    // 默认不套用模板：空白 Bot 让用户先想清楚职责，而不是被推着四选一
+    templateId: NO_TEMPLATE,
   };
   render();
 }
@@ -430,6 +553,7 @@ function renderLeftRail(): string {
                   <span class="bot-info">
                     <div class="bot-name-line">
                       <span class="bot-name">${esc(b.name)}</span>
+                      ${renderTierBadge(b.bot_type)}
                       <span class="status-dot-sm ${isRunning ? "running" : b.enabled ? (b.last_status ?? "") : ""}"></span>
                     </div>
                     <div class="${subCls} num">${esc(b.enabled ? subText : "已暂停")}</div>
@@ -445,8 +569,8 @@ function renderLeftRail(): string {
     <aside class="rail">
       <div class="rail-top">
         <div class="brand">
-          ${icon("radar", 16)}
-          <span>Bot Workbench</span>
+          ${icon("faro", 16)}
+          <span>Faro</span>
         </div>
         <button id="btn-theme" class="icon-btn" title="切换深色或浅色主题">
           ${icon(state.theme === "dark" ? "sun" : "moon", 15)}
@@ -461,9 +585,16 @@ function renderLeftRail(): string {
           <span class="rail-entry-left">${icon("bell", 15)}<span>Needs you</span></span>
           ${attentionTotal > 0 ? `<span class="rail-entry-meta sky num">${attentionTotal}</span>` : ""}
         </button>
+        <button class="rail-entry ${state.center.kind === "inbox" ? "active" : ""}" data-center="inbox">
+          <span class="rail-entry-left">${icon("fileText", 15)}<span>收件箱</span></span>
+        </button>
         <button class="rail-entry ${state.center.kind === "automations" ? "active" : ""}" data-center="automations">
           <span class="rail-entry-left">${icon("clock", 15)}<span>Automations</span></span>
           <span class="rail-entry-meta num">${nextSched ? `${pad2(nextSched.hour)}:${pad2(nextSched.minute)}` : `${enabledScheds.length}`}</span>
+        </button>
+        <button class="rail-entry ${state.center.kind === "tools" ? "active" : ""}" data-center="tools">
+          <span class="rail-entry-left">${icon("plug", 15)}<span>工具 · MCP · Skill</span></span>
+          <span class="rail-entry-meta num">${state.tools.length}</span>
         </button>
       </div>
 
@@ -498,8 +629,25 @@ function renderLeftRail(): string {
 function renderBotTimeline(bot: BotRecord): string {
   const kind = normalizeBotType(bot.bot_type);
   const run = currentRunFor(bot);
-  const vp = extractVulnParams(bot.config);
-  const digest = kind === "vuln_radar" ? (state.previewDigest ?? run?.digest ?? null) : null;
+  const digest = state.previewDigest ?? run?.digest ?? null;
+
+  if (kind === "custom") {
+    return `
+      <div class="timeline-wrap">
+        <div class="trigger-bar">
+          <span class="trigger-left">${icon("spark", 14)}<span>${esc(bot.description || "尚未配置职责")}</span></span>
+          <span class="num">待配置</span>
+        </div>
+        <div class="empty-state">
+          这个 Bot 还没有选择能力类型。<br />
+          在右侧编辑面板的「能力类型」下拉里选一个即可继续配置数据源、工具与通知。
+          <div style="margin-top:14px">
+            <button id="btn-open-inspector-empty" class="btn btn-primary">${icon("sliders", 14)}<span>打开配置面板</span></button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
 
   if (!run && !digest) {
     return `
@@ -687,6 +835,73 @@ function renderBotTimeline(bot: BotRecord): string {
               `;
             })
             .join("");
+  } else if (kind === "cli_task" && run) {
+    const steps = (run.output.payload?.steps ?? []) as ToolInvocation[];
+    workToggleLabel = `执行 ${steps.length} 个工具步骤 · 成功 ${steps.filter((s) => s.status === "ok").length}`;
+    workStepsHtml = steps
+      .map(
+        (s) => `
+      <div class="work-step-row">
+        <span>${esc(s.tool_name)} <span class="mono-pill">${esc(s.kind)}</span></span>
+        <span class="num">${
+          s.status === "ok"
+            ? `<span class="sev-ok">成功</span> · ${s.duration_ms}ms`
+            : `<span class="sev-crit">${esc(s.error ?? s.status)}</span>`
+        }</span>
+      </div>`
+      )
+      .join("");
+    proseHtml = `<p class="timeline-prose">${esc(run.output.summary)}</p>`;
+    findingsHtml =
+      steps.length === 0
+        ? `<div class="empty-state" style="padding:24px 0">还没有配置执行步骤，请在编辑面板的「执行步骤」中添加。</div>`
+        : steps
+            .map((s, idx) => {
+              const fid = `cli:${idx}`;
+              const expanded = state.expandedFindingId === fid;
+              const body = s.stdout.trim() || s.stderr.trim() || "（无输出）";
+              return `
+                <div class="finding-item ${expanded ? "selected" : ""}">
+                  <div class="finding-row" data-toggle-finding="${fid}">
+                    <div class="finding-main">
+                      <div class="finding-head">
+                        <span class="${s.status === "ok" ? "sev-ok" : "sev-crit"}" style="font-size:var(--fs-sm);font-weight:600">${s.status === "ok" ? "成功" : esc(s.status)}</span>
+                        <span class="mono-pill">${s.exit_code ?? "-"}</span>
+                        <span class="mono-pill">${s.duration_ms}ms</span>
+                      </div>
+                      <div class="finding-title">${esc(s.tool_name)}</div>
+                      <div class="finding-sub">${esc(body.slice(0, 160))}${body.length > 160 ? "…" : ""}</div>
+                    </div>
+                    <span style="color:var(--ink-muted)">${icon(expanded ? "chevronDown" : "chevronRight", 15)}</span>
+                  </div>
+                  ${
+                    expanded
+                      ? `<div class="finding-detail">
+                          ${s.error ? `<div class="finding-detail-row"><span class="finding-detail-key">错误</span><span class="sev-crit">${esc(s.error)}</span></div>` : ""}
+                          <div class="finding-detail-row"><span class="finding-detail-key">stdout</span><pre style="margin:0;white-space:pre-wrap;font-size:12px;max-height:320px;overflow:auto;flex:1">${esc(s.stdout.trim() || "（空）")}</pre></div>
+                          ${s.stderr.trim() ? `<div class="finding-detail-row"><span class="finding-detail-key">stderr</span><pre style="margin:0;white-space:pre-wrap;font-size:12px;max-height:200px;overflow:auto;flex:1">${esc(s.stderr.trim())}</pre></div>` : ""}
+                          ${s.truncated ? `<div class="finding-detail-row"><span class="finding-detail-key">提示</span><span class="sev-warn">输出已截断</span></div>` : ""}
+                        </div>`
+                      : ""
+                  }
+                </div>
+              `;
+            })
+            .join("");
+  } else if (kind === "agent_task" && run) {
+    const toolsUsed = (run.output.payload?.tools ?? []) as Array<{ name: string; kind: string }>;
+    workToggleLabel = `Agent 可用工具 ${toolsUsed.length} 个`;
+    workStepsHtml = toolsUsed
+      .map(
+        (t) => `
+      <div class="work-step-row">
+        <span>${esc(t.name)}</span>
+        <span class="mono-pill">${esc(t.kind)}</span>
+      </div>`
+      )
+      .join("");
+    proseHtml = `<p class="timeline-prose">${esc(run.output.summary)}</p>`;
+    findingsHtml = `<pre style="white-space:pre-wrap;font-family:var(--font-sans);font-size:var(--fs-base);line-height:1.7;margin:0;color:var(--ink)">${esc(run.output.markdown)}</pre>`;
   } else if (run) {
     const refs = (run.output.payload?.references ?? []) as Array<{ url: string; ok: boolean; error?: string }>;
     workToggleLabel = `读取 ${refs.length} 份参考资料`;
@@ -721,7 +936,6 @@ function renderBotTimeline(bot: BotRecord): string {
     </div>
   `;
 
-  void vp;
 }
 
 function renderCenterSearch(): string {
@@ -755,7 +969,7 @@ function renderCenterSearch(): string {
               (b) => `
             <div class="finding-row" data-select-bot="${esc(b.id)}">
               <div class="finding-main">
-                <div class="finding-title">${esc(b.name)}</div>
+                <div class="finding-title">${esc(b.name)} ${renderTierBadge(b.bot_type)}</div>
                 <div class="finding-sub">${esc(b.description || botTypeLabel(b.bot_type))}</div>
               </div>
               <span class="mono-pill">${esc(botTypeLabel(b.bot_type))}</span>
@@ -931,6 +1145,203 @@ function renderScheduleModal(): string {
   `;
 }
 
+function renderCenterInbox(): string {
+  const findings: Finding[] = [];
+  for (const [botId, run] of Object.entries(state.latestRuns)) {
+    const raw = (run.output?.payload as Record<string, unknown> | undefined)?.findings;
+    if (!Array.isArray(raw)) continue;
+    for (const f of raw as Finding[]) {
+      findings.push({ ...f, bot_id: f.bot_id || botId });
+    }
+  }
+  findings.sort((a, b) => {
+    const rank = (s: string) => ({ critical: 5, high: 4, medium: 3, low: 2, info: 1 })[s] ?? 0;
+    return rank(b.severity) - rank(a.severity);
+  });
+
+  const attention = findings.filter((f) => f.severity === "critical" || f.severity === "high");
+  const rest = findings.filter((f) => f.severity !== "critical" && f.severity !== "high");
+  const agentDecided = findings.filter((f) => f.provenance === "agent").length;
+
+  const row = (f: Finding) => `
+    <div class="finding-item">
+      <div class="finding-row">
+        <div class="finding-main">
+          <div class="finding-head">
+            <span class="sev-${f.severity === "critical" ? "crit" : f.severity === "high" ? "warn" : "ok"}" style="font-size:var(--fs-sm);font-weight:600">${esc(f.severity.toUpperCase())}</span>
+            <span class="mono-pill">${(f.confidence * 100).toFixed(0)}%</span>
+            <span class="tier-badge ${f.provenance === "agent" ? "reasoning" : "deterministic"}">${f.provenance === "agent" ? "模型裁决" : "规则判定"}</span>
+            <span class="code-id" style="color:var(--ink-muted);font-size:11px">${esc(f.bot_id)}</span>
+          </div>
+          <div class="finding-title">${esc(f.title)}</div>
+          <div class="finding-sub">${esc(f.summary || f.subject)}</div>
+        </div>
+      </div>
+    </div>`;
+
+  return `
+    <div class="timeline-wrap">
+      <h2 style="margin:0 0 6px;font-size:18px;font-weight:600">收件箱</h2>
+      <p style="margin:0 0 18px;font-size:var(--fs-sm);color:var(--ink-muted)">
+        共 ${findings.length} 条结论，其中 ${agentDecided} 条由模型裁决。置信度是判断可信程度的依据：规则判定为 100%，模型裁决看它自己报的数。
+      </p>
+      ${
+        attention.length
+          ? `<div class="insp-section"><h3 class="insp-section-title">需要关注 (${attention.length})</h3>
+             <div class="finding-stream">${attention.map(row).join("")}</div></div>`
+          : `<div class="empty-state">暂无需要关注的结论。</div>`
+      }
+      ${
+        rest.length
+          ? `<div class="insp-section"><h3 class="insp-section-title">其余 (${rest.length})</h3>
+             <div class="finding-stream">${rest.map(row).join("")}</div></div>`
+          : ""
+      }
+    </div>
+  `;
+}
+
+function renderCenterTools(): string {
+  const d = state.toolDraft;
+  const res = state.toolTestResult;
+
+  const listHtml =
+    state.tools.length === 0
+      ? `<div class="empty-state" style="padding:28px 20px">
+          还没有注册任何能力。<br />
+          点击上方任一卡片，添加你已有的 CLI 命令、MCP Server 或 Skill 目录。
+        </div>`
+      : `<div class="check-list">
+          ${state.tools
+            .map((t) => {
+              const usedBy = state.bots.filter((b) => toolIdsOf(b.config).includes(t.id));
+              return `
+              <div class="check-option" style="align-items:flex-start">
+                <div style="min-width:0;flex:1">
+                  <div style="display:flex;align-items:center;gap:6px">
+                    <span style="font-weight:600">${esc(t.name)}</span>
+                    <span class="mono-pill">${esc(t.kind)}</span>
+                    ${t.exclusive ? `<span class="tier-badge reasoning" title="只允许一个 Bot 绑定">独占</span>` : `<span class="tier-badge none" title="多个 Bot 可共享">共享</span>`}
+                    ${t.allow_exec ? "" : `<span class="sev-warn" style="font-size:11px">未授权执行</span>`}
+                    ${t.enabled ? "" : `<span class="sev-crit" style="font-size:11px">已停用</span>`}
+                  </div>
+                  <div class="code-id" style="font-size:11px;color:var(--ink-muted);margin-top:2px">${esc(t.command)}${t.args_template.length ? " " + esc(t.args_template.join(" ")) : ""}</div>
+                  ${t.description ? `<div style="font-size:var(--fs-sm);color:var(--ink-muted);margin-top:2px">${esc(t.description)}</div>` : ""}
+                  <div style="font-size:11px;color:var(--ink-muted);margin-top:4px">被 ${usedBy.length} 个 Bot 引用${usedBy.length ? `：${esc(usedBy.map((b) => b.name).join("、"))}` : ""}</div>
+                </div>
+                <div style="display:flex;gap:4px;flex-shrink:0">
+                  <button class="btn btn-ghost" data-edit-tool="${esc(t.id)}" style="height:24px;padding:0 8px">编辑</button>
+                  <button class="btn btn-ghost" data-delete-tool="${esc(t.id)}" style="height:24px;padding:0 8px">删除</button>
+                </div>
+              </div>`;
+            })
+            .join("")}
+        </div>`;
+
+  const editorHtml = d
+    ? `
+      <div class="insp-section" style="margin-top:18px;padding-top:16px;border-top:1px solid var(--hairline)">
+        <h3 class="insp-section-title">${d.isNew ? "注册新工具" : `编辑工具 · ${esc(d.id)}`}</h3>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+          <div class="field"><label>ID（唯一，Bot 引用时使用）</label><input id="tool-draft-id" type="text" value="${esc(d.id)}" placeholder="gh_cli" ${d.isNew ? "" : "disabled"} /></div>
+          <div class="field"><label>名称</label><input id="tool-draft-name" type="text" value="${esc(d.name)}" placeholder="GitHub CLI" /></div>
+        </div>
+        <div class="field">
+          <label>类型</label>
+          <select id="tool-draft-kind">
+            <option value="cli" ${d.kind === "cli" ? "selected" : ""}>CLI — 可执行命令</option>
+            <option value="mcp" ${d.kind === "mcp" ? "selected" : ""}>MCP — MCP Server</option>
+            <option value="skill" ${d.kind === "skill" ? "selected" : ""}>Skill — 含 SKILL.md 的目录</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>${d.kind === "skill" ? "Skill 目录路径" : d.kind === "mcp" ? "Server 启动命令" : "可执行文件路径"}</label>
+          <input id="tool-draft-command" type="text" value="${esc(d.command)}" placeholder="${d.kind === "skill" ? "/Users/me/.claude/skills/pdf" : d.kind === "mcp" ? "npx" : "/usr/local/bin/gh"}" />
+        </div>
+        <div class="field"><label>固定前置参数（空格分隔）</label><input id="tool-draft-args" type="text" value="${esc(d.argsText)}" placeholder="${d.kind === "mcp" ? "-y @modelcontextprotocol/server-github" : "--json"}" /></div>
+        <div class="field"><label>说明（会作为描述提供给 Agent）</label><input id="tool-draft-desc" type="text" value="${esc(d.description)}" placeholder="这个工具能做什么" /></div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+          <div class="field"><label>工作目录（留空用运行目录）</label><input id="tool-draft-workdir" type="text" value="${esc(d.workingDir)}" /></div>
+          <div class="field"><label>超时（秒）</label><input id="tool-draft-timeout" type="number" min="1" max="1800" value="${d.timeoutSeconds}" /></div>
+        </div>
+        <div class="field"><label>环境变量（每行 KEY=VALUE）</label><textarea id="tool-draft-env" rows="2" placeholder="GH_TOKEN=ghp_xxx">${esc(d.envText)}</textarea></div>
+        <div class="pref-row">
+          <div>
+            <div class="pref-label">允许执行</div>
+            <div class="pref-hint">默认关闭。关闭时任何引用该工具的 Bot 都会被拦截，需要你显式授权</div>
+          </div>
+          <label class="switch"><input id="tool-draft-allow-exec" type="checkbox" ${d.allowExec ? "checked" : ""} /><span class="slider"></span></label>
+        </div>
+        <div class="pref-row">
+          <div>
+            <div class="pref-label">独占此工具</div>
+            <div class="pref-hint">开启后只允许一个 Bot 绑定它，修改或删除都不会影响别的 Bot。关闭则多个 Bot 共享同一份定义</div>
+          </div>
+          <label class="switch"><input id="tool-draft-exclusive" type="checkbox" ${d.exclusive ? "checked" : ""} /><span class="slider"></span></label>
+        </div>
+        <div class="pref-row">
+          <span class="pref-label">启用该工具</span>
+          <label class="switch"><input id="tool-draft-enabled" type="checkbox" ${d.enabled ? "checked" : ""} /><span class="slider"></span></label>
+        </div>
+        <div style="display:flex;gap:8px;margin-top:10px">
+          <button id="btn-save-tool" class="btn btn-primary">保存工具</button>
+          <button id="btn-test-tool" class="btn">试运行</button>
+          <button id="btn-cancel-tool" class="btn btn-ghost">取消</button>
+        </div>
+        ${
+          res
+            ? `<div style="margin-top:12px;padding:10px;background:var(--well-bg);border:1px solid var(--hairline);border-radius:8px">
+                <div style="font-size:var(--fs-sm);margin-bottom:6px">
+                  状态 <span class="${res.status === "ok" ? "sev-ok" : "sev-crit"}">${esc(res.status)}</span>
+                  · 退出码 ${res.exit_code ?? "-"} · ${res.duration_ms}ms
+                </div>
+                ${res.error ? `<div class="sev-crit" style="font-size:var(--fs-sm)">${esc(res.error)}</div>` : ""}
+                ${res.stdout.trim() ? `<pre style="margin:6px 0 0;white-space:pre-wrap;font-size:12px;max-height:240px;overflow:auto">${esc(res.stdout.trim())}</pre>` : ""}
+                ${res.stderr.trim() ? `<pre style="margin:6px 0 0;white-space:pre-wrap;font-size:12px;max-height:160px;overflow:auto;color:var(--ink-muted)">${esc(res.stderr.trim())}</pre>` : ""}
+              </div>`
+            : ""
+        }
+      </div>`
+    : "";
+
+  const countOf = (k: string) => state.tools.filter((t) => t.kind === k).length;
+
+  return `
+    <div class="timeline-wrap" style="max-width:780px">
+      <div style="margin-bottom:14px">
+        <h2 style="margin:0 0 6px;font-size:18px;font-weight:600">工具 · MCP · Skill</h2>
+        <p style="margin:0;font-size:var(--fs-sm);color:var(--ink-muted)">把你已有的能力注册到这里一次，多个 Bot 引用同一个定义。子进程只继承白名单环境变量，密钥需在「环境变量」里显式声明。</p>
+      </div>
+
+      <div class="kind-cards">
+        <button type="button" class="kind-card" data-new-tool-kind="cli">
+          <div class="kind-card-head">${icon("plug", 18)}<span>CLI 命令</span><span class="num">${countOf("cli")}</span></div>
+          <div class="kind-card-desc">现成的可执行文件，如 <code>gh</code>、<code>kubectl</code>、自研脚本</div>
+          <div class="kind-card-cta">${icon("plus", 12)}<span>再注册一个</span></div>
+        </button>
+        <button type="button" class="kind-card" data-new-tool-kind="mcp">
+          <div class="kind-card-head">${icon("globe", 18)}<span>MCP Server</span><span class="num">${countOf("mcp")}</span></div>
+          <div class="kind-card-desc">通过 <code>npx</code> / <code>uvx</code> 等启动的 MCP 服务</div>
+          <div class="kind-card-cta">${icon("plus", 12)}<span>再注册一个</span></div>
+        </button>
+        <button type="button" class="kind-card" data-new-tool-kind="skill">
+          <div class="kind-card-head">${icon("fileText", 18)}<span>Skill 目录</span><span class="num">${countOf("skill")}</span></div>
+          <div class="kind-card-desc">含 <code>SKILL.md</code> 的目录，描述会自动提供给 Agent</div>
+          <div class="kind-card-cta">${icon("plus", 12)}<span>再注册一个</span></div>
+        </button>
+      </div>
+
+      ${
+        d
+          ? `<div class="tool-form-hint">正在${d.isNew ? "注册新" : "编辑"} ${d.kind.toUpperCase()} 工具 —— 保存后可继续注册下一个，数量不限。</div>`
+          : `<div class="tool-form-hint">三类能力都可以注册任意多个，每类一个入口按钮，点击即可新增。</div>`
+      }
+      ${listHtml}
+      ${editorHtml}
+    </div>
+  `;
+}
+
 function renderCenterGlobalSettings(): string {
   const s = state.settings;
   if (!s) return `<div class="empty-state">加载中...</div>`;
@@ -980,7 +1391,11 @@ function renderCenterPane(): string {
           ? "Needs you"
           : state.center.kind === "automations"
             ? "Automations"
-            : "全局设置";
+            : state.center.kind === "inbox"
+              ? "收件箱"
+              : state.center.kind === "tools"
+                ? "工具注册表"
+                : "全局设置";
 
   const tabBar = `
     <div class="tabbar">
@@ -1018,6 +1433,10 @@ function renderCenterPane(): string {
     bodyHtml = renderCenterNeedsYou();
   } else if (state.center.kind === "automations") {
     bodyHtml = renderCenterAutomations();
+  } else if (state.center.kind === "inbox") {
+    bodyHtml = renderCenterInbox();
+  } else if (state.center.kind === "tools") {
+    bodyHtml = renderCenterTools();
   } else {
     bodyHtml = renderCenterGlobalSettings();
   }
@@ -1052,105 +1471,184 @@ function renderRightInspector(): string {
     return "";
   }
 
-  const kind = normalizeBotType(bot.bot_type);
   const c = bot.config;
+  const spec = specOf(bot);
   const draft = state.editDraft && state.editDraft.botId === bot.id ? state.editDraft : null;
   const selectedAvatar = draft?.avatar || resolveAvatarDef(c.avatar).id;
   const nameVal = draft?.name ?? bot.name;
   const descVal = draft?.description ?? bot.description;
   const promptVal = draft?.promptOverride ?? c.prompt_override;
-  const ap = kind === "ai_brief" ? extractAiParams(c) : null;
-  const aiInstVal = draft?.aiInstruction ?? ap?.instruction ?? "";
 
   const selectedChannels = new Set(c.notify_channels);
   const llmOn = state.cfgLlmExpanded ?? c.llm_enabled;
   const notifyOn = state.cfgNotifyExpanded ?? c.notify_enabled;
 
-  let specificHtml = "";
-  if (kind === "vuln_radar") {
-    const vp = extractVulnParams(c);
-    const sel = new Set(vp.source_ids);
-    const noneExplicit = sel.has("__none__");
-    specificHtml = `
-      <div class="insp-section">
-        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">
-          <h4 class="insp-section-title" style="margin:0">漏洞情报源</h4>
-          <div style="display:flex;gap:4px">
-            <button id="btn-open-ingest" class="btn btn-ghost" style="height:24px;padding:0 6px">导入 AVD</button>
-            <button id="btn-toggle-add-vuln-source" class="btn btn-ghost" style="height:24px;padding:0 6px">${state.showAddVulnSourceForm ? "收起" : "+ 新增"}</button>
-          </div>
-        </div>
-        ${
-          state.showAddVulnSourceForm
-            ? `<div style="padding:10px;background:var(--well-bg);border:1px solid var(--hairline);border-radius:8px;margin-bottom:10px">
-                <div class="field"><label>ID</label><input id="new-src-id" type="text" placeholder="my_feed" /></div>
-                <div class="field"><label>名称</label><input id="new-src-name" type="text" placeholder="安全公告" /></div>
-                <div class="field"><label>类型</label><select id="new-src-kind"><option value="rss">RSS</option><option value="external">External JSON</option><option value="ghsa">GHSA</option><option value="redhat">Red Hat</option><option value="nvd">NVD</option></select></div>
-                <div class="field"><label>配置 JSON</label><textarea id="new-src-cfg" rows="2">{"url":""}</textarea></div>
-                <button id="btn-submit-add-source" class="btn btn-primary">保存漏洞源</button>
-              </div>`
-            : ""
-        }
-        <div class="check-list" style="margin-bottom:10px">
-          ${state.sources
-            .map((src) => {
-              const active = noneExplicit
-                ? false
-                : vp.source_ids.length === 0
-                  ? src.enabled
-                  : sel.has(src.id) && src.enabled;
-              return `
-            <div class="check-option">
-              <div style="min-width:0;flex:1">
-                <div style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(src.name)}</div>
-                <div class="code-id" style="font-size:11px;color:var(--ink-muted)">${esc(src.kind)}</div>
-              </div>
-              <label class="switch" title="${active ? "关闭此情报源" : "开启此情报源"}">
-                <input type="checkbox" class="vp-src-switch" data-id="${esc(src.id)}" ${active ? "checked" : ""} />
-                <span class="slider"></span>
-              </label>
-            </div>`;
-            })
+  // ---- sources -----------------------------------------------------------
+  const sourcesHtml = `
+    <div class="insp-section">
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">
+        <h4 class="insp-section-title" style="margin:0">数据源 (${spec.sources.length})</h4>
+        <button id="btn-add-source" class="btn btn-ghost" style="height:24px;padding:0 8px">${icon("plus", 12)}<span>添加</span></button>
+      </div>
+      ${
+        spec.sources.length === 0
+          ? `<div class="pref-hint">还没有数据源。添加一个 adapter，Bot 才知道去看什么。</div>`
+          : spec.sources
+              .map((s, i) => {
+                const meta = ADAPTER_CATALOG.find((a) => a.id === s.adapter);
+                return `
+              <div class="source-card">
+                <div class="source-card-head">
+                  <select class="source-adapter" data-src-idx="${i}">
+                    ${ADAPTER_CATALOG.map(
+                      (a) => `<option value="${a.id}" ${a.id === s.adapter ? "selected" : ""}>${a.label}</option>`
+                    ).join("")}
+                  </select>
+                  <label class="switch" title="启用/停用">
+                    <input type="checkbox" class="source-enabled" data-src-idx="${i}" ${s.enabled ? "checked" : ""} />
+                    <span class="slider"></span>
+                  </label>
+                  <button class="icon-btn" data-del-source="${i}" title="删除">${icon("trash", 13)}</button>
+                </div>
+                <div class="field" style="margin:6px 0 4px">
+                  <input class="source-target" data-src-idx="${i}" type="text" value="${esc(s.target)}"
+                    placeholder="${s.adapter === "bot-findings" ? "上游 Bot ID" : s.adapter === "cli" ? "（参数见下方 JSON）" : "目标 URL 或标识"}" />
+                </div>
+                <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px">
+                  <div class="field" style="margin:0"><label style="font-size:11px">周期(秒)</label>
+                    <input class="source-every" data-src-idx="${i}" type="number" min="30" value="${s.every_seconds}" /></div>
+                  <div class="field" style="margin:0"><label style="font-size:11px">窗口(秒)</label>
+                    <input class="source-window" data-src-idx="${i}" type="number" min="60" value="${s.window_seconds}" /></div>
+                </div>
+                <div class="field" style="margin:6px 0 0"><label style="font-size:11px">参数 JSON</label>
+                  <textarea class="source-params" data-src-idx="${i}" rows="2">${esc(JSON.stringify(s.params ?? {}))}</textarea></div>
+                <div class="pref-hint" style="font-size:11px">${meta ? esc(meta.hint) : ""}</div>
+              </div>`;
+              })
+              .join("")
+      }
+    </div>
+  `;
+
+  // ---- tools -------------------------------------------------------------
+  const boundIds = new Set(toolIdsOf(c));
+  const toolsHtml = `
+    <div class="insp-section">
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">
+        <h4 class="insp-section-title" style="margin:0">可用工具</h4>
+        <button id="btn-goto-tools" class="btn btn-ghost" style="height:24px;padding:0 8px">管理</button>
+      </div>
+      ${
+        state.tools.length === 0
+          ? `<div class="pref-hint">还没有注册工具。先到「工具 · MCP · Skill」页注册，CLI 与 Agent adapter 都依赖它。</div>`
+          : `<div class="check-list">
+              ${state.tools
+                .map((t) => {
+                  const checked = boundIds.has(t.id);
+                  const otherOwner = t.exclusive
+                    ? state.bots.find((b) => b.id !== bot.id && toolIdsOf(b.config).includes(t.id))
+                    : undefined;
+                  const locked = Boolean(otherOwner) && !checked;
+                  return `
+                  <div class="check-option ${locked ? "locked" : ""}">
+                    <div style="min-width:0;flex:1">
+                      <div style="display:flex;align-items:center;gap:6px">
+                        <span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(t.name)}</span>
+                        <span class="mono-pill">${esc(t.kind)}</span>
+                        ${t.exclusive ? `<span class="tier-badge reasoning">独占</span>` : ""}
+                        ${t.allow_exec ? "" : `<span class="sev-warn" style="font-size:11px">未授权</span>`}
+                      </div>
+                      <div class="code-id" style="font-size:11px;color:var(--ink-muted)">${esc(t.id)}${
+                        otherOwner ? ` · 已被「${esc(otherOwner.name)}」独占` : ""
+                      }</div>
+                    </div>
+                    <label class="switch" title="${locked ? "被其他 Bot 独占" : checked ? "移除" : "绑定"}">
+                      <input type="checkbox" class="bot-tool-switch" data-id="${esc(t.id)}" ${checked ? "checked" : ""} ${locked ? "disabled" : ""} />
+                      <span class="slider"></span>
+                    </label>
+                  </div>`;
+                })
+                .join("")}
+            </div>`
+      }
+    </div>
+  `;
+
+  // ---- judge -------------------------------------------------------------
+  const predsHtml = spec.judge.predicates
+    .map(
+      (p, i) => `
+      <div class="pred-row">
+        <input class="pred-metric" data-pred-idx="${i}" type="text" value="${esc(p.metric)}" placeholder="metric" />
+        <select class="pred-op" data-pred-idx="${i}">
+          ${["gt", "gte", "lt", "lte", "eq", "ne", "is_new", "changed"]
+            .map((op) => `<option value="${op}" ${op === p.op ? "selected" : ""}>${op}</option>`)
             .join("")}
-        </div>
-        <div class="field"><label>默认回溯（小时）</label><input id="vp-hours" type="number" min="1" max="720" value="${vp.lookback_hours}" /></div>
-        <div class="field"><label>GitHub Token（可选）</label><input id="vp-gh-token" type="password" value="${esc(vp.github_token)}" /></div>
-        <div class="field"><label>NVD API Key（可选）</label><input id="vp-nvd-key" type="password" value="${esc(vp.nvd_api_key)}" /></div>
-        <div class="pref-row"><span class="pref-label">包含全部未印证高危</span><label class="switch"><input id="vp-all-high" type="checkbox" ${vp.all_high ? "checked" : ""} /><span class="slider"></span></label></div>
-        <div class="pref-row"><span class="pref-label">包含首次全量回填</span><label class="switch"><input id="vp-backfill" type="checkbox" ${vp.include_backfill ? "checked" : ""} /><span class="slider"></span></label></div>
+        </select>
+        <input class="pred-value" data-pred-idx="${i}" type="number" step="any" value="${p.value}" />
+        <select class="pred-sev" data-pred-idx="${i}">
+          ${["info", "low", "medium", "high", "critical"]
+            .map((v) => `<option value="${v}" ${v === p.severity ? "selected" : ""}>${v}</option>`)
+            .join("")}
+        </select>
+        <input class="pred-windows" data-pred-idx="${i}" type="number" min="1" max="10" value="${p.require_windows}" title="连续窗口数" />
+        <button class="icon-btn" data-del-pred="${i}" title="删除">${icon("x", 12)}</button>
+      </div>`
+    )
+    .join("");
+
+  const judgeHtml = `
+    <div class="insp-section">
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">
+        <h4 class="insp-section-title" style="margin:0">判定规则</h4>
+        <button id="btn-add-pred" class="btn btn-ghost" style="height:24px;padding:0 8px">${icon("plus", 12)}<span>规则</span></button>
       </div>
-    `;
-  } else if (kind === "rss_digest") {
-    const rp = extractRssParams(c);
-    specificHtml = `
-      <div class="insp-section">
-        <h4 class="insp-section-title">RSS 订阅源</h4>
-        <div class="field"><label>Feed URL（每行一个）</label><textarea id="rp-urls" rows="4">${esc(rp.feed_urls.join("\n"))}</textarea></div>
-        <div class="field"><label>回溯窗口（小时）</label><input id="rp-hours" type="number" min="1" max="720" value="${rp.lookback_hours}" /></div>
-        <div class="field"><label>关键字（逗号分隔）</label><input id="rp-keywords" type="text" value="${esc(rp.keywords.join(", "))}" /></div>
-        <div class="field"><label>最大条数</label><input id="rp-max" type="number" min="1" max="200" value="${rp.max_items}" /></div>
+      <div class="pred-head">
+        <span>指标</span><span>运算</span><span>阈值</span><span>级别</span><span>连续</span><span></span>
       </div>
-    `;
-  } else if (kind === "http_monitor") {
-    const hp = extractHttpParams(c);
-    specificHtml = `
-      <div class="insp-section">
-        <h4 class="insp-section-title">监控目标</h4>
-        <div class="field"><label>名称 | URL（每行一条）</label><textarea id="hp-targets" rows="4">${esc(formatHttpTargetsText(hp.targets))}</textarea></div>
-        <div class="field"><label>超时（秒）</label><input id="hp-timeout" type="number" min="3" max="120" value="${hp.timeout_seconds}" /></div>
-        <div class="pref-row"><span class="pref-label">仅异常时推送 Webhook</span><label class="switch"><input id="hp-fail-only" type="checkbox" ${hp.notify_on_failure_only ? "checked" : ""} /><span class="slider"></span></label></div>
+      ${predsHtml || `<div class="pref-hint">未配置规则时，使用内置默认规则：<code>failed &gt; 0 → high</code>。</div>`}
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:10px">
+        <div class="field" style="margin:0"><label style="font-size:11px">聚合方式</label>
+          <select id="judge-agg">
+            ${["last", "avg", "max", "p95", "sum"]
+              .map((v) => `<option value="${v}" ${v === spec.judge.aggregation ? "selected" : ""}>${v}</option>`)
+              .join("")}
+          </select></div>
+        <div class="field" style="margin:0"><label style="font-size:11px">基线对比</label>
+          <select id="judge-baseline">
+            <option value="none" ${spec.judge.baseline === "none" ? "selected" : ""}>无（绝对阈值）</option>
+            <option value="previous_run" ${spec.judge.baseline === "previous_run" ? "selected" : ""}>上次运行（相对变化）</option>
+            <option value="same_time_last_week" ${spec.judge.baseline === "same_time_last_week" ? "selected" : ""}>上周同期</option>
+          </select></div>
       </div>
-    `;
-  } else {
-    const ap2 = extractAiParams(c);
-    specificHtml = `
-      <div class="insp-section">
-        <h4 class="insp-section-title">参考资料抓取</h4>
-        <div class="field"><label>参考 URL（每行一个）</label><textarea id="ap-refs" rows="3">${esc(ap2.reference_urls.join("\n"))}</textarea></div>
-        <div class="field"><label>单页截断字符数</label><input id="ap-max-chars" type="number" min="500" max="30000" value="${ap2.max_context_chars}" /></div>
+      <div class="field" style="margin-top:8px"><label style="font-size:11px">低置信升级阈值（0 关闭）</label>
+        <input id="judge-escalate" type="number" min="0" max="1" step="0.05" value="${spec.judge.escalate_below}" /></div>
+      <div class="pref-hint">推理档：规则判不了的条目录低于此阈值时交给模型裁决，裁决结果会缓存复用。</div>
+    </div>
+  `;
+
+  // ---- routes ------------------------------------------------------------
+  const route = spec.routes[0] ?? emptySpec().routes[0];
+  const routesHtml = `
+    <div class="insp-section">
+      <h4 class="insp-section-title">投递规则</h4>
+      <div class="field" style="margin:0 0 8px"><label style="font-size:11px">最低级别</label>
+        <select id="route-minsv">
+          ${["info", "low", "medium", "high", "critical"]
+            .map((v) => `<option value="${v}" ${v === route.min_severity ? "selected" : ""}>${v}</option>`)
+            .join("")}
+        </select></div>
+      <div class="check-inline-row" style="margin-bottom:8px">
+        ${["file", "feishu", "dingtalk", "wecom", "generic"]
+          .map(
+            (ch) =>
+              `<label class="check-inline"><input type="checkbox" class="route-channel" value="${ch}" ${route.channels.includes(ch) ? "checked" : ""} /><span>${ch}</span></label>`
+          )
+          .join("")}
       </div>
-    `;
-  }
+      <div class="pref-hint">按 fingerprint 去重：重复的问题不重发，内容变化一定发。</div>
+    </div>
+  `;
 
   return `
     <aside class="inspector">
@@ -1164,14 +1662,18 @@ function renderRightInspector(): string {
           ${renderAvatarPicker(selectedAvatar, "data-edit-avatar")}
           <div class="field"><label>名称</label><input id="edit-bot-name" type="text" value="${esc(nameVal)}" /></div>
           <div class="field"><label>职责说明</label><input id="edit-bot-desc" type="text" value="${esc(descVal)}" /></div>
-          ${
-            kind === "ai_brief"
-              ? `<div class="field"><label>AI 任务指令 (instruction)</label><textarea id="edit-bot-instruction" rows="3">${esc(aiInstVal)}</textarea></div>`
-              : ""
-          }
         </div>
 
-        ${specificHtml}
+        ${sourcesHtml}
+        ${toolsHtml}
+        ${judgeHtml}
+        ${routesHtml}
+
+        <div class="insp-section">
+          <h4 class="insp-section-title">健康</h4>
+          <div class="field" style="margin:0"><label style="font-size:11px">期望运行周期(秒，0=不检查)</label>
+            <input id="health-every" type="number" min="0" value="${spec.health.expected_every_seconds}" /></div>
+        </div>
 
         <div class="insp-section">
           <h4 class="insp-section-title">模型与提示词</h4>
@@ -1218,106 +1720,62 @@ function renderRightInspector(): string {
   `;
 }
 
+
 // ============================================================================
 // Modals (New Bot + AVD Ingest)
 // ============================================================================
 function renderCreateBotModal(): string {
   const d = state.createDraft;
   if (!d) return "";
-  const templates: Array<{ key: BotKind; iconName: "shield" | "rss" | "activity" | "spark"; title: string; desc: string }> = [
-    { key: "rss_digest", iconName: "rss", title: "RSS 资讯订阅", desc: "定时汇总博客、社区与新闻" },
-    { key: "http_monitor", iconName: "activity", title: "接口站点巡检", desc: "拨测状态码、延迟与关键字" },
-    { key: "ai_brief", iconName: "spark", title: "AI 定时简报", desc: "抓网页上下文并由大模型总结" },
-    { key: "vuln_radar", iconName: "shield", title: "高危漏洞雷达", desc: "多源聚合 24H 高危与 KEV" },
-  ];
-  const selSrcs = new Set(d.vulnSourceIds);
+  const tpl = findTemplate(d.templateId);
 
-  const typeFields =
-    d.botType === "vuln_radar"
-      ? `<div class="field">
-          <label>漏洞情报源</label>
-          <div class="check-list">
-            ${state.sources
-              .map(
-                (src) => `
-              <div class="check-option">
-                <div style="min-width:0;flex:1">
-                  <div style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(src.name)}</div>
-                  <div class="code-id" style="font-size:11px;color:var(--ink-muted)">${esc(src.kind)}</div>
-                </div>
-                <label class="switch">
-                  <input type="checkbox" class="new-vuln-src" value="${esc(src.id)}" ${selSrcs.has(src.id) ? "checked" : ""} />
-                  <span class="slider"></span>
-                </label>
-              </div>`
-              )
-              .join("")}
-          </div>
-        </div>
-        <div class="pref-row">
-          <span class="pref-label">回溯窗口</span>
-          <div class="segmented">
-            ${[24, 48, 168].map((h) => `<button type="button" class="segmented-item ${d.vulnHours === h ? "active" : ""}" data-draft-vh="${h}">${h === 168 ? "7D" : `${h}H`}</button>`).join("")}
-          </div>
-        </div>`
-      : d.botType === "rss_digest"
-        ? `<div class="field"><label>订阅源 URL（每行一个）</label><textarea id="new-rss-urls" rows="3" placeholder="https://hnrss.org/frontpage">${esc(d.rssUrlsText)}</textarea></div>
-           <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
-             <div class="field"><label>回溯（小时）</label><input id="new-rss-hours" type="number" min="1" max="720" value="${d.rssHours}" /></div>
-             <div class="field"><label>关键字（可选）</label><input id="new-rss-kw" type="text" value="${esc(d.rssKeywords)}" /></div>
-           </div>`
-        : d.botType === "http_monitor"
-          ? `<div class="field"><label>目标（每行: 名称 | URL）</label><textarea id="new-http-targets" rows="3" placeholder="官网 | https://example.com">${esc(d.httpTargetsText)}</textarea></div>
-             <div class="pref-row"><span class="pref-label">仅异常时推送 Webhook</span><label class="switch"><input id="new-http-fail-only" type="checkbox" ${d.httpFailOnly ? "checked" : ""} /><span class="slider"></span></label></div>`
-          : `<div class="field"><label>任务指令</label><textarea id="new-ai-inst" rows="3" placeholder="每天总结关注项目的更新与要点">${esc(d.aiInstruction)}</textarea></div>
-             <div class="field"><label>参考 URL（可选，每行一个）</label><textarea id="new-ai-refs" rows="2">${esc(d.aiRefUrlsText)}</textarea></div>`;
+  // 按档位分组，避免「必须四选一」的错觉，也让人一眼看出哪些能力会调大模型
+  const byTier = (tier: "deterministic" | "reasoning") =>
+    BOT_TEMPLATES.filter((t) => t.tier === tier)
+      .map(
+        (t) =>
+          `<option value="${t.id}" ${t.id === d.templateId ? "selected" : ""}>${t.title} — ${t.desc}</option>`
+      )
+      .join("");
 
   return `
     <div class="sheet-backdrop">
-      <div class="sheet">
+      <div class="sheet" style="max-width:520px">
         <div class="sheet-header">
           <h2 class="sheet-title">New Bot</h2>
           <button id="btn-cancel-create-bot" class="icon-btn">${icon("x", 16)}</button>
         </div>
         <div class="sheet-body">
-          <div class="template-grid">
-            ${templates
-              .map(
-                (t) => `
-              <button type="button" class="template-tile ${d.botType === t.key ? "selected" : ""}" data-draft-type="${t.key}">
-                ${icon(t.iconName, 20)}
-                <div>
-                  <div style="font-weight:600">${t.title}</div>
-                  <div style="font-size:var(--fs-sm);color:var(--ink-muted)">${t.desc}</div>
-                </div>
-              </button>`
-              )
-              .join("")}
-          </div>
           <div class="field">
             <label>选择头像</label>
             ${renderAvatarPicker(d.avatar, "data-draft-avatar")}
           </div>
-          <div class="field"><label>名称</label><input id="new-bot-name" type="text" value="${esc(d.name)}" placeholder="例如：每日资讯早报" /></div>
+          <div class="field"><label>名称</label><input id="new-bot-name" type="text" value="${esc(d.name)}" placeholder="例如：每日资讯早报" autofocus /></div>
           <div class="field"><label>职责说明</label><input id="new-bot-desc" type="text" value="${esc(d.description)}" placeholder="这个 Bot 负责做什么" /></div>
-          ${typeFields}
-          <div class="pref-row">
-            <span class="pref-label">启用 LLM 模型</span>
-            <label class="switch"><input id="new-bot-llm" type="checkbox" ${d.llmEnabled ? "checked" : ""} /><span class="slider"></span></label>
+
+          <div class="field" style="margin-top:14px">
+            <label>能力模板（可选）</label>
+            <select id="new-bot-template">
+              <option value="${NO_TEMPLATE}" ${!d.templateId ? "selected" : ""}>暂不选择 — 先创建空白 Bot，稍后再定</option>
+              <optgroup label="非推理 · 确定性执行，不调大模型">
+                ${byTier("deterministic")}
+              </optgroup>
+              <optgroup label="推理 · 由 Agent 自主判断，按 token 计费">
+                ${byTier("reasoning")}
+              </optgroup>
+            </select>
+            <div class="pref-hint" style="margin-top:8px">
+              ${
+                tpl
+                  ? `<span class="tier-badge ${tpl.tier}">${TIER_LABEL[tpl.tier]}</span> ${TIER_HINT[tpl.tier]}<br />具体数据源、工具与通知渠道创建后在编辑面板里配置。`
+                  : `不选也可以创建：得到一个空白 Bot，之后在编辑面板里随时挑能力。<br />两种档位的区别：${TIER_HINT.deterministic}<br />${TIER_HINT.reasoning}`
+              }
+            </div>
           </div>
-          ${
-            d.llmEnabled
-              ? `<div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:6px">
-                   <div class="field"><label>Base URL</label><input id="new-bot-llm-url" type="text" value="${esc(d.llmBaseUrl)}" /></div>
-                   <div class="field"><label>Model</label><input id="new-bot-llm-model" type="text" value="${esc(d.llmModel)}" /></div>
-                 </div>
-                 <div class="field"><label>API Key</label><input id="new-bot-llm-key" type="password" value="${esc(d.llmApiKey)}" placeholder="sk-..." /></div>`
-              : ""
-          }
         </div>
         <div class="sheet-footer">
           <button id="btn-cancel-create-bot-2" class="btn btn-ghost">取消</button>
-          <button id="btn-confirm-create-bot" class="btn btn-primary">Create Bot</button>
+          <button id="btn-confirm-create-bot" class="btn btn-primary">创建并配置</button>
         </div>
       </div>
     </div>
@@ -1481,7 +1939,12 @@ function render() {
 async function runBot(botId: string) {
   if (state.runningBots.has(botId)) return;
   const target = state.bots.find((b) => b.id === botId);
-  if (!target || !target.enabled) {
+  if (!target) return;
+  if (normalizeBotType(target.bot_type) === "custom") {
+    notify("该 Bot 尚未选择能力类型，请先在编辑面板中配置");
+    return;
+  }
+  if (!target.enabled) {
     notify("该 Bot 已暂停，请先在右键菜单中启用后再运行");
     return;
   }
@@ -1551,6 +2014,10 @@ async function clearBotRunsAction(botId: string) {
 }
 
 async function toggleBotEnabledAction(bot: BotRecord, nextEnabled: boolean) {
+  if (nextEnabled && normalizeBotType(bot.bot_type) === "custom") {
+    notify("请先在编辑面板中为该 Bot 选择能力类型");
+    return;
+  }
   try {
     const res = await api.updateBot({
       id: bot.id,
@@ -1595,14 +2062,13 @@ function askDeleteBotAction(bot: BotRecord) {
 }
 
 function initEditDraft(bot: BotRecord): EditBotDraft {
-  const ap = normalizeBotType(bot.bot_type) === "ai_brief" ? extractAiParams(bot.config) : null;
   return {
     botId: bot.id,
     avatar: resolveAvatarDef(bot.config.avatar).id,
     name: bot.name,
     description: bot.description,
     promptOverride: bot.config.prompt_override,
-    aiInstruction: ap?.instruction ?? "",
+    aiInstruction: "",
   };
 }
 
@@ -1611,12 +2077,34 @@ function syncEditDraftFromDom(bot: BotRecord) {
   const nameEl = document.getElementById("edit-bot-name") as HTMLInputElement | null;
   const descEl = document.getElementById("edit-bot-desc") as HTMLInputElement | null;
   const promptEl = document.getElementById("edit-bot-prompt") as HTMLTextAreaElement | null;
-  const instEl = document.getElementById("edit-bot-instruction") as HTMLTextAreaElement | null;
   if (nameEl) d.name = nameEl.value;
   if (descEl) d.description = descEl.value;
   if (promptEl) d.promptOverride = promptEl.value;
-  if (instEl) d.aiInstruction = instEl.value;
   state.editDraft = d;
+}
+
+async function applyTemplateToBot(bot: BotRecord, tpl: BotTemplate) {
+  try {
+    const nextCfg = applyTemplateToConfig(bot.config, tpl);
+    const res = await api.updateBot({
+      id: bot.id,
+      name: bot.name,
+      description: bot.description,
+      botType: tpl.botType,
+      // 空白 Bot 选完能力类型后自动启用
+      enabled: bot.enabled || normalizeBotType(bot.bot_type) === "custom",
+      config: nextCfg,
+    });
+    state.bots = res.bots;
+    state.editDraft = initEditDraft(res.bot);
+    state.cfgLlmExpanded = null;
+    state.cfgNotifyExpanded = null;
+    state.previewDigest = null;
+    notify(`已套用「${tpl.title}」模板`);
+    render();
+  } catch (err) {
+    notify(`套用模板失败: ${err}`);
+  }
 }
 
 function openBotContextMenu(bot: BotRecord, x: number, y: number) {
@@ -1818,12 +2306,12 @@ function openRunContextMenu(run: BotRunRecord, botId: string, x: number, y: numb
 
 async function reloadPreview(bot: BotRecord) {
   try {
-    const vp = extractVulnParams(bot.config);
+    const win = specOf(bot).sources[0]?.window_seconds ?? 86400;
     state.previewDigest = await api.previewBotWindow({
       botId: bot.id,
       date: null,
-      hours: state.previewLookbackHours ?? vp.lookback_hours,
-      allHigh: state.previewAllHigh ?? vp.all_high,
+      hours: state.previewLookbackHours ?? Math.max(1, Math.round(win / 3600)),
+      allHigh: state.previewAllHigh ?? false,
     });
     state.expandedFindingId = null;
     render();
@@ -1832,60 +2320,98 @@ async function reloadPreview(bot: BotRecord) {
   }
 }
 
+function collectSpec(bot: BotRecord): BotSpec {
+  const base = specOf(bot);
+
+  // --- sources
+  const sources: SourceSpec[] = [];
+  document.querySelectorAll<HTMLElement>("[data-src-idx]").forEach((el) => {});
+  const idxs = new Set<number>();
+  document.querySelectorAll<HTMLElement>(".source-adapter").forEach((el) => {
+    idxs.add(Number((el as HTMLElement).dataset.srcIdx));
+  });
+  for (const i of Array.from(idxs).sort((a, b) => a - b)) {
+    const adapter = (document.querySelector<HTMLSelectElement>(`.source-adapter[data-src-idx="${i}"]`)?.value ?? "").trim();
+    if (!adapter) continue;
+    const target = document.querySelector<HTMLInputElement>(`.source-target[data-src-idx="${i}"]`)?.value?.trim() ?? "";
+    const every = Number(document.querySelector<HTMLInputElement>(`.source-every[data-src-idx="${i}"]`)?.value || 300);
+    const win = Number(document.querySelector<HTMLInputElement>(`.source-window[data-src-idx="${i}"]`)?.value || 3600);
+    const enabled = document.querySelector<HTMLInputElement>(`.source-enabled[data-src-idx="${i}"]`)?.checked ?? true;
+    const paramsRaw = document.querySelector<HTMLTextAreaElement>(`.source-params[data-src-idx="${i}"]`)?.value ?? "{}";
+    let params: Record<string, unknown> = {};
+    try {
+      params = JSON.parse(paramsRaw || "{}");
+    } catch {
+      params = base.sources[i]?.params ?? {};
+    }
+    const prev = base.sources[i];
+    sources.push({
+      id: prev?.id || `src_${i}`,
+      adapter,
+      target,
+      enabled,
+      every_seconds: Math.max(30, every),
+      window_seconds: Math.max(60, win),
+      auth_ref: prev?.auth_ref ?? "",
+      params,
+    });
+  }
+
+  // --- predicates
+  const predicates: Predicate[] = [];
+  const pIdx = new Set<number>();
+  document.querySelectorAll<HTMLElement>(".pred-metric").forEach((el) => {
+    pIdx.add(Number((el as HTMLElement).dataset.predIdx));
+  });
+  for (const i of Array.from(pIdx).sort((a, b) => a - b)) {
+    const metric = (document.querySelector<HTMLInputElement>(`.pred-metric[data-pred-idx="${i}"]`)?.value ?? "").trim();
+    if (!metric) continue;
+    predicates.push({
+      metric,
+      op: document.querySelector<HTMLSelectElement>(`.pred-op[data-pred-idx="${i}"]`)?.value ?? "gt",
+      value: Number(document.querySelector<HTMLInputElement>(`.pred-value[data-pred-idx="${i}"]`)?.value || 0),
+      severity: (document.querySelector<HTMLSelectElement>(`.pred-sev[data-pred-idx="${i}"]`)?.value ?? "medium") as Severity,
+      require_windows: Math.max(1, Number(document.querySelector<HTMLInputElement>(`.pred-windows[data-pred-idx="${i}"]`)?.value || 1)),
+      title_template: base.judge.predicates[i]?.title_template ?? "",
+    });
+  }
+
+  const channels = Array.from(document.querySelectorAll<HTMLInputElement>(".route-channel"))
+    .filter((c) => c.checked)
+    .map((c) => c.value);
+
+  return {
+    sources,
+    judge: {
+      aggregation: document.querySelector<HTMLSelectElement>("#judge-agg")?.value ?? "last",
+      baseline: document.querySelector<HTMLSelectElement>("#judge-baseline")?.value ?? "none",
+      predicates,
+      corroboration: base.judge.corroboration,
+      on_source_error: base.judge.on_source_error,
+      escalate_below: Math.min(1, Math.max(0, Number(document.querySelector<HTMLInputElement>("#judge-escalate")?.value || 0))),
+    },
+    routes: [
+      {
+        min_severity: (document.querySelector<HTMLSelectElement>("#route-minsv")?.value ?? "high") as Severity,
+        channels: channels.length ? channels : ["file"],
+        dedupe: "fingerprint",
+        throttle_per_hour: 0,
+      },
+    ],
+    health: {
+      expected_every_seconds: Math.max(0, Number(document.querySelector<HTMLInputElement>("#health-every")?.value || 0)),
+      grace_seconds: base.health.grace_seconds || 900,
+    },
+  };
+}
+
 function collectConnectorsConfig(bot: BotRecord): BotConfig {
   const existing = bot.config;
-  const kind = normalizeBotType(bot.bot_type);
   const notify_channels = Array.from(document.querySelectorAll<HTMLInputElement>(".bot-cfg-channel"))
     .filter((c) => c.checked)
     .map((c) => c.value);
   const llmEl = document.getElementById("bot-cfg-llm-enabled") as HTMLInputElement | null;
   const notifyEl = document.getElementById("bot-cfg-notify-enabled") as HTMLInputElement | null;
-
-  let nextParams: Record<string, unknown> = existing.params ?? {};
-  if (kind === "vuln_radar") {
-    const checkedIds = Array.from(document.querySelectorAll<HTMLInputElement>(".vp-src-switch"))
-      .filter((c) => c.checked)
-      .map((c) => c.dataset.id!)
-      .filter(Boolean);
-    const source_ids = checkedIds.length > 0 ? checkedIds : ["__none__"];
-    const vp: VulnRadarParams = {
-      source_ids,
-      lookback_hours: Math.max(1, Number((document.getElementById("vp-hours") as HTMLInputElement)?.value || 24)),
-      all_high: (document.getElementById("vp-all-high") as HTMLInputElement)?.checked ?? false,
-      include_backfill: (document.getElementById("vp-backfill") as HTMLInputElement)?.checked ?? false,
-      github_token: (document.getElementById("vp-gh-token") as HTMLInputElement)?.value.trim() ?? "",
-      nvd_api_key: (document.getElementById("vp-nvd-key") as HTMLInputElement)?.value.trim() ?? "",
-    };
-    nextParams = vp as unknown as Record<string, unknown>;
-  } else if (kind === "rss_digest") {
-    const rp: RssDigestParams = {
-      feed_urls: parseLines((document.getElementById("rp-urls") as HTMLTextAreaElement)?.value || ""),
-      lookback_hours: Math.max(1, Number((document.getElementById("rp-hours") as HTMLInputElement)?.value || 24)),
-      keywords: ((document.getElementById("rp-keywords") as HTMLInputElement)?.value || "")
-        .split(/[,，]/)
-        .map((s) => s.trim())
-        .filter(Boolean),
-      max_items: Math.max(1, Number((document.getElementById("rp-max") as HTMLInputElement)?.value || 25)),
-    };
-    nextParams = rp as unknown as Record<string, unknown>;
-  } else if (kind === "http_monitor") {
-    const hp: HttpMonitorParams = {
-      targets: parseHttpTargetsText((document.getElementById("hp-targets") as HTMLTextAreaElement)?.value || ""),
-      timeout_seconds: Math.max(3, Number((document.getElementById("hp-timeout") as HTMLInputElement)?.value || 15)),
-      notify_on_failure_only: (document.getElementById("hp-fail-only") as HTMLInputElement)?.checked ?? true,
-    };
-    nextParams = hp as unknown as Record<string, unknown>;
-  } else {
-    const prev = extractAiParams(existing);
-    const instEl = document.getElementById("edit-bot-instruction") as HTMLTextAreaElement | null;
-    const ap: AiBriefParams = {
-      instruction: instEl ? instEl.value.trim() : prev.instruction,
-      reference_urls: parseLines((document.getElementById("ap-refs") as HTMLTextAreaElement)?.value || ""),
-      max_context_chars: Math.max(500, Number((document.getElementById("ap-max-chars") as HTMLInputElement)?.value || 4000)),
-    };
-    nextParams = ap as unknown as Record<string, unknown>;
-  }
-
   const promptEl = document.getElementById("edit-bot-prompt") as HTMLTextAreaElement | null;
   const chosenAvatar =
     state.editDraft && state.editDraft.botId === bot.id
@@ -1895,7 +2421,6 @@ function collectConnectorsConfig(bot: BotRecord): BotConfig {
   return {
     ...existing,
     avatar: chosenAvatar,
-    params: nextParams,
     prompt_override: promptEl ? promptEl.value.trim() : existing.prompt_override,
     llm_enabled: llmEl?.checked ?? existing.llm_enabled,
     llm_base_url: (document.getElementById("bot-cfg-llm-url") as HTMLInputElement)?.value.trim() ?? existing.llm_base_url,
@@ -1915,35 +2440,6 @@ function syncCreateDraftFromDom() {
   if (!d) return;
   d.name = (document.getElementById("new-bot-name") as HTMLInputElement)?.value ?? d.name;
   d.description = (document.getElementById("new-bot-desc") as HTMLInputElement)?.value ?? d.description;
-  if (d.botType === "vuln_radar") {
-    d.vulnSourceIds = Array.from(document.querySelectorAll<HTMLInputElement>(".new-vuln-src"))
-      .filter((c) => c.checked)
-      .map((c) => c.value);
-  } else if (d.botType === "rss_digest") {
-    const u = document.getElementById("new-rss-urls") as HTMLTextAreaElement | null;
-    const h = document.getElementById("new-rss-hours") as HTMLInputElement | null;
-    const k = document.getElementById("new-rss-kw") as HTMLInputElement | null;
-    if (u) d.rssUrlsText = u.value;
-    if (h) d.rssHours = Math.max(1, Number(h.value || 24));
-    if (k) d.rssKeywords = k.value;
-  } else if (d.botType === "http_monitor") {
-    const t = document.getElementById("new-http-targets") as HTMLTextAreaElement | null;
-    const f = document.getElementById("new-http-fail-only") as HTMLInputElement | null;
-    if (t) d.httpTargetsText = t.value;
-    if (f) d.httpFailOnly = f.checked;
-  } else {
-    const i = document.getElementById("new-ai-inst") as HTMLTextAreaElement | null;
-    const r = document.getElementById("new-ai-refs") as HTMLTextAreaElement | null;
-    if (i) d.aiInstruction = i.value;
-    if (r) d.aiRefUrlsText = r.value;
-  }
-  d.llmEnabled = (document.getElementById("new-bot-llm") as HTMLInputElement)?.checked ?? d.llmEnabled;
-  const lu = document.getElementById("new-bot-llm-url") as HTMLInputElement | null;
-  const lm = document.getElementById("new-bot-llm-model") as HTMLInputElement | null;
-  const lk = document.getElementById("new-bot-llm-key") as HTMLInputElement | null;
-  if (lu) d.llmBaseUrl = lu.value;
-  if (lm) d.llmModel = lm.value;
-  if (lk) d.llmApiKey = lk.value;
 }
 
 function bindEvents() {
@@ -1976,10 +2472,12 @@ function bindEvents() {
 
   document.querySelectorAll<HTMLButtonElement>("[data-center]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      const kind = btn.dataset.center as "search" | "needs_you" | "automations" | "settings";
+      const kind = btn.dataset.center as "search" | "needs_you" | "automations" | "inbox" | "tools" | "settings";
       state.center = { kind };
       state.inspectorCollapsed = true;
       state.editDraft = null;
+      state.toolDraft = null;
+      state.toolTestResult = null;
       render();
     });
   });
@@ -2108,16 +2606,6 @@ function bindEvents() {
     state.createDraft = null;
     render();
   });
-  document.querySelectorAll<HTMLButtonElement>("[data-draft-type]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      if (!state.createDraft) return;
-      syncCreateDraftFromDom();
-      const nextKind = btn.dataset.draftType as BotKind;
-      state.createDraft.botType = nextKind;
-      if (nextKind === "ai_brief") state.createDraft.llmEnabled = true;
-      render();
-    });
-  });
   document.querySelectorAll<HTMLButtonElement>("[data-draft-avatar]").forEach((btn) => {
     btn.addEventListener("click", () => {
       if (!state.createDraft) return;
@@ -2126,48 +2614,27 @@ function bindEvents() {
       render();
     });
   });
-  document.querySelectorAll<HTMLButtonElement>("[data-draft-vh]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      if (!state.createDraft) return;
-      syncCreateDraftFromDom();
-      state.createDraft.vulnHours = Number(btn.dataset.draftVh || 24);
-      render();
-    });
-  });
-  document.getElementById("new-bot-llm")?.addEventListener("change", () => {
+  document.getElementById("new-bot-template")?.addEventListener("change", (ev) => {
     if (!state.createDraft) return;
     syncCreateDraftFromDom();
+    state.createDraft.templateId = (ev.target as HTMLSelectElement).value;
     render();
   });
   document.getElementById("btn-confirm-create-bot")?.addEventListener("click", async () => {
     if (!state.createDraft) return;
     syncCreateDraftFromDom();
     const d = state.createDraft;
-    const finalName = d.name.trim() || botTypeLabel(d.botType);
-    let params: Record<string, unknown> = {};
-    if (d.botType === "vuln_radar") {
-      const srcIds = d.vulnSourceIds.length > 0 ? d.vulnSourceIds : ["__none__"];
-      for (const sid of d.vulnSourceIds) {
-        const sObj = state.sources.find((s) => s.id === sid);
-        if (sObj && !sObj.enabled) {
-          state.sources = await api.toggleSource(sid, true);
-        }
-      }
-      params = { source_ids: srcIds, lookback_hours: d.vulnHours, all_high: false, include_backfill: false, github_token: "", nvd_api_key: "" };
-    } else if (d.botType === "rss_digest") {
-      params = { feed_urls: parseLines(d.rssUrlsText), lookback_hours: d.rssHours, keywords: d.rssKeywords.split(/[,，]/).map((s) => s.trim()).filter(Boolean), max_items: 25 };
-    } else if (d.botType === "http_monitor") {
-      params = { targets: parseHttpTargetsText(d.httpTargetsText), timeout_seconds: d.httpTimeout, notify_on_failure_only: d.httpFailOnly };
-    } else {
-      params = { instruction: d.aiInstruction.trim(), reference_urls: parseLines(d.aiRefUrlsText), max_context_chars: 4000 };
-    }
-    const cfg: BotConfig = {
-      params,
+    const tpl = findTemplate(d.templateId);
+    const finalName = d.name.trim() || tpl?.title || "未命名 Bot";
+    const botType: BotKind = tpl ? tpl.botType : "custom";
+
+    let cfg: BotConfig = {
+      params: {},
       avatar: d.avatar,
-      llm_enabled: d.llmEnabled,
-      llm_base_url: d.llmBaseUrl.trim() || "https://api.deepseek.com/v1",
-      llm_api_key: d.llmApiKey.trim(),
-      llm_model: d.llmModel.trim() || "deepseek-chat",
+      llm_enabled: false,
+      llm_base_url: state.settings?.llm_base_url ?? "https://api.deepseek.com/v1",
+      llm_api_key: "",
+      llm_model: state.settings?.llm_model ?? "deepseek-chat",
       llm_timeout_seconds: 45,
       prompt_override: "",
       notify_enabled: false,
@@ -2177,13 +2644,36 @@ function bindEvents() {
       webhook_wecom: "",
       webhook_generic: "",
     };
+    if (tpl) cfg = applyTemplateToConfig(cfg, tpl);
+
     try {
-      const res = await api.createBot({ id: "", name: finalName, description: d.description.trim(), botType: d.botType, enabled: true, config: cfg });
+      const res = await api.createBot({
+        id: "",
+        name: finalName,
+        description: d.description.trim(),
+        botType,
+        // 空白 Bot 先以「已暂停」落库，避免在尚未配置数据源时被定时计划误触发
+        enabled: tpl !== null,
+        config: cfg,
+        spec: tpl ? tpl.spec : emptySpec(),
+      });
       state.bots = res.bots;
       state.createDraft = null;
       state.center = { kind: "bot", botId: res.bot.id };
+      state.selectedSnapshot = null;
+      state.previewDigest = null;
+      state.editDraft = null;
+      state.cfgLlmExpanded = null;
+      state.cfgNotifyExpanded = null;
+      // 右侧配置栏默认保持收起：中间窗口的引导按钮才是唯一的下一步入口，
+      // 两者同时出现会让人不知道该点哪个。
       state.inspectorCollapsed = true;
-      notify(`已创建 Bot「${res.bot.name}」`);
+      notify(
+        tpl
+          ? `已创建「${res.bot.name}」，点击中间窗口的按钮补充具体配置`
+          : `已创建空白 Bot「${res.bot.name}」，点击中间窗口的按钮选择能力类型`
+      );
+      render();
     } catch (err) {
       notify(`创建失败: ${err}`);
     }
@@ -2220,9 +2710,123 @@ function bindEvents() {
     });
   });
 
+  // Tool Registry
+  document.querySelectorAll<HTMLButtonElement>("[data-new-tool-kind]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const draft = newToolDraft();
+      draft.kind = btn.dataset.newToolKind!;
+      state.toolDraft = draft;
+      state.toolTestResult = null;
+      render();
+    });
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-edit-tool]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const t = toolById(btn.dataset.editTool!);
+      if (!t) return;
+      state.toolDraft = draftFromTool(t);
+      state.toolTestResult = null;
+      render();
+    });
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-delete-tool]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const t = toolById(btn.dataset.deleteTool!);
+      if (!t) return;
+      const usedBy = state.bots.filter((b) => toolIdsOf(b.config).includes(t.id)).length;
+      state.confirmDialog = {
+        title: "删除工具",
+        message: `确定删除工具「${t.name}」？${usedBy > 0 ? `它当前被 ${usedBy} 个 Bot 引用，删除后会自动解除绑定。` : ""}`,
+        confirmLabel: "删除工具",
+        onConfirm: async () => {
+          const res = await api.deleteTool(t.id);
+          state.tools = res.tools;
+          state.bots = res.bots;
+          if (state.toolDraft?.id === t.id) {
+            state.toolDraft = null;
+            state.toolTestResult = null;
+          }
+          notify(`已删除工具「${t.name}」`);
+        },
+      };
+      render();
+    });
+  });
+  document.getElementById("tool-draft-kind")?.addEventListener("change", () => {
+    syncToolDraftFromDom();
+    render();
+  });
+  document.getElementById("btn-cancel-tool")?.addEventListener("click", () => {
+    state.toolDraft = null;
+    state.toolTestResult = null;
+    render();
+  });
+  document.getElementById("btn-save-tool")?.addEventListener("click", async () => {
+    syncToolDraftFromDom();
+    const d = state.toolDraft;
+    if (!d) return;
+    if (!d.id) {
+      notify("请填写工具 ID");
+      return;
+    }
+    if (!d.name.trim()) {
+      notify("请填写工具名称");
+      return;
+    }
+    if (!d.command.trim()) {
+      notify("请填写命令或目录路径");
+      return;
+    }
+    try {
+      state.tools = await api.upsertTool(toolDraftToRecord(d));
+      if (d.isNew) {
+        // 新增后不收起表单，而是重置成"下一个"，让连续注册多个成为默认路径。
+        const next = newToolDraft();
+        next.kind = d.kind;
+        state.toolDraft = next;
+        notify(`已注册「${d.name}」。表单已重置，可继续注册下一个 ${d.kind.toUpperCase()}，或点取消结束。`);
+      } else {
+        // 编辑已有工具后收起，避免误改。
+        state.toolDraft = null;
+        notify(`已保存「${d.name}」`);
+      }
+      state.toolTestResult = null;
+      render();
+    } catch (err) {
+      notify(`保存工具失败: ${err}`);
+    }
+  });
+  document.getElementById("btn-test-tool")?.addEventListener("click", async () => {
+    syncToolDraftFromDom();
+    const d = state.toolDraft;
+    if (!d) return;
+    if (!d.id) {
+      notify("请先填写工具 ID 并保存，再试运行");
+      return;
+    }
+    if (d.isNew) {
+      notify("请先保存工具，再试运行");
+      return;
+    }
+    try {
+      state.toolTestResult = await api.testTool(d.id);
+      render();
+    } catch (err) {
+      notify(`试运行失败: ${err}`);
+    }
+  });
+
   // Active Bot & Edit Drawer Events
   const bot = activeBot();
   if (bot && state.center.kind === "bot") {
+    document.getElementById("btn-open-inspector-empty")?.addEventListener("click", () => {
+      state.editDraft = initEditDraft(bot);
+      state.cfgLlmExpanded = null;
+      state.cfgNotifyExpanded = null;
+      state.inspectorCollapsed = false;
+      render();
+    });
+
     document.getElementById("btn-toggle-work")?.addEventListener("click", () => {
       state.workExpanded = !state.workExpanded;
       render();
@@ -2238,13 +2842,33 @@ function bindEvents() {
     });
 
     // Unified Edit Drawer Events
-    document.querySelectorAll<HTMLButtonElement>("[data-edit-avatar]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        syncEditDraftFromDom(bot);
-        if (state.editDraft) {
-          state.editDraft.avatar = btn.dataset.editAvatar!;
+    document.getElementById("btn-goto-tools")?.addEventListener("click", () => {
+      syncEditDraftFromDom(bot);
+      state.center = { kind: "tools" };
+      state.inspectorCollapsed = true;
+      state.editDraft = null;
+      render();
+    });
+    document.querySelectorAll<HTMLInputElement>(".bot-tool-switch").forEach((chk) => {
+      chk.addEventListener("change", async () => {
+        const toolId = chk.dataset.id!;
+        try {
+          syncEditDraftFromDom(bot);
+          const nextCfg = collectConnectorsConfig(bot);
+          const res = await api.updateBot({
+            id: bot.id,
+            name: bot.name,
+            description: bot.description,
+            botType: normalizeBotType(bot.bot_type),
+            enabled: bot.enabled,
+            config: nextCfg,
+          });
+          state.bots = res.bots;
+          notify(chk.checked ? `已绑定工具 ${toolId}` : `已移除工具 ${toolId}`);
+          render();
+        } catch (err) {
+          notify(`绑定失败: ${err}`);
         }
-        render();
       });
     });
     document.getElementById("btn-open-ingest")?.addEventListener("click", () => {
@@ -2322,6 +2946,7 @@ function bindEvents() {
         return;
       }
       const nextCfg = collectConnectorsConfig(bot);
+      const nextSpec = collectSpec(bot);
       try {
         const res = await api.updateBot({
           id: bot.id,
@@ -2330,6 +2955,7 @@ function bindEvents() {
           botType: normalizeBotType(bot.bot_type),
           enabled: bot.enabled,
           config: nextCfg,
+          spec: nextSpec,
         });
         state.bots = res.bots;
         state.editDraft = null;
@@ -2340,6 +2966,106 @@ function bindEvents() {
       } catch (err) {
         notify(`保存失败: ${err}`);
       }
+    });
+
+    // ---- spec editor: sources
+    document.getElementById("btn-add-source")?.addEventListener("click", () => {
+      syncEditDraftFromDom(bot);
+      const spec = specOf(bot);
+      spec.sources.push({
+        id: `src_${Date.now().toString(36)}`,
+        adapter: "http-probe",
+        target: "",
+        enabled: true,
+        every_seconds: 300,
+        window_seconds: 3600,
+        auth_ref: "",
+        params: {},
+      });
+      // Persist immediately so the added row survives re-render.
+      void api
+        .updateBot({
+          id: bot.id,
+          name: bot.name,
+          description: bot.description,
+          botType: normalizeBotType(bot.bot_type),
+          enabled: bot.enabled,
+          config: bot.config,
+          spec,
+        })
+        .then((res) => {
+          state.bots = res.bots;
+          render();
+        });
+    });
+    document.querySelectorAll<HTMLButtonElement>("[data-del-source]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const i = Number(btn.dataset.delSource);
+        const spec = specOf(bot);
+        spec.sources.splice(i, 1);
+        void api
+          .updateBot({
+            id: bot.id,
+            name: bot.name,
+            description: bot.description,
+            botType: normalizeBotType(bot.bot_type),
+            enabled: bot.enabled,
+            config: bot.config,
+            spec,
+          })
+          .then((res) => {
+            state.bots = res.bots;
+            render();
+          });
+      });
+    });
+
+    // ---- spec editor: predicates
+    document.getElementById("btn-add-pred")?.addEventListener("click", () => {
+      const spec = specOf(bot);
+      spec.judge.predicates.push({
+        metric: "failed",
+        op: "gt",
+        value: 0,
+        severity: "high",
+        require_windows: 1,
+        title_template: "",
+      });
+      void api
+        .updateBot({
+          id: bot.id,
+          name: bot.name,
+          description: bot.description,
+          botType: normalizeBotType(bot.bot_type),
+          enabled: bot.enabled,
+          config: bot.config,
+          spec,
+        })
+        .then((res) => {
+          state.bots = res.bots;
+          render();
+        });
+    });
+    document.querySelectorAll<HTMLButtonElement>("[data-del-pred]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const i = Number(btn.dataset.delPred);
+        const spec = specOf(bot);
+        spec.judge.predicates.splice(i, 1);
+        void api
+          .updateBot({
+            id: bot.id,
+            name: bot.name,
+            description: bot.description,
+            botType: normalizeBotType(bot.bot_type),
+            enabled: bot.enabled,
+            config: bot.config,
+            spec,
+          })
+          .then((res) => {
+            state.bots = res.bots;
+            render();
+          });
+      });
     });
   }
 
@@ -2511,6 +3237,7 @@ async function refreshWorkspace() {
   state.bots = boot.bots;
   state.schedules = boot.schedules;
   state.sources = boot.sources;
+  state.tools = boot.tools ?? [];
   state.settings = boot.settings;
   state.latestRuns = boot.latest_runs;
   state.status = boot.status;

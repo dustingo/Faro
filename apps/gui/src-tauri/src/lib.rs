@@ -6,13 +6,14 @@ use tauri::{
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     AppHandle, Emitter, Manager, State, WindowEvent,
 };
-use vuln_radar_core::{
+use faro_core::{
     config::{beijing_now, format_beijing_sec, AppSettings, RuntimePaths},
     current_scheduler_state, ensure_initialized, ingest_external_file,
     list_schedules_with_next, preview_bot_digest, run_bot, run_schedule_now, run_scheduler_loop,
     BotConfig, BotRecord, BotRunOptions, BotRunRecord, DailyDigest, Database, ScheduleRecord,
-    SchedulerController, SchedulerState, SourceConfig, SourceRecord, StatusSummary,
+    SchedulerController, SchedulerState, SourceConfig, SourceRecord, StatusSummary, ToolRecord,
 };
+use faro_core::models::BotSpec;
 
 struct AppState {
     paths: RuntimePaths,
@@ -24,6 +25,7 @@ struct WorkspaceBootstrapPayload {
     bots: Vec<BotRecord>,
     schedules: Vec<ScheduleRecord>,
     sources: Vec<SourceRecord>,
+    tools: Vec<ToolRecord>,
     settings: AppSettings,
     latest_runs: HashMap<String, BotRunRecord>,
     status: StatusSummary,
@@ -42,6 +44,12 @@ struct BotMutatedPayload {
 struct BotDeletedPayload {
     bots: Vec<BotRecord>,
     schedules: Vec<ScheduleRecord>,
+}
+
+#[derive(Serialize)]
+struct ToolDeletedPayload {
+    tools: Vec<ToolRecord>,
+    bots: Vec<BotRecord>,
 }
 
 #[derive(Serialize)]
@@ -116,6 +124,7 @@ async fn bootstrap_workspace(
     let bots = db.list_bots().map_err(|e| e.to_string())?;
     let schedules = list_schedules_with_next(&db).map_err(|e| e.to_string())?;
     let sources = db.list_sources(false).map_err(|e| e.to_string())?;
+    let tools = db.list_tools().map_err(|e| e.to_string())?;
     let settings = db.get_settings().map_err(|e| e.to_string())?;
     let latest_runs = db.get_latest_bot_runs_map().map_err(|e| e.to_string())?;
     let status = db.status_summary().map_err(|e| e.to_string())?;
@@ -126,6 +135,7 @@ async fn bootstrap_workspace(
         bots,
         schedules,
         sources,
+        tools,
         settings,
         latest_runs,
         status,
@@ -144,6 +154,7 @@ async fn create_bot(
     bot_type: String,
     enabled: bool,
     config: BotConfig,
+    spec: Option<BotSpec>,
 ) -> Result<BotMutatedPayload, String> {
     let db = Database::open(&state.paths.db_path).map_err(|e| e.to_string())?;
     ensure_initialized(&db, &state.paths).map_err(|e| e.to_string())?;
@@ -157,13 +168,14 @@ async fn create_bot(
         final_id = format!("{final_id}_{suffix}");
     }
     let bot = db
-        .upsert_bot(
+        .upsert_bot_with_spec(
             &final_id,
             name.trim(),
             description.trim(),
             &bot_type,
             enabled,
             &config,
+            spec.as_ref(),
             &now_iso,
         )
         .map_err(|e| e.to_string())?;
@@ -180,17 +192,19 @@ async fn update_bot(
     bot_type: String,
     enabled: bool,
     config: BotConfig,
+    spec: Option<BotSpec>,
 ) -> Result<BotMutatedPayload, String> {
     let db = Database::open(&state.paths.db_path).map_err(|e| e.to_string())?;
     let now_iso = format_beijing_sec(beijing_now());
     let bot = db
-        .upsert_bot(
+        .upsert_bot_with_spec(
             id.trim(),
             name.trim(),
             description.trim(),
             &bot_type,
             enabled,
             &config,
+            spec.as_ref(),
             &now_iso,
         )
         .map_err(|e| e.to_string())?;
@@ -508,6 +522,64 @@ async fn save_settings(
 }
 
 #[tauri::command]
+async fn list_tools(state: State<'_, AppState>) -> Result<Vec<ToolRecord>, String> {
+    let db = Database::open(&state.paths.db_path).map_err(|e| e.to_string())?;
+    db.list_tools().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn upsert_tool(
+    state: State<'_, AppState>,
+    tool: ToolRecord,
+) -> Result<Vec<ToolRecord>, String> {
+    let db = Database::open(&state.paths.db_path).map_err(|e| e.to_string())?;
+    let now_iso = format_beijing_sec(beijing_now());
+    db.upsert_tool(&tool, &now_iso).map_err(|e| e.to_string())?;
+    db.list_tools().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn delete_tool(
+    state: State<'_, AppState>,
+    tool_id: String,
+) -> Result<ToolDeletedPayload, String> {
+    let db = Database::open(&state.paths.db_path).map_err(|e| e.to_string())?;
+    let now_iso = format_beijing_sec(beijing_now());
+    db.delete_tool(&tool_id).map_err(|e| e.to_string())?;
+    // Bots that referenced the Tool must not keep a dangling ID.
+    db.detach_tool_from_bots(&tool_id, &now_iso)
+        .map_err(|e| e.to_string())?;
+    let tools = db.list_tools().map_err(|e| e.to_string())?;
+    let bots = db.list_bots().map_err(|e| e.to_string())?;
+    Ok(ToolDeletedPayload { tools, bots })
+}
+
+/// Dry-run a Tool so the user can confirm the command works before wiring it
+/// into a schedule. Never writes to the DB.
+#[tauri::command]
+async fn test_tool(
+    state: State<'_, AppState>,
+    tool_id: String,
+    args: Option<Vec<String>>,
+) -> Result<faro_core::tools::ToolInvocation, String> {
+    let db = Database::open(&state.paths.db_path).map_err(|e| e.to_string())?;
+    let tool = db
+        .get_tool(&tool_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("Tool '{tool_id}' 不存在"))?;
+    let run_dir = state.paths.data_dir.join("runs").join("_tool_test");
+    Ok(faro_core::tools::invoke_tool(
+        &tool,
+        args.as_deref().unwrap_or(&[]),
+        &run_dir,
+        None,
+        false,
+        20000,
+    )
+    .await)
+}
+
+#[tauri::command]
 async fn open_reports_folder(state: State<'_, AppState>) -> Result<String, String> {
     std::fs::create_dir_all(&state.paths.reports_dir).map_err(|e| e.to_string())?;
     let path = &state.paths.reports_dir;
@@ -550,14 +622,14 @@ pub fn run() {
             let db = Database::open(&paths.db_path)?;
             ensure_initialized(&db, &paths)?;
 
-            let show_i = MenuItem::with_id(app, "show", "打开 Vuln Radar", true, None::<&str>)?;
+            let show_i = MenuItem::with_id(app, "show", "打开 Faro", true, None::<&str>)?;
             let run_i = MenuItem::with_id(app, "run_now", "运行当前 Bot", true, None::<&str>)?;
             let quit_i = MenuItem::with_id(app, "quit", "退出程序", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&show_i, &run_i, &quit_i])?;
 
             let mut tray_builder = TrayIconBuilder::new()
                 .menu(&menu)
-                .tooltip("Vuln Radar — 多 Bot 漏洞雷达与内置定时调度")
+                .tooltip("Faro — 确定性优先的观察系统")
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "show" => show_main_window(app),
                     "run_now" => {
@@ -627,6 +699,10 @@ pub fn run() {
             add_custom_source,
             ingest_external_json,
             save_settings,
+            list_tools,
+            upsert_tool,
+            delete_tool,
+            test_tool,
             open_reports_folder
         ])
         .run(tauri::generate_context!())

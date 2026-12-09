@@ -1,4 +1,6 @@
+pub mod agent_task;
 pub mod ai_brief;
+pub mod cli_task;
 pub mod http_monitor;
 pub mod rss_digest;
 pub mod vuln_radar;
@@ -57,6 +59,11 @@ pub fn sha256_hex(text: &str) -> String {
     hex::encode(h.finalize())
 }
 
+/// Execute a Bot.
+///
+/// **There is no `match bot.bot_type` here any more.** A Bot is one shape
+/// (`BotSpec`); what varies is the adapters it lists. The only remaining branch
+/// is the migration bridge for types whose logic has not been ported yet.
 pub async fn dispatch_bot_run(
     db: &Database,
     paths: &RuntimePaths,
@@ -68,14 +75,21 @@ pub async fn dispatch_bot_run(
         .get_bot(bot_id)?
         .ok_or_else(|| anyhow::anyhow!("Bot '{bot_id}' 不存在"))?;
     let global = db.get_settings()?;
+    let spec = bot.effective_spec();
 
-    match bot.bot_type.as_str() {
-        "vuln_radar" | "radar" | "sentinel" => {
-            vuln_radar::run(db, paths, &bot, &global, opts).await
-        }
-        "rss_digest" | "rss" => rss_digest::run(db, paths, &bot, &global, opts).await,
-        "http_monitor" => http_monitor::run(db, paths, &bot, &global, opts).await,
-        "ai_brief" => ai_brief::run(db, paths, &bot, &global, opts).await,
-        other => anyhow::bail!("未知的 Bot 类型: {other}"),
+    // Migration bridge: these still run through the pre-unification pipeline
+    // until their collectors are ported to first-class adapters.
+    let is_legacy = spec.sources.iter().any(|s| s.adapter == "legacy");
+    if is_legacy {
+        return match bot.bot_type.as_str() {
+            "vuln_radar" | "radar" | "sentinel" => {
+                vuln_radar::run(db, paths, &bot, &global, opts).await
+            }
+            "rss_digest" | "rss" => rss_digest::run(db, paths, &bot, &global, opts).await,
+            "ai_brief" => ai_brief::run(db, paths, &bot, &global, opts).await,
+            other => anyhow::bail!("尚无 adapter 的能力类型: {other}"),
+        };
     }
+
+    crate::runtime::run(db, paths, &bot, &spec, opts).await
 }

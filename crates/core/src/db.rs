@@ -8,9 +8,10 @@ use serde_json::Value;
 
 use crate::config::AppSettings;
 use crate::models::{
-    BotConfig, BotRecord, BotRunOutput, BotRunRecord, DailyDigest, DeliveryResult, DeliveryRow,
-    ScheduleRecord, Sighting, SourceConfig, SourceRecord, SourceRunStat, StatusSummary,
-    VulnRadarParams, Vulnerability,
+    BotConfig, BotRecord, BotRunOutput, BotRunRecord, BotSpec, DailyDigest, DeliveryResult,
+    DeliveryRow, EscalationCacheEntry, Finding, Observation, Provenance, RawObservation,
+    ScheduleRecord, Severity, Sighting, SourceConfig, SourceRecord, SourceRunStat, StatusSummary,
+    ToolRecord, VulnScanParams, Vulnerability,
 };
 
 const SCHEMA_SQL: &str = r#"
@@ -123,6 +124,7 @@ CREATE TABLE IF NOT EXISTS bots (
   bot_type             TEXT NOT NULL DEFAULT 'radar',
   enabled              INTEGER NOT NULL DEFAULT 1,
   config_json          TEXT NOT NULL DEFAULT '{}',
+  spec_json            TEXT,
   created_at           TEXT NOT NULL,
   updated_at           TEXT NOT NULL,
   last_run_at          TEXT,
@@ -130,6 +132,83 @@ CREATE TABLE IF NOT EXISTS bots (
   last_focus_count     INTEGER NOT NULL DEFAULT 0,
   last_secondary_count INTEGER NOT NULL DEFAULT 0,
   last_error           TEXT
+);
+
+-- Raw snapshots, written BEFORE any judgment.
+-- Judgment is a pure function over this table, which is what makes replay
+-- ("would this rule have fired last week?") possible without re-fetching.
+CREATE TABLE IF NOT EXISTS observations (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  bot_id      TEXT NOT NULL,
+  source_id   TEXT NOT NULL,
+  adapter     TEXT NOT NULL DEFAULT '',
+  subject     TEXT NOT NULL,
+  kind        TEXT NOT NULL DEFAULT '',
+  observed_at TEXT NOT NULL,
+  fingerprint TEXT NOT NULL DEFAULT '',
+  payload_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS obs_bot_time    ON observations(bot_id, observed_at DESC);
+CREATE INDEX IF NOT EXISTS obs_subject     ON observations(bot_id, subject, observed_at DESC);
+CREATE INDEX IF NOT EXISTS obs_expiry      ON observations(observed_at);
+
+-- Judged results — the unit the user actually reads.
+CREATE TABLE IF NOT EXISTS findings (
+  id            TEXT PRIMARY KEY,
+  bot_id        TEXT NOT NULL,
+  kind          TEXT NOT NULL DEFAULT '',
+  subject       TEXT NOT NULL,
+  severity      TEXT NOT NULL,
+  title         TEXT NOT NULL DEFAULT '',
+  summary       TEXT NOT NULL DEFAULT '',
+  url           TEXT,
+  attributes_json TEXT NOT NULL DEFAULT '{}',
+  confidence    REAL NOT NULL DEFAULT 1.0,
+  provenance    TEXT NOT NULL DEFAULT 'rule',
+  state         TEXT NOT NULL DEFAULT 'new',
+  fingerprint   TEXT NOT NULL DEFAULT '',
+  first_seen_at TEXT NOT NULL,
+  last_seen_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS findings_bot_time ON findings(bot_id, last_seen_at DESC);
+CREATE INDEX IF NOT EXISTS findings_sev      ON findings(state, severity);
+CREATE INDEX IF NOT EXISTS findings_fp       ON findings(fingerprint);
+
+-- Model verdicts remembered across runs. This is the mechanism behind
+-- "intelligence that gets cheaper": first sight costs a call, later sights free.
+CREATE TABLE IF NOT EXISTS escalation_cache (
+  signature        TEXT PRIMARY KEY,
+  bot_id           TEXT NOT NULL DEFAULT '',
+  dimension        TEXT NOT NULL DEFAULT 'severity',
+  input_sample     TEXT NOT NULL DEFAULT '',
+  verdict          TEXT NOT NULL,
+  reason           TEXT NOT NULL DEFAULT '',
+  times_seen       INTEGER NOT NULL DEFAULT 1,
+  times_confirmed  INTEGER NOT NULL DEFAULT 0,
+  times_overridden INTEGER NOT NULL DEFAULT 0,
+  promoted_at      TEXT,
+  created_at       TEXT NOT NULL,
+  updated_at       TEXT NOT NULL
+);
+
+-- Per-source backoff state, so one dead upstream does not get hammered.
+CREATE TABLE IF NOT EXISTS source_health (
+  bot_id            TEXT NOT NULL,
+  source_id         TEXT NOT NULL,
+  consecutive_fails INTEGER NOT NULL DEFAULT 0,
+  next_attempt_at   TEXT,
+  last_error        TEXT,
+  updated_at        TEXT NOT NULL,
+  PRIMARY KEY (bot_id, source_id)
+);
+
+-- De-duplication ledger: one row per (rule-visible event) that has been sent.
+CREATE TABLE IF NOT EXISTS finding_deliveries (
+  finding_id  TEXT NOT NULL,
+  channel     TEXT NOT NULL,
+  fingerprint TEXT NOT NULL,
+  sent_at     TEXT NOT NULL,
+  PRIMARY KEY (finding_id, channel, fingerprint)
 );
 
 CREATE TABLE IF NOT EXISTS bot_runs (
@@ -166,6 +245,25 @@ CREATE TABLE IF NOT EXISTS schedules (
   last_status   TEXT,
   created_at    TEXT NOT NULL,
   updated_at    TEXT NOT NULL
+);
+
+-- Globally registered reusable capabilities (CLI / MCP / Skill).
+-- Defined once, referenced by many Bots via bots.config_json -> tool_ids.
+CREATE TABLE IF NOT EXISTS tools (
+  id              TEXT PRIMARY KEY,
+  name            TEXT NOT NULL,
+  kind            TEXT NOT NULL DEFAULT 'cli',
+  description     TEXT NOT NULL DEFAULT '',
+  enabled         INTEGER NOT NULL DEFAULT 1,
+  command         TEXT NOT NULL DEFAULT '',
+  args_json       TEXT NOT NULL DEFAULT '[]',
+  working_dir     TEXT NOT NULL DEFAULT '',
+  env_json        TEXT NOT NULL DEFAULT '[]',
+  timeout_seconds INTEGER NOT NULL DEFAULT 120,
+  allow_exec      INTEGER NOT NULL DEFAULT 0,
+  exclusive       INTEGER NOT NULL DEFAULT 0,
+  created_at      TEXT NOT NULL,
+  updated_at      TEXT NOT NULL
 );
 "#;
 
@@ -219,6 +317,21 @@ impl Database {
     fn init_schema(&self) -> Result<()> {
         let conn = self.connect()?;
         conn.execute_batch(SCHEMA_SQL)?;
+        // Additive migrations for databases created before a column existed.
+        // `CREATE TABLE IF NOT EXISTS` will not add columns to an existing table.
+        for (table, column, decl) in [
+            ("tools", "exclusive", "INTEGER NOT NULL DEFAULT 0"),
+            ("bots", "spec_json", "TEXT"),
+        ] {
+            let has: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?",
+                params![table, column],
+                |r| r.get(0),
+            )?;
+            if has == 0 {
+                conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl};"))?;
+            }
+        }
         Ok(())
     }
 
@@ -883,7 +996,7 @@ impl Database {
 
         if bot_count == 0 {
             let legacy = self.get_settings().unwrap_or_default();
-            let radar_params = VulnRadarParams {
+            let radar_params = VulnScanParams {
                 source_ids: vec![
                     "cisa_kev".into(),
                     "ghsa".into(),
@@ -958,6 +1071,193 @@ impl Database {
             .map_err(Into::into)
     }
 
+    // ------------------------------------------------------------------
+    // Tool registry
+    // ------------------------------------------------------------------
+
+    pub fn list_tools(&self) -> Result<Vec<ToolRecord>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare("SELECT * FROM tools ORDER BY kind ASC, id ASC")?;
+        let rows = stmt.query_map([], row_to_tool_record)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_tool(&self, tool_id: &str) -> Result<Option<ToolRecord>> {
+        let conn = self.connect()?;
+        conn.query_row("SELECT * FROM tools WHERE id = ?", params![tool_id], row_to_tool_record)
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// Resolve the Tool records bound to a Bot, preserving the Bot's declared order.
+    /// Unknown / disabled Tools are skipped rather than failing the run.
+    pub fn resolve_bot_tools(&self, tool_ids: &[String]) -> Result<Vec<ToolRecord>> {
+        if tool_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let all = self.list_tools()?;
+        let by_id: std::collections::HashMap<&str, &ToolRecord> =
+            all.iter().map(|t| (t.id.as_str(), t)).collect();
+        let mut out = Vec::new();
+        for id in tool_ids {
+            if let Some(t) = by_id.get(id.as_str()) {
+                if t.enabled {
+                    out.push((*t).clone());
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Bot that currently holds an exclusive Tool, if any.
+    pub fn exclusive_owner_of(&self, tool_id: &str) -> Result<Option<BotRecord>> {
+        let tool = match self.get_tool(tool_id)? {
+            Some(t) if t.exclusive => t,
+            _ => return Ok(None),
+        };
+        for bot in self.list_bots()? {
+            if bot.config.tool_ids.iter().any(|id| id == &tool.id) {
+                return Ok(Some(bot));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Enforce the exclusivity invariant before a Bot's bindings are written.
+    /// `bot_id` may keep a Tool it already owns; any *other* Bot holding it is a conflict.
+    pub fn assert_can_bind(&self, bot_id: &str, tool_ids: &[String]) -> Result<()> {
+        for id in tool_ids {
+            let Some(tool) = self.get_tool(id)? else {
+                continue;
+            };
+            if !tool.exclusive {
+                continue;
+            }
+            for other in self.list_bots()? {
+                if other.id == bot_id {
+                    continue;
+                }
+                if other.config.tool_ids.iter().any(|t| t == id) {
+                    anyhow::bail!(
+                        "工具「{}」被标记为独占，已绑定在 Bot「{}」上，不能同时绑定到「{}」",
+                        tool.name,
+                        other.name,
+                        bot_id
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuse to turn a shared Tool into an exclusive one while several Bots use it.
+    pub fn assert_can_make_exclusive(&self, tool: &ToolRecord) -> Result<()> {
+        if !tool.exclusive {
+            return Ok(());
+        }
+        let current = self.get_tool(&tool.id)?;
+        if current.map(|c| c.exclusive).unwrap_or(false) {
+            return Ok(()); // already exclusive; no new conflict
+        }
+        let users: Vec<String> = self
+            .list_bots()?
+            .into_iter()
+            .filter(|b| b.config.tool_ids.iter().any(|t| t == &tool.id))
+            .map(|b| b.name)
+            .collect();
+        if users.len() > 1 {
+            anyhow::bail!(
+                "工具「{}」当前被 {} 个 Bot 共用（{}），标记独占前请先解除其他 Bot 的绑定",
+                tool.name,
+                users.len(),
+                users.join("、")
+            );
+        }
+        Ok(())
+    }
+
+    pub fn upsert_tool(&self, tool: &ToolRecord, now_iso: &str) -> Result<ToolRecord> {
+        if tool.id.trim().is_empty() {
+            anyhow::bail!("Tool ID 不能为空");
+        }
+        if tool.name.trim().is_empty() {
+            anyhow::bail!("Tool 名称不能为空");
+        }
+        self.assert_can_make_exclusive(tool)?;
+        let conn = self.connect()?;
+        let args_json = serde_json::to_string(&tool.args_template)?;
+        let env_json = serde_json::to_string(&tool.env)?;
+        conn.execute(
+            "INSERT INTO tools (id, name, kind, description, enabled, command, args_json, working_dir, env_json, timeout_seconds, allow_exec, exclusive, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(id) DO UPDATE SET
+               name = excluded.name,
+               kind = excluded.kind,
+               description = excluded.description,
+               enabled = excluded.enabled,
+               command = excluded.command,
+               args_json = excluded.args_json,
+               working_dir = excluded.working_dir,
+               env_json = excluded.env_json,
+               timeout_seconds = excluded.timeout_seconds,
+               allow_exec = excluded.allow_exec,
+               exclusive = excluded.exclusive,
+               updated_at = excluded.updated_at",
+            params![
+                tool.id.trim(),
+                tool.name.trim(),
+                tool.kind.trim(),
+                tool.description.trim(),
+                i32::from(tool.enabled),
+                tool.command.trim(),
+                args_json,
+                tool.working_dir.trim(),
+                env_json,
+                tool.timeout_seconds.max(1) as i64,
+                i32::from(tool.allow_exec),
+                i32::from(tool.exclusive),
+                now_iso,
+                now_iso
+            ],
+        )?;
+        drop(conn);
+        self.get_tool(tool.id.trim())?
+            .ok_or_else(|| anyhow::anyhow!("tool '{}' not found after upsert", tool.id))
+    }
+
+    pub fn delete_tool(&self, tool_id: &str) -> Result<bool> {
+        let conn = self.connect()?;
+        let changed = conn.execute("DELETE FROM tools WHERE id = ?", params![tool_id])?;
+        Ok(changed > 0)
+    }
+
+    /// Remove a deleted Tool's ID from every Bot that referenced it.
+    pub fn detach_tool_from_bots(&self, tool_id: &str, now_iso: &str) -> Result<usize> {
+        let bots = self.list_bots()?;
+        let mut touched = 0usize;
+        for mut bot in bots {
+            let before = bot.config.tool_ids.len();
+            bot.config.tool_ids.retain(|t| t != tool_id);
+            if bot.config.tool_ids.len() != before {
+                self.upsert_bot(
+                    &bot.id,
+                    &bot.name,
+                    &bot.description,
+                    &bot.bot_type,
+                    bot.enabled,
+                    &bot.config,
+                    now_iso,
+                )?;
+                touched += 1;
+            }
+        }
+        Ok(touched)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn upsert_bot(
         &self,
@@ -969,19 +1269,43 @@ impl Database {
         config: &BotConfig,
         now_iso: &str,
     ) -> Result<BotRecord> {
+        self.upsert_bot_with_spec(id, name, description, bot_type, enabled, config, None, now_iso)
+    }
+
+    /// Create or update a Bot together with its unified spec.
+    /// Pass `None` to leave an existing spec untouched (legacy callers).
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_bot_with_spec(
+        &self,
+        id: &str,
+        name: &str,
+        description: &str,
+        bot_type: &str,
+        enabled: bool,
+        config: &BotConfig,
+        spec: Option<&BotSpec>,
+        now_iso: &str,
+    ) -> Result<BotRecord> {
+        // Enforced centrally so no caller (GUI, CLI, tests) can bypass exclusivity.
+        self.assert_can_bind(id, &config.tool_ids)?;
         let conn = self.connect()?;
         let cfg_json = serde_json::to_string(config)?;
+        let spec_json = match spec {
+            Some(s) => Some(serde_json::to_string(s)?),
+            None => None,
+        };
         conn.execute(
-            "INSERT INTO bots (id, name, description, bot_type, enabled, config_json, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            "INSERT INTO bots (id, name, description, bot_type, enabled, config_json, spec_json, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(id) DO UPDATE SET
                name = excluded.name,
                description = excluded.description,
                bot_type = excluded.bot_type,
                enabled = excluded.enabled,
                config_json = excluded.config_json,
+               spec_json = COALESCE(excluded.spec_json, bots.spec_json),
                updated_at = excluded.updated_at",
-            params![id, name, description, bot_type, i32::from(enabled), cfg_json, now_iso, now_iso],
+            params![id, name, description, bot_type, i32::from(enabled), cfg_json, spec_json, now_iso, now_iso],
         )?;
         drop(conn);
         self.get_bot(id)?
@@ -1481,6 +1805,434 @@ fn row_to_vuln(r: &rusqlite::Row<'_>) -> rusqlite::Result<Vulnerability> {
     })
 }
 
+
+// ============================================================================
+// Observation / Finding storage
+//
+// Observations are written first, judgment reads them back. Keeping the two
+// separate is what makes "would this rule have fired last week?" answerable.
+// ============================================================================
+
+fn row_to_observation(r: &rusqlite::Row<'_>) -> rusqlite::Result<Observation> {
+    let payload: String = r.get("payload_json")?;
+    Ok(Observation {
+        id: r.get("id")?,
+        bot_id: r.get("bot_id")?,
+        source_id: r.get("source_id")?,
+        adapter: r.get("adapter")?,
+        subject: r.get("subject")?,
+        kind: r.get("kind")?,
+        observed_at: r.get("observed_at")?,
+        fingerprint: r.get("fingerprint")?,
+        payload: serde_json::from_str(&payload).unwrap_or(serde_json::Value::Null),
+    })
+}
+
+fn row_to_finding(r: &rusqlite::Row<'_>) -> rusqlite::Result<Finding> {
+    let attrs: String = r.get("attributes_json")?;
+    let sev: String = r.get("severity")?;
+    let prov: String = r.get("provenance")?;
+    Ok(Finding {
+        id: r.get("id")?,
+        bot_id: r.get("bot_id")?,
+        kind: r.get("kind")?,
+        subject: r.get("subject")?,
+        severity: Severity::parse(&sev),
+        title: r.get("title")?,
+        summary: r.get("summary")?,
+        url: r.get("url")?,
+        attributes: serde_json::from_str(&attrs).unwrap_or(serde_json::Value::Null),
+        confidence: r.get::<_, f64>("confidence")? as f32,
+        provenance: Provenance::parse(&prov),
+        state: r.get("state")?,
+        fingerprint: r.get("fingerprint")?,
+        first_seen_at: r.get("first_seen_at")?,
+        last_seen_at: r.get("last_seen_at")?,
+    })
+}
+
+impl Database {
+    /// Persist a batch of raw observations for one source.
+    /// Returns them with their assigned row ids and fingerprints.
+    pub fn save_observations(
+        &self,
+        bot_id: &str,
+        source_id: &str,
+        adapter: &str,
+        raws: &[RawObservation],
+        observed_at: &str,
+    ) -> Result<Vec<Observation>> {
+        if raws.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut conn = self.connect()?;
+        let tx = conn.transaction()?;
+        let mut out = Vec::with_capacity(raws.len());
+        for raw in raws {
+            let payload_json = serde_json::to_string(&raw.payload)?;
+            let fingerprint = crate::bots::sha256_hex(&format!(
+                "{}\u{1}{}",
+                raw.subject, payload_json
+            ));
+            tx.execute(
+                "INSERT INTO observations (bot_id, source_id, adapter, subject, kind, observed_at, fingerprint, payload_json)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                params![bot_id, source_id, adapter, raw.subject, raw.kind, observed_at, fingerprint, payload_json],
+            )?;
+            out.push(Observation {
+                id: tx.last_insert_rowid(),
+                bot_id: bot_id.to_string(),
+                source_id: source_id.to_string(),
+                adapter: adapter.to_string(),
+                subject: raw.subject.clone(),
+                kind: raw.kind.clone(),
+                observed_at: observed_at.to_string(),
+                fingerprint,
+                payload: raw.payload.clone(),
+            });
+        }
+        tx.commit()?;
+        Ok(out)
+    }
+
+    pub fn list_observations(&self, bot_id: &str, since: &str) -> Result<Vec<Observation>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT * FROM observations WHERE bot_id = ? AND observed_at >= ? ORDER BY observed_at ASC, id ASC",
+        )?;
+        let rows = stmt.query_map(params![bot_id, since], row_to_observation)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// The most recent observation of `subject` strictly before `before_iso`.
+    /// Drives `is_new` / `changed` predicates.
+    pub fn previous_observation(
+        &self,
+        bot_id: &str,
+        subject: &str,
+        before_iso: &str,
+    ) -> Result<Option<Observation>> {
+        let conn = self.connect()?;
+        conn.query_row(
+            "SELECT * FROM observations
+             WHERE bot_id = ? AND subject = ? AND observed_at < ?
+             ORDER BY observed_at DESC, id DESC LIMIT 1",
+            params![bot_id, subject, before_iso],
+            row_to_observation,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    /// Upsert findings. Existing rows keep their `first_seen_at` and state.
+    pub fn upsert_findings(&self, findings: &[Finding]) -> Result<()> {
+        if findings.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.connect()?;
+        let tx = conn.transaction()?;
+        for f in findings {
+            let attrs = serde_json::to_string(&f.attributes)?;
+            tx.execute(
+                "INSERT INTO findings (
+                   id, bot_id, kind, subject, severity, title, summary, url,
+                   attributes_json, confidence, provenance, state, fingerprint,
+                   first_seen_at, last_seen_at
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 ON CONFLICT(id) DO UPDATE SET
+                   severity = excluded.severity,
+                   title = excluded.title,
+                   summary = excluded.summary,
+                   url = excluded.url,
+                   attributes_json = excluded.attributes_json,
+                   confidence = excluded.confidence,
+                   provenance = excluded.provenance,
+                   fingerprint = excluded.fingerprint,
+                   last_seen_at = excluded.last_seen_at",
+                params![
+                    f.id, f.bot_id, f.kind, f.subject, f.severity.as_str(), f.title, f.summary,
+                    f.url, attrs, f.confidence as f64, f.provenance.as_str(), f.state,
+                    f.fingerprint, f.first_seen_at, f.last_seen_at
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_findings(&self, bot_id: &str, limit: usize) -> Result<Vec<Finding>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT * FROM findings WHERE bot_id = ? ORDER BY last_seen_at DESC LIMIT ?",
+        )?;
+        let rows = stmt.query_map(params![bot_id, limit as i64], row_to_finding)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Set the triage state ("new" | "seen" | "acknowledged" | "dismissed").
+    pub fn set_finding_state(&self, finding_id: &str, state: &str) -> Result<bool> {
+        let conn = self.connect()?;
+        let changed = conn.execute(
+            "UPDATE findings SET state = ? WHERE id = ?",
+            params![state, finding_id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// De-duplication keyed on content, not calendar day: a genuinely new
+    /// fingerprint must always be delivered, a repeat must never be.
+    pub fn finding_delivery_seen(
+        &self,
+        finding_id: &str,
+        channel: &str,
+        fingerprint: &str,
+    ) -> Result<bool> {
+        let conn = self.connect()?;
+        let exists: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM finding_deliveries WHERE finding_id = ? AND channel = ? AND fingerprint = ?",
+                params![finding_id, channel, fingerprint],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(exists.is_some())
+    }
+
+    pub fn record_finding_delivery(
+        &self,
+        finding_id: &str,
+        channel: &str,
+        fingerprint: &str,
+        sent_at: &str,
+    ) -> Result<()> {
+        let conn = self.connect()?;
+        conn.execute(
+            "INSERT OR REPLACE INTO finding_deliveries (finding_id, channel, fingerprint, sent_at)
+             VALUES (?, ?, ?, ?)",
+            params![finding_id, channel, fingerprint, sent_at],
+        )?;
+        Ok(())
+    }
+
+    /// Aggregate one metric for a subject over an arbitrary past window.
+    /// Used to resolve `baseline = previous_run | same_time_last_week`.
+    pub fn aggregate_metric(
+        &self,
+        bot_id: &str,
+        subject: &str,
+        metric: &str,
+        from_iso: &str,
+        to_iso: &str,
+    ) -> Result<Option<f64>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT payload_json FROM observations
+             WHERE bot_id = ? AND subject = ? AND observed_at >= ? AND observed_at < ?
+             ORDER BY observed_at ASC",
+        )?;
+        let rows = stmt.query_map(params![bot_id, subject, from_iso, to_iso], |r| {
+            r.get::<_, String>(0)
+        })?;
+        let mut values = Vec::new();
+        for row in rows {
+            let raw = row?;
+            let v: serde_json::Value = serde_json::from_str(&raw).unwrap_or(serde_json::Value::Null);
+            if let Some(n) = v.get(metric).and_then(|x| x.as_f64()) {
+                values.push(n);
+            }
+        }
+        if values.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(values.iter().sum::<f64>() / values.len() as f64))
+    }
+
+    // ------------------------------------------------------------------
+    // Source backoff
+    // ------------------------------------------------------------------
+
+    pub fn source_next_attempt(&self, bot_id: &str, source_id: &str) -> Result<Option<String>> {
+        let conn = self.connect()?;
+        conn.query_row(
+            "SELECT next_attempt_at FROM source_health WHERE bot_id = ? AND source_id = ?",
+            params![bot_id, source_id],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()
+        .map(|o| o.flatten())
+        .map_err(Into::into)
+    }
+
+    pub fn mark_source_ok(&self, bot_id: &str, source_id: &str, now_iso: &str) -> Result<()> {
+        let conn = self.connect()?;
+        conn.execute(
+            "INSERT INTO source_health (bot_id, source_id, consecutive_fails, next_attempt_at, last_error, updated_at)
+             VALUES (?, ?, 0, NULL, NULL, ?)
+             ON CONFLICT(bot_id, source_id) DO UPDATE SET
+               consecutive_fails = 0, next_attempt_at = NULL, last_error = NULL, updated_at = excluded.updated_at",
+            params![bot_id, source_id, now_iso],
+        )?;
+        Ok(())
+    }
+
+    /// Record a failure and return the backoff delay in seconds.
+    /// Exponential from the source cadence, capped at one hour.
+    pub fn mark_source_failed(
+        &self,
+        bot_id: &str,
+        source_id: &str,
+        error: &str,
+        now_iso: &str,
+        now: chrono::DateTime<chrono::FixedOffset>,
+        every_seconds: u64,
+    ) -> Result<u64> {
+        let conn = self.connect()?;
+        let prev: i64 = conn
+            .query_row(
+                "SELECT consecutive_fails FROM source_health WHERE bot_id = ? AND source_id = ?",
+                params![bot_id, source_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+        let fails = prev + 1;
+        let base = every_seconds.max(60) as i64;
+        let delay = (base * (1i64 << fails.min(6))).min(3600);
+        let next = crate::config::format_beijing_sec(now + chrono::Duration::seconds(delay));
+        conn.execute(
+            "INSERT INTO source_health (bot_id, source_id, consecutive_fails, next_attempt_at, last_error, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?)
+             ON CONFLICT(bot_id, source_id) DO UPDATE SET
+               consecutive_fails = excluded.consecutive_fails,
+               next_attempt_at = excluded.next_attempt_at,
+               last_error = excluded.last_error,
+               updated_at = excluded.updated_at",
+            params![bot_id, source_id, fails, next, error, now_iso],
+        )?;
+        Ok(delay as u64)
+    }
+
+    // ------------------------------------------------------------------
+    // Escalation cache
+    // ------------------------------------------------------------------
+
+    pub fn get_escalation_cache(&self, signature: &str) -> Result<Option<EscalationCacheEntry>> {
+        let conn = self.connect()?;
+        conn.query_row(
+            "SELECT * FROM escalation_cache WHERE signature = ?",
+            params![signature],
+            row_to_escalation_entry,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn upsert_escalation_cache(
+        &self,
+        signature: &str,
+        verdict: &crate::escalation::EscalationVerdict,
+        now_iso: &str,
+    ) -> Result<()> {
+        let conn = self.connect()?;
+        conn.execute(
+            "INSERT INTO escalation_cache (
+               signature, bot_id, dimension, input_sample, verdict, reason,
+               times_seen, times_confirmed, times_overridden, created_at, updated_at
+             ) VALUES (?, '', 'severity', '', ?, ?, 1, 0, 0, ?, ?)
+             ON CONFLICT(signature) DO UPDATE SET
+               verdict = excluded.verdict,
+               reason = excluded.reason,
+               times_seen = escalation_cache.times_seen + 1,
+               updated_at = excluded.updated_at",
+            params![signature, verdict.severity.as_str(), verdict.reason, now_iso, now_iso],
+        )?;
+        Ok(())
+    }
+
+    /// Bump the hit counter for a cache entry (used without a model call).
+    pub fn touch_escalation_cache(&self, signature: &str, now_iso: &str) -> Result<()> {
+        let conn = self.connect()?;
+        conn.execute(
+            "UPDATE escalation_cache SET times_seen = times_seen + 1, updated_at = ? WHERE signature = ?",
+            params![now_iso, signature],
+        )?;
+        Ok(())
+    }
+
+    /// Record a human disagreeing with a cached verdict. Two overrides demote it.
+    pub fn override_escalation(&self, signature: &str, now_iso: &str) -> Result<()> {
+        let conn = self.connect()?;
+        conn.execute(
+            "UPDATE escalation_cache
+             SET times_overridden = times_overridden + 1,
+                 promoted_at = NULL,
+                 updated_at = ?
+             WHERE signature = ?",
+            params![now_iso, signature],
+        )?;
+        Ok(())
+    }
+
+    /// Record a human agreeing with a cached verdict.
+    pub fn confirm_escalation(&self, signature: &str, now_iso: &str) -> Result<()> {
+        let conn = self.connect()?;
+        conn.execute(
+            "UPDATE escalation_cache
+             SET times_confirmed = times_confirmed + 1, updated_at = ?
+             WHERE signature = ?",
+            params![now_iso, signature],
+        )?;
+        Ok(())
+    }
+
+    /// Promote clean, frequently-seen verdicts into hard rules.
+    /// Returns the number promoted.
+    pub fn promote_ready_escalations(&self, min_seen: i64, min_age_days: i64, now_iso: &str) -> Result<usize> {
+        let conn = self.connect()?;
+        let changed = conn.execute(
+            "UPDATE escalation_cache
+             SET promoted_at = ?, updated_at = ?
+             WHERE promoted_at IS NULL
+               AND times_seen >= ?
+               AND times_overridden = 0
+               AND julianday(?) - julianday(created_at) >= ?",
+            params![now_iso, now_iso, min_seen, now_iso, min_age_days as f64],
+        )?;
+        Ok(changed)
+    }
+
+    pub fn list_escalation_cache(&self, limit: usize) -> Result<Vec<EscalationCacheEntry>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT * FROM escalation_cache ORDER BY times_seen DESC LIMIT ?",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], row_to_escalation_entry)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Retention: drop observations older than the given timestamp.
+    pub fn prune_observations(&self, older_than_iso: &str) -> Result<usize> {
+        let conn = self.connect()?;
+        let changed = conn.execute(
+            "DELETE FROM observations WHERE observed_at < ?",
+            params![older_than_iso],
+        )?;
+        Ok(changed)
+    }
+}
+
 fn normalize_bot_type(raw: &str) -> String {
     match raw {
         "radar" | "sentinel" | "vuln_radar" => "vuln_radar".to_string(),
@@ -1489,6 +2241,53 @@ fn normalize_bot_type(raw: &str) -> String {
         "ai_brief" => "ai_brief".to_string(),
         other => other.to_string(),
     }
+}
+
+/// Whether `bot_type` is one this build knows how to execute.
+/// `custom` is a valid stored type but is not runnable until a capability is chosen.
+pub fn is_runnable_bot_type(raw: &str) -> bool {
+    matches!(
+        normalize_bot_type(raw).as_str(),
+        "vuln_radar" | "rss_digest" | "http_monitor" | "ai_brief" | "cli_task" | "agent_task"
+    )
+}
+
+fn row_to_escalation_entry(r: &rusqlite::Row<'_>) -> rusqlite::Result<EscalationCacheEntry> {
+    Ok(EscalationCacheEntry {
+        signature: r.get("signature")?,
+        bot_id: r.get("bot_id")?,
+        dimension: r.get("dimension")?,
+        input_sample: r.get("input_sample")?,
+        verdict: r.get("verdict")?,
+        reason: r.get("reason")?,
+        times_seen: r.get("times_seen")?,
+        times_confirmed: r.get("times_confirmed")?,
+        times_overridden: r.get("times_overridden")?,
+        promoted_at: r.get("promoted_at")?,
+        created_at: r.get("created_at")?,
+        updated_at: r.get("updated_at")?,
+    })
+}
+
+fn row_to_tool_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<ToolRecord> {
+    let args_str: String = r.get("args_json")?;
+    let env_str: String = r.get("env_json")?;
+    Ok(ToolRecord {
+        id: r.get("id")?,
+        name: r.get("name")?,
+        kind: r.get("kind")?,
+        description: r.get("description")?,
+        enabled: r.get::<_, i32>("enabled")? != 0,
+        command: r.get("command")?,
+        args_template: serde_json::from_str(&args_str).unwrap_or_default(),
+        working_dir: r.get("working_dir")?,
+        env: serde_json::from_str(&env_str).unwrap_or_default(),
+        timeout_seconds: r.get::<_, i64>("timeout_seconds")?.max(1) as u64,
+        allow_exec: r.get::<_, i32>("allow_exec")? != 0,
+        exclusive: r.get::<_, i32>("exclusive")? != 0,
+        created_at: r.get("created_at")?,
+        updated_at: r.get("updated_at")?,
+    })
 }
 
 fn row_to_bot_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<BotRecord> {
@@ -1502,6 +2301,11 @@ fn row_to_bot_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<BotRecord> {
             config.params = v;
         }
     }
+    let spec: Option<BotSpec> = r
+        .get::<_, Option<String>>("spec_json")
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str(&s).ok());
     Ok(BotRecord {
         id: r.get("id")?,
         name: r.get("name")?,
@@ -1509,6 +2313,7 @@ fn row_to_bot_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<BotRecord> {
         bot_type,
         enabled: r.get::<_, i32>("enabled")? != 0,
         config,
+        spec,
         created_at: r.get("created_at")?,
         updated_at: r.get("updated_at")?,
         last_run_at: r.get("last_run_at")?,

@@ -202,6 +202,19 @@ pub async fn run_pipeline(
     Ok(PipelineRunResult { digest, deliveries })
 }
 
+/// Decide whether a Bot is overdue for a run, used by the scheduler on startup
+/// so a machine that was asleep does not silently skip its cadence forever.
+pub fn is_overdue(last_run_at: Option<&str>, every_seconds: u64, now: DateTime<FixedOffset>) -> bool {
+    if every_seconds == 0 {
+        return false;
+    }
+    let Some(last) = last_run_at else { return true };
+    let Ok(dt) = DateTime::parse_from_rfc3339(last) else {
+        return true;
+    };
+    (now - dt).num_seconds() >= every_seconds as i64
+}
+
 pub async fn run_bot(
     db: &Database,
     paths: &RuntimePaths,

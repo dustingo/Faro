@@ -1,13 +1,24 @@
-# Bot Workbench (内置高危漏洞雷达 Bot)
+# Faro
 
-跨平台多用途 **Bot 工作台与内置定时调度引擎**（Rust Core + Linux CLI + Tauri v2 Desktop GUI）。
+跨平台观察系统（Rust Core + CLI + Tauri v2 Desktop GUI）。
 
-核心设计原则：**平台本身只负责 Bot 管理、多目标定时调度、报告展示与共享网络代理；具体业务配置完全下沉给各个 Bot**。其中「高危漏洞雷达（`vuln_radar`）」只是平台预置的一个内置安全 Bot，与 **RSS 资讯订阅（`rss_digest`）**、**接口站点巡检（`http_monitor`）**、**AI 定时简报（`ai_brief`）** 平级共存。
+**核心设计原则：确定性优先，推理兜底。** 规则处理全量数据，只有规则判不了的那一条才交给模型，裁决结果沉淀成规则缓存 —— 系统随时间越来越便宜、越来越可确定。
+
+> 这不是"给 agent 加个定时器"。两者的区别见 [`docs/09`](docs/09-what-belongs-in-faro.md)：什么任务该进 Faro，以及为什么。
+
+Bot 是**同一种形状**，与垂直领域无关：
+
+```
+sources[]  →  judge  →  routes[]
+   ↑ observe    ↑ judge    ↑ notify
+```
+
+垂直差异只体现在 **Adapter**（怎么取数），不体现在 Bot 上。代码里没有 `match bot.bot_type`。
 
 ## 架构概览
 
 ```text
-vuln-radar/
+faro/
 ├── Cargo.toml                  # Rust Workspace (crates/core, crates/cli, apps/gui/src-tauri)
 ├── config/
 │   ├── sources.json            # vuln_radar Bot 使用的默认漏洞情报源清单
@@ -18,7 +29,7 @@ vuln-radar/
 │   │   ├── scheduler.rs        # 多任务内置 Cron (支持多选任意类型 Bot、星期与漏跑补偿)
 │   │   ├── notifiers.rs        # 本地 Markdown 归档 + 飞书/钉钉/企业微信/通用 Webhook 按日幂等推送
 │   │   └── db.rs               # SQLite WAL (bots, bot_runs, schedules, vulnerabilities...)
-│   └── cli/                    # Linux / 无头服务器单二进制 CLI (`vuln-radar`)
+│   └── cli/                    # Linux / 无头服务器单二进制 CLI (`faro`)
 └── apps/
     └── gui/                    # macOS / Windows 桌面端 (左侧 Bot 列表，右侧专属展示与配置)
 ```
@@ -37,24 +48,24 @@ vuln-radar/
 ## Linux / 服务器端 CLI 使用
 
 ```bash
-cargo build --release -p vuln-radar-cli
+cargo build --release -p faro-cli
 
 # 查看全部 Bot（含类型、状态与描述）
-./target/release/vuln-radar bots list
+./target/release/faro bots list
 
 # 创建不同类型的 Bot 并加入定时计划
-./target/release/vuln-radar bots create --id api_probe --name "核心站点巡检" --bot-type http_monitor --params '{"targets":[{"name":"Example","url":"https://example.com","expect_status":200,"keyword":""}],"timeout_seconds":10,"notify_on_failure_only":true}'
-./target/release/vuln-radar schedules create --id morning --name "早九点联合巡检" --time 09:00 --bots vuln_daily_radar,api_probe
+./target/release/faro bots create --id api_probe --name "核心站点巡检" --bot-type http_monitor --params '{"targets":[{"name":"Example","url":"https://example.com","expect_status":200,"keyword":""}],"timeout_seconds":10,"notify_on_failure_only":true}'
+./target/release/faro schedules create --id morning --name "早九点联合巡检" --time 09:00 --bots vuln_daily_radar,api_probe
 
 # 启动内置多任务守护进程（无需 crontab）
-./target/release/vuln-radar daemon --run-now
+./target/release/faro daemon --run-now
 ```
 
 ## macOS / Windows 桌面 GUI 使用
 
 ```bash
 cd apps/gui && npm install && npm run build && cd ../..
-cargo run -p vuln-radar-gui
+cargo run -p faro-gui
 ```
 
 - 左侧栏：点击 `+` 从 4 类能力模板新建 Bot；底部仅保留 **定时计划**、**全局设置**（代理/超时/SSRF 边界）与 **报告目录**。

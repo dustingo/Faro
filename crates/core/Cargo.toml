@@ -1,5 +1,5 @@
 [package]
-name = "vuln_radar_core"
+name = "faro_core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

@@ -213,7 +213,7 @@ impl RuntimePaths {
     pub fn discover(custom_data_dir: Option<PathBuf>, custom_root: Option<PathBuf>) -> Self {
         let data_dir = if let Some(d) = custom_data_dir {
             d
-        } else if let Ok(env_dir) = std::env::var("VULN_RADAR_DATA_DIR") {
+        } else if let Some(env_dir) = env_var_any(&["FARO_DATA_DIR", "VULN_RADAR_DATA_DIR"]) {
             PathBuf::from(env_dir)
         } else if let Some(root) = &custom_root {
             root.join("data")
@@ -221,14 +221,21 @@ impl RuntimePaths {
             default_user_data_dir()
         };
 
-        let db_path = std::env::var("VULN_RADAR_DB")
-            .ok()
+        // Inside the user's data dir the file is `faro.db`; migrate it from the
+        // pre-rename `vuln_radar.db` on first launch so nothing is lost.
+        let db_path = env_var_any(&["FARO_DB", "VULN_RADAR_DB"])
             .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from)
-            .unwrap_or_else(|| data_dir.join("vuln_radar.db"));
+            .unwrap_or_else(|| {
+                let target = data_dir.join("faro.db");
+                let legacy = data_dir.join("vuln_radar.db");
+                if !target.exists() && legacy.exists() {
+                    let _ = std::fs::copy(&legacy, &target);
+                }
+                target
+            });
 
-        let reports_dir = std::env::var("VULN_RADAR_REPORTS_DIR")
-            .ok()
+        let reports_dir = env_var_any(&["FARO_REPORTS_DIR", "VULN_RADAR_REPORTS_DIR"])
             .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| data_dir.join("reports"));
@@ -242,8 +249,7 @@ impl RuntimePaths {
         .flatten()
         .collect();
 
-        let sources_path = std::env::var("VULN_RADAR_SOURCES")
-            .ok()
+        let sources_path = env_var_any(&["FARO_SOURCES", "VULN_RADAR_SOURCES"])
             .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from)
             .filter(|p| p.is_file())
@@ -280,27 +286,79 @@ impl RuntimePaths {
     }
 }
 
+/// First non-empty value among `names`, checked in order.
+/// Used to read `FARO_*` while still honouring pre-rename `VULN_RADAR_*`.
+fn env_var_any(names: &[&str]) -> Option<String> {
+    for n in names {
+        if let Ok(v) = std::env::var(n) {
+            if !v.trim().is_empty() {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
 pub fn default_user_data_dir() -> PathBuf {
     #[cfg(target_os = "macos")]
     {
         if let Some(home) = std::env::var_os("HOME") {
-            return PathBuf::from(home)
-                .join("Library")
-                .join("Application Support")
-                .join("VulnRadar");
+            let base = PathBuf::from(home).join("Library").join("Application Support");
+            return migrate_data_dir(base.join("VulnRadar"), base.join("Faro"));
         }
     }
     #[cfg(target_os = "windows")]
     {
         if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-            return PathBuf::from(local).join("VulnRadar");
+            let base = PathBuf::from(local);
+            return migrate_data_dir(base.join("VulnRadar"), base.join("Faro"));
         }
     }
     if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
-        return PathBuf::from(xdg).join("vuln-radar");
+        let base = PathBuf::from(xdg);
+        return migrate_data_dir(base.join("vuln-radar"), base.join("faro"));
     }
     if let Some(home) = std::env::var_os("HOME") {
-        return PathBuf::from(home).join(".local").join("share").join("vuln-radar");
+        let base = PathBuf::from(home).join(".local").join("share");
+        return migrate_data_dir(base.join("vuln-radar"), base.join("faro"));
     }
     PathBuf::from("data")
+}
+
+/// Prefer the new directory, seeding it from the old one on first launch.
+/// Copy rather than move: if the user rolls back a version, their old data is
+/// still intact.
+fn migrate_data_dir(legacy: PathBuf, current: PathBuf) -> PathBuf {
+    if current.exists() || !legacy.exists() {
+        return current;
+    }
+    if std::fs::create_dir_all(&current).is_err() {
+        return legacy; // fall back rather than lose access to the data
+    }
+    if let Ok(entries) = std::fs::read_dir(&legacy) {
+        for e in entries.flatten() {
+            let src = e.path();
+            let dst = current.join(e.file_name());
+            if src.is_file() {
+                let _ = std::fs::copy(&src, &dst);
+            } else if src.is_dir() {
+                let _ = copy_dir(&src, &dst);
+            }
+        }
+    }
+    current
+}
+
+fn copy_dir(src: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for e in std::fs::read_dir(src)?.flatten() {
+        let p = e.path();
+        let t = dst.join(e.file_name());
+        if p.is_dir() {
+            copy_dir(&p, &t)?;
+        } else {
+            std::fs::copy(&p, &t)?;
+        }
+    }
+    Ok(())
 }

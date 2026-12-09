@@ -1280,6 +1280,129 @@ textarea:focus {
   border-color: var(--ink);
 }
 
+/* 推理 / 非推理档位徽标 —— 让「这个 Bot 会不会调大模型」在任何列表里都一眼可见 */
+.tier-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 16px;
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
+  border: 1px solid transparent;
+}
+
+.tier-badge.deterministic {
+  background: color-mix(in srgb, var(--ok) 14%, transparent);
+  color: var(--ok);
+  border-color: color-mix(in srgb, var(--ok) 30%, transparent);
+}
+
+.tier-badge.reasoning {
+  background: color-mix(in srgb, var(--sky) 14%, transparent);
+  color: var(--sky);
+  border-color: color-mix(in srgb, var(--sky) 30%, transparent);
+}
+
+.tier-badge.none {
+  background: transparent;
+  color: var(--ink-muted);
+  border-color: var(--hairline-strong);
+}
+
+/* 工具页顶部三类能力入口 */
+.kind-cards {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin-bottom: 16px;
+}
+
+.kind-card {
+  appearance: none;
+  border: 1px solid var(--hairline);
+  background: var(--well-bg);
+  color: var(--ink);
+  border-radius: 9px;
+  padding: 10px 12px;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 140ms var(--ease), border-color 140ms var(--ease);
+}
+
+.kind-card:hover {
+  background: var(--hover-bg);
+  border-color: var(--hairline-strong);
+}
+
+.kind-card-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+  font-size: var(--fs-sm);
+  margin-bottom: 4px;
+}
+
+.kind-card-head > svg {
+  flex-shrink: 0;
+  color: var(--ink-secondary);
+}
+
+.kind-card-head > span:nth-child(2) {
+  flex: 1;
+}
+
+.kind-card-head .num {
+  color: var(--ink-muted);
+  font-weight: 500;
+}
+
+.kind-card-desc {
+  font-size: 11px;
+  color: var(--ink-muted);
+  line-height: 1.5;
+}
+
+.kind-card-desc code {
+  font-family: var(--font-mono, ui-monospace);
+  font-size: 10.5px;
+}
+
+.kind-card-cta {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 8px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+}
+
+.check-option.locked {
+  opacity: 0.55;
+}
+
+.check-option.locked .switch {
+  cursor: not-allowed;
+}
+
+.check-option.locked .slider {
+  background: var(--hairline);
+}
+
+.tool-form-hint {
+  margin-bottom: 12px;
+  padding: 8px 10px;
+  border: 1px dashed var(--hairline-strong);
+  border-radius: 8px;
+  font-size: var(--fs-sm);
+  color: var(--ink-muted);
+}
+
 .empty-state {
   padding: 40px 20px;
   text-align: center;
@@ -1325,4 +1448,50 @@ textarea:focus {
     animation-duration: 0.01ms !important;
     transition-duration: 0.01ms !important;
   }
+}
+
+/* ---- unified spec editor ---- */
+.source-card {
+  border: 1px solid var(--hairline);
+  border-radius: 8px;
+  padding: 8px 10px;
+  margin-bottom: 8px;
+  background: var(--well-bg);
+}
+
+.source-card-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.source-card-head select {
+  flex: 1;
+  min-width: 0;
+}
+
+.pred-head,
+.pred-row {
+  display: grid;
+  grid-template-columns: 1.3fr 0.9fr 0.9fr 1fr 0.6fr 22px;
+  gap: 4px;
+  align-items: center;
+}
+
+.pred-head {
+  font-size: 10.5px;
+  color: var(--ink-muted);
+  padding: 0 2px 4px;
+}
+
+.pred-row {
+  margin-bottom: 4px;
+}
+
+.pred-row input,
+.pred-row select {
+  height: 26px;
+  font-size: 11.5px;
+  padding: 0 4px;
+  min-width: 0;
 }

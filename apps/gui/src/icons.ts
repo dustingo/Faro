@@ -11,6 +11,7 @@ export function icon(name: IconName, size = 16): string {
   const s = String(size);
   const paths: Record<IconName, string> = {
     radar: `<circle cx="12" cy="12" r="9"/><path d="M12 12 17.5 6.5"/><circle cx="12" cy="12" r="4.5"/><circle cx="12" cy="12" r="1.2" fill="currentColor" stroke="none"/>`,
+    faro: `<path d="M6 3v18" stroke-width="2.6"/><path d="M6 3h9" stroke-width="2.6"/><path d="M6 11h5.5" stroke-width="2.6"/><circle cx="15.5" cy="13.5" r="2.6" fill="currentColor" stroke="none"/>`,
     shield: `<path d="M12 3 4.5 6.2v5.4c0 4.6 3.2 8.7 7.5 9.9 4.3-1.2 7.5-5.3 7.5-9.9V6.2L12 3z"/><path d="M12 8.5v4"/><circle cx="12" cy="15.5" r="0.8" fill="currentColor" stroke="none"/>`,
     rss: `<path d="M5 19a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3z" fill="currentColor" stroke="none"/><path d="M4 11a9 9 0 0 1 9 9"/><path d="M4 5a15 15 0 0 1 15 15"/>`,
     activity: `<path d="M3 12h4l3-7 4 14 3-7h4"/>`,
@@ -44,6 +45,7 @@ export function icon(name: IconName, size = 16): string {
 
 export type IconName =
   | "radar"
+  | "faro"
   | "shield"
   | "rss"
   | "activity"
@@ -74,7 +76,7 @@ export type IconName =
 
 export function botTypeIconName(botType: string): IconName {
   switch (botType) {
-    case "vuln_radar":
+    case "faro":
     case "radar":
     case "sentinel":
       return "shield";
@@ -85,6 +87,8 @@ export function botTypeIconName(botType: string): IconName {
       return "activity";
     case "ai_brief":
       return "spark";
+    case "custom":
+      return "sliders";
     default:
       return "radar";
   }
@@ -92,7 +96,7 @@ export function botTypeIconName(botType: string): IconName {
 
 export function botTypeLabel(botType: string): string {
   switch (botType) {
-    case "vuln_radar":
+    case "faro":
     case "radar":
     case "sentinel":
       return "高危漏洞雷达";
@@ -103,6 +107,8 @@ export function botTypeLabel(botType: string): string {
       return "接口站点巡检";
     case "ai_brief":
       return "AI 定时简报";
+    case "custom":
+      return "待配置";
     default:
       return botType;
   }

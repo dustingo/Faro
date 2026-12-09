@@ -1,5 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
-    vuln_radar_gui_lib::run();
+    faro_gui_lib::run();
 }

@@ -1,15 +1,19 @@
+pub mod adapters;
 pub mod bots;
 pub mod collectors;
 pub mod config;
 pub mod db;
 pub mod digest;
+pub mod escalation;
 pub mod http;
 pub mod models;
 pub mod normalize;
 pub mod notifiers;
 pub mod pipeline;
+pub mod runtime;
 pub mod scheduler;
 pub mod summarizer;
+pub mod tools;
 
 pub use config::{AppSettings, RuntimePaths};
 pub use db::Database;

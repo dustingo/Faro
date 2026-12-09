@@ -2,23 +2,23 @@ use anyhow::{bail, Result};
 use clap::{Args, Parser, Subcommand};
 use serde_json::Value;
 use std::path::PathBuf;
-use vuln_radar_core::config::{beijing_now, format_beijing_sec, RuntimePaths};
-use vuln_radar_core::db::Database;
-use vuln_radar_core::models::{BotConfig, SourceConfig, VulnRadarParams};
-use vuln_radar_core::pipeline::{
+use faro_core::config::{beijing_now, format_beijing_sec, RuntimePaths};
+use faro_core::db::Database;
+use faro_core::models::{BotConfig, SourceConfig, ToolRecord, VulnScanParams};
+use faro_core::pipeline::{
     build_digest_only, ensure_initialized, ingest_external_file, preview_bot_digest, run_bot,
     run_pipeline, BotRunOptions, RunOptions,
 };
-use vuln_radar_core::scheduler::{
+use faro_core::scheduler::{
     current_scheduler_state, list_schedules_with_next, run_schedule_now, run_scheduler_loop,
     SchedulerController,
 };
 
 #[derive(Parser, Debug)]
 #[command(
-    name = "vuln-radar",
+    name = "faro",
     version,
-    about = "Vuln Radar — 多源高危漏洞雷达与内置定时日报引擎"
+    about = "Faro — 确定性优先的观察系统：规则处理全量，模型只裁决例外"
 )]
 struct Cli {
     /// 自定义数据目录 (默认自动发现工作区 data/ 或系统应用数据目录)
@@ -31,13 +31,13 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// 前台运行内置定时守护进程（默认每日 09:00 +08:00 自动抓取并生成过去 24H 日报）
+    /// 前台运行守护进程：按各 Bot 的频率观察并判定
     Daemon {
         /// 启动时立即执行一次完整抓取与报告
         #[arg(long)]
         run_now: bool,
     },
-    /// 立即执行一次抓取、去重、摘要与通知投递
+    /// 立即执行一次观察、判定与通知
     Run(RunArgs),
     /// 基于本地数据库直接重新生成指定窗口的日报（不重新抓取网络）
     Digest(DigestArgs),
@@ -55,6 +55,11 @@ enum Commands {
     Schedules {
         #[command(subcommand)]
         action: SchedulesAction,
+    },
+    /// 管理可复用工具注册表（CLI / MCP / Skill），供 Bot 引用
+    Tools {
+        #[command(subcommand)]
+        action: ToolsAction,
     },
     /// 导入本地或外部补充的高危漏洞 JSON 文件（如阿里云 AVD 人工导出的高危清单）
     Ingest {
@@ -126,19 +131,22 @@ enum BotsAction {
         name: String,
         #[arg(long, default_value = "")]
         description: String,
-        /// vuln_radar | rss_digest | http_monitor | ai_brief
-        #[arg(long, default_value = "vuln_radar")]
+        /// faro | rss_digest | http_monitor | ai_brief
+        #[arg(long, default_value = "faro")]
         bot_type: String,
         /// 类型专属 JSON 参数 (可选)
         #[arg(long)]
         params: Option<String>,
-        /// vuln_radar 快捷参数：逗号分隔信源 ID
+        /// faro 快捷参数：逗号分隔信源 ID
         #[arg(long, default_value = "")]
         sources: String,
         #[arg(long, default_value_t = 24)]
         hours: i64,
         #[arg(long)]
         all_high: bool,
+        /// 逗号分隔的工具 ID，绑定到该 Bot
+        #[arg(long, default_value = "")]
+        tools: String,
     },
     Run {
         id: String,
@@ -204,6 +212,54 @@ enum SourcesAction {
 }
 
 #[derive(Subcommand, Debug)]
+enum ToolsAction {
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// 注册或更新一个工具
+    Add {
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        name: String,
+        /// cli | mcp | skill
+        #[arg(long, default_value = "cli")]
+        kind: String,
+        #[arg(long, default_value = "")]
+        description: String,
+        /// cli: 可执行文件路径；mcp: server 命令；skill: 含 SKILL.md 的目录
+        #[arg(long)]
+        command: String,
+        /// 固定前置参数（可重复）
+        #[arg(long = "arg")]
+        args: Vec<String>,
+        #[arg(long, default_value = "")]
+        working_dir: String,
+        /// 环境变量 KEY=VALUE（可重复）
+        #[arg(long = "env")]
+        env: Vec<String>,
+        #[arg(long, default_value_t = 120)]
+        timeout: u64,
+        /// 必须显式授权才允许执行
+        #[arg(long)]
+        allow_exec: bool,
+        /// 独占：只允许一个 Bot 绑定，避免互相影响
+        #[arg(long)]
+        exclusive: bool,
+    },
+    Remove {
+        id: String,
+    },
+    /// 试运行一次工具（不写入数据库）
+    Test {
+        id: String,
+        #[arg(long = "arg")]
+        args: Vec<String>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
 enum ConfigAction {
     Show {
         #[arg(long)]
@@ -259,7 +315,7 @@ async fn main() -> Result<()> {
             let schedules = list_schedules_with_next(&db)?;
             let state = current_scheduler_state(&db, false)?;
             println!(
-                "[vuln-radar daemon] 数据目录: {} | 定时规则: {} 条 (已启用 {} 条) | 最近触发: {}",
+                "[faro daemon] 数据目录: {} | 定时规则: {} 条 (已启用 {} 条) | 最近触发: {}",
                 paths.data_dir.display(),
                 schedules.len(),
                 schedules.iter().filter(|s| s.enabled).count(),
@@ -279,11 +335,11 @@ async fn main() -> Result<()> {
 
             let controller = SchedulerController::new();
             if run_now {
-                println!("[vuln-radar daemon] 正在立即运行所有已启用定时任务...");
+                println!("[faro daemon] 正在立即运行所有已启用定时任务...");
                 for s in schedules.iter().filter(|s| s.enabled) {
                     let runs = run_schedule_now(&db, &paths, &controller, &s.id, "cli", None).await?;
                     println!(
-                        "[vuln-radar daemon] 任务 {} 完成: {} 个 Bot",
+                        "[faro daemon] 任务 {} 完成: {} 个 Bot",
                         s.id,
                         runs.len()
                     );
@@ -311,7 +367,7 @@ async fn main() -> Result<()> {
                     }
                 }) => {}
                 _ = tokio::signal::ctrl_c() => {
-                    println!("\n[vuln-radar daemon] 收到退出信号，安全退出。");
+                    println!("\n[faro daemon] 收到退出信号，安全退出。");
                 }
             }
         }
@@ -486,26 +542,33 @@ async fn main() -> Result<()> {
                     sources,
                     hours,
                     all_high,
+                    tools,
                 } => {
                     let params_val = if let Some(raw_p) = params {
                         serde_json::from_str(&raw_p)?
-                    } else if bot_type == "vuln_radar" || bot_type == "radar" || bot_type == "sentinel" {
+                    } else if bot_type == "faro" || bot_type == "radar" || bot_type == "sentinel" {
                         let source_ids: Vec<String> = sources
                             .split(',')
                             .map(|s| s.trim().to_string())
                             .filter(|s| !s.is_empty())
                             .collect();
-                        serde_json::to_value(VulnRadarParams {
+                        serde_json::to_value(VulnScanParams {
                             source_ids,
                             lookback_hours: hours.max(1),
                             all_high,
-                            ..VulnRadarParams::default()
+                            ..VulnScanParams::default()
                         })?
                     } else {
                         serde_json::json!({})
                     };
+                    let tool_ids: Vec<String> = tools
+                        .split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
                     let cfg = BotConfig {
                         params: params_val,
+                        tool_ids,
                         ..BotConfig::default()
                     };
                     let bot = db.upsert_bot(&id, &name, &description, &bot_type, true, &cfg, &now_iso)?;
@@ -613,6 +676,102 @@ async fn main() -> Result<()> {
                         bail!("未找到定时任务: {id}");
                     }
                     println!("已删除定时任务: {id}");
+                }
+            }
+        }
+        Commands::Tools { action } => {
+            let now_iso = format_beijing_sec(beijing_now());
+            match action {
+                ToolsAction::List { json } => {
+                    let list = db.list_tools()?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&list)?);
+                    } else {
+                        println!(
+                            "{:<18} {:<22} {:<7} {:<6} {:<6} {}",
+                            "ID", "名称", "类型", "启用", "授权", "命令"
+                        );
+                        for t in list {
+                            println!(
+                                "{:<18} {:<22} {:<7} {:<6} {:<6} {}",
+                                t.id,
+                                t.name,
+                                t.kind,
+                                if t.enabled { "是" } else { "否" },
+                                if t.allow_exec { "是" } else { "否" },
+                                t.command
+                            );
+                        }
+                    }
+                }
+                ToolsAction::Add {
+                    id,
+                    name,
+                    kind,
+                    description,
+                    command,
+                    args,
+                    working_dir,
+                    env,
+                    timeout,
+                    allow_exec,
+                    exclusive,
+                } => {
+                    let env_pairs: Vec<(String, String)> = env
+                        .iter()
+                        .filter_map(|kv| {
+                            kv.split_once('=')
+                                .map(|(k, v)| (k.trim().to_string(), v.to_string()))
+                        })
+                        .collect();
+                    let tool = ToolRecord {
+                        id: id.clone(),
+                        name,
+                        kind,
+                        description,
+                        enabled: true,
+                        command,
+                        args_template: args,
+                        working_dir,
+                        env: env_pairs,
+                        timeout_seconds: timeout,
+                        allow_exec,
+                        exclusive,
+                        ..ToolRecord::default()
+                    };
+                    faro_core::tools::validate_tool(&tool)?;
+                    let saved = db.upsert_tool(&tool, &now_iso)?;
+                    println!("已保存工具: {} [{}] ({})", saved.id, saved.kind, saved.name);
+                    if !saved.allow_exec {
+                        println!("提示: 该工具尚未开启执行许可（allow_exec），Bot 运行时会被拦截。");
+                    }
+                }
+                ToolsAction::Remove { id } => {
+                    if !db.delete_tool(&id)? {
+                        bail!("未找到工具: {id}");
+                    }
+                    let touched = db.detach_tool_from_bots(&id, &now_iso)?;
+                    println!("已删除工具: {id}（已从 {touched} 个 Bot 解除绑定）");
+                }
+                ToolsAction::Test { id, args } => {
+                    let tool = db
+                        .get_tool(&id)?
+                        .ok_or_else(|| anyhow::anyhow!("未找到工具: {id}"))?;
+                    let run_dir = paths.data_dir.join("runs").join("_tool_test");
+                    let inv = faro_core::tools::invoke_tool(
+                        &tool, &args, &run_dir, None, false, 20000,
+                    )
+                    .await;
+                    println!("状态: {} · 退出码: {:?} · 耗时: {}ms", inv.status, inv.exit_code, inv.duration_ms);
+                    if let Some(e) = &inv.error {
+                        println!("错误: {e}");
+                    }
+                    if !inv.stdout.trim().is_empty() {
+                        println!("--- stdout ---\n{}", inv.stdout.trim_end());
+                    }
+                    if !inv.stderr.trim().is_empty() {
+                        println!("--- stderr ---\n{}", inv.stderr.trim_end());
+                    }
                 }
             }
         }

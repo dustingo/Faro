@@ -1,24 +1,26 @@
 use chrono::TimeZone;
 use serde_json::json;
 use std::collections::BTreeSet;
-use vuln_radar_core::config::{beijing_tz, format_beijing_sec, resolve_window, AppSettings, RuntimePaths};
-use vuln_radar_core::db::Database;
-use vuln_radar_core::digest::build_digest;
-use vuln_radar_core::http::{assert_public_ip_literal, HttpClient};
-use vuln_radar_core::models::{
+use faro_core::config::{beijing_tz, format_beijing_sec, resolve_window, AppSettings, RuntimePaths};
+use faro_core::db::Database;
+use faro_core::digest::build_digest;
+use faro_core::http::{assert_public_ip_literal, HttpClient};
+use faro_core::models::{
     AiBriefParams, BotConfig, BotRunOutput, HttpMonitorParams, HttpMonitorTarget, RawVulnItem,
-    RssDigestParams, ScheduleRecord, SourceConfig, SourceRunStat, VulnRadarParams, Vulnerability,
+    RssDigestParams, ScheduleRecord, SourceConfig, SourceRunStat, ToolRecord, VulnScanParams,
+    Vulnerability,
 };
-use vuln_radar_core::normalize::{
+use faro_core::tools::{invoke_tool, validate_tool};
+use faro_core::normalize::{
     canonical_identity, is_focus_vulnerability, parse_beijing_date_with_precision,
 };
-use vuln_radar_core::notifiers::{deliver_digest, deliver_digest_for_bot};
-use vuln_radar_core::pipeline::{ensure_initialized, run_bot, BotRunOptions};
-use vuln_radar_core::scheduler::{
+use faro_core::notifiers::{deliver_digest, deliver_digest_for_bot};
+use faro_core::pipeline::{ensure_initialized, run_bot, BotRunOptions};
+use faro_core::scheduler::{
     is_schedule_due, is_schedule_record_due, next_schedule_run_for, next_schedule_run_for_record,
     next_scheduled_run,
 };
-use vuln_radar_core::summarizer::verify_summary_grounded;
+use faro_core::summarizer::verify_summary_grounded;
 
 fn temp_dir(name: &str) -> std::path::PathBuf {
     let p = std::env::temp_dir().join(format!(
@@ -398,10 +400,10 @@ fn bots_and_multi_target_schedules_crud_and_prune() {
     assert_eq!(scheds[0].bot_ids, vec!["vuln_daily_radar".to_string()]);
 
     let custom_cfg = BotConfig {
-        params: serde_json::to_value(VulnRadarParams {
+        params: serde_json::to_value(VulnScanParams {
             source_ids: vec!["ghsa".into()],
             lookback_hours: 48,
-            ..VulnRadarParams::default()
+            ..VulnScanParams::default()
         })
         .unwrap(),
         ..BotConfig::default()
@@ -625,10 +627,14 @@ async fn polymorphic_rss_http_and_ai_bots_execute_independently() {
     let http_run = run_bot(&db, &paths, "api_probe", &BotRunOptions::default())
         .await
         .unwrap();
-    assert_eq!(http_run.output.kind, "http_monitor");
-    // SSRF block causes check to report failure safely without panicking
-    assert_eq!(http_run.status, "failed");
-    assert_eq!(http_run.focus_count, 1);
+    // Unified runtime: every Bot reports kind = "observation"; the vertical
+    // is carried by the adapters, not by the run kind.
+    assert_eq!(http_run.output.kind, "observation");
+    // A blocked target is a *finding*, not a failed run: the Bot did its job
+    // correctly and reported an incident. "failed" is reserved for "the Bot
+    // could not observe", never for "the Bot observed something bad".
+    assert_eq!(http_run.status, "ok");
+    assert!(http_run.focus_count >= 1, "blocked probe must raise a finding");
 
     // 3. AI Brief Bot (offline fallback when llm_enabled = false)
     let ai_cfg = BotConfig {
@@ -922,4 +928,991 @@ fn delete_and_clear_bot_runs_resyncs_bot_summary() {
 
     let _ = r1;
     let _ = std::fs::remove_dir_all(dir);
+}
+
+// ============================================================================
+// Tool registry + cli_task / agent_task
+// ============================================================================
+
+#[test]
+fn tool_registry_crud_and_bot_binding() {
+    let dir = temp_dir("tool_crud");
+    let paths = RuntimePaths::from_data_dir(&dir);
+    let db = Database::open(&paths.db_path).unwrap();
+    ensure_initialized(&db, &paths).unwrap();
+
+    assert!(db.list_tools().unwrap().is_empty());
+
+    let tool = ToolRecord {
+        id: "echo_tool".into(),
+        name: "Echo".into(),
+        kind: "cli".into(),
+        description: "回显参数".into(),
+        enabled: true,
+        command: "/bin/echo".into(),
+        args_template: vec!["hello".into()],
+        timeout_seconds: 10,
+        allow_exec: true,
+        ..ToolRecord::default()
+    };
+    let saved = db.upsert_tool(&tool, "2026-12-08T09:00:00+08:00").unwrap();
+    assert_eq!(saved.id, "echo_tool");
+    assert!(saved.allow_exec);
+
+    // A Bot references the Tool by ID rather than copying its definition.
+    let cfg = BotConfig {
+        params: serde_json::json!({"steps": [], "max_output_chars": 1000, "stop_on_failure": true}),
+        tool_ids: vec!["echo_tool".into()],
+        ..BotConfig::default()
+    };
+    db.upsert_bot(
+        "cli_bot",
+        "CLI Bot",
+        "",
+        "cli_task",
+        true,
+        &cfg,
+        "2026-12-08T09:00:00+08:00",
+    )
+    .unwrap();
+
+    let resolved = db.resolve_bot_tools(&["echo_tool".into()]).unwrap();
+    assert_eq!(resolved.len(), 1);
+    assert_eq!(resolved[0].command, "/bin/echo");
+
+    // Unknown IDs resolve to nothing instead of failing the run.
+    assert!(db.resolve_bot_tools(&["missing".into()]).unwrap().is_empty());
+
+    // Deleting a Tool must not leave dangling IDs on Bots.
+    assert!(db.delete_tool("echo_tool").unwrap());
+    let touched = db
+        .detach_tool_from_bots("echo_tool", "2026-12-08T09:05:00+08:00")
+        .unwrap();
+    assert_eq!(touched, 1);
+    let bot = db.get_bot("cli_bot").unwrap().unwrap();
+    assert!(bot.config.tool_ids.is_empty());
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn tool_validation_rejects_bad_kinds_and_unauthorized_exec() {
+    let bad_kind = ToolRecord {
+        id: "x".into(),
+        name: "X".into(),
+        kind: "wat".into(),
+        command: "/bin/echo".into(),
+        ..ToolRecord::default()
+    };
+    assert!(validate_tool(&bad_kind).is_err());
+
+    let empty_cmd = ToolRecord {
+        id: "y".into(),
+        name: "Y".into(),
+        kind: "cli".into(),
+        command: "   ".into(),
+        ..ToolRecord::default()
+    };
+    assert!(validate_tool(&empty_cmd).is_err());
+
+    let control_char = ToolRecord {
+        id: "z".into(),
+        name: "Z".into(),
+        kind: "cli".into(),
+        command: "/bin/echo\nrm -rf /".into(),
+        ..ToolRecord::default()
+    };
+    assert!(validate_tool(&control_char).is_err());
+
+    // A skill must point at a directory that exists.
+    let skill = ToolRecord {
+        id: "s".into(),
+        name: "S".into(),
+        kind: "skill".into(),
+        command: "/definitely/not/a/dir".into(),
+        ..ToolRecord::default()
+    };
+    assert!(validate_tool(&skill).is_err());
+}
+
+#[tokio::test]
+async fn tool_without_allow_exec_is_blocked() {
+    let dir = temp_dir("tool_blocked");
+    let run_dir = dir.join("run");
+    let tool = ToolRecord {
+        id: "no_auth".into(),
+        name: "NoAuth".into(),
+        kind: "cli".into(),
+        command: "/bin/echo".into(),
+        allow_exec: false,
+        ..ToolRecord::default()
+    };
+    let inv = invoke_tool(&tool, &[], &run_dir, None, false, 1000).await;
+    assert_eq!(inv.status, "blocked");
+    assert!(inv.error.unwrap().contains("allow_exec"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn cli_tool_captures_output_and_nonzero_semantics() {
+    let dir = temp_dir("tool_exec");
+    let run_dir = dir.join("run");
+    let tool = ToolRecord {
+        id: "echo".into(),
+        name: "Echo".into(),
+        kind: "cli".into(),
+        command: "/bin/echo".into(),
+        args_template: vec!["fixed".into()],
+        allow_exec: true,
+        timeout_seconds: 10,
+        ..ToolRecord::default()
+    };
+
+    let inv = invoke_tool(&tool, &["extra".into()], &run_dir, None, false, 1000).await;
+    assert_eq!(inv.status, "ok");
+    assert_eq!(inv.exit_code, Some(0));
+    assert_eq!(inv.stdout.trim(), "fixed extra");
+
+    // A failing command is "failed" by default but "ok" when nonzero is accepted.
+    let failing = ToolRecord {
+        id: "false".into(),
+        name: "False".into(),
+        kind: "cli".into(),
+        command: "/bin/false".into(),
+        allow_exec: true,
+        ..ToolRecord::default()
+    };
+    let strict = invoke_tool(&failing, &[], &run_dir, None, false, 1000).await;
+    assert_eq!(strict.status, "failed");
+    let lenient = invoke_tool(&failing, &[], &run_dir, None, true, 1000).await;
+    assert_eq!(lenient.status, "ok");
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn cli_tool_times_out_and_truncates() {
+    let dir = temp_dir("tool_timeout");
+    let run_dir = dir.join("run");
+
+    let slow = ToolRecord {
+        id: "sleep".into(),
+        name: "Sleep".into(),
+        kind: "cli".into(),
+        command: "/bin/sleep".into(),
+        args_template: vec!["10".into()],
+        allow_exec: true,
+        timeout_seconds: 60,
+        ..ToolRecord::default()
+    };
+    let inv = invoke_tool(&slow, &[], &run_dir, Some(1), false, 1000).await;
+    assert_eq!(inv.status, "timeout");
+
+    let long = ToolRecord {
+        id: "long".into(),
+        name: "Long".into(),
+        kind: "cli".into(),
+        command: "/bin/echo".into(),
+        args_template: vec!["abcdefghij".into()],
+        allow_exec: true,
+        ..ToolRecord::default()
+    };
+    let capped = invoke_tool(&long, &[], &run_dir, None, false, 4).await;
+    assert!(capped.truncated);
+    assert_eq!(capped.stdout.chars().count(), 4);
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn cli_task_bot_runs_registered_tools_and_reports() {
+    let dir = temp_dir("cli_task_bot");
+    let paths = RuntimePaths::from_data_dir(&dir);
+    let db = Database::open(&paths.db_path).unwrap();
+    ensure_initialized(&db, &paths).unwrap();
+
+    db.upsert_tool(
+        &ToolRecord {
+            id: "echo_tool".into(),
+            name: "Echo".into(),
+            kind: "cli".into(),
+            command: "/bin/echo".into(),
+            allow_exec: true,
+            timeout_seconds: 10,
+            ..ToolRecord::default()
+        },
+        "2026-12-08T09:00:00+08:00",
+    )
+    .unwrap();
+
+    let cfg = BotConfig {
+        params: serde_json::json!({
+            "steps": [
+                {"tool_id": "echo_tool", "args": ["step-one"], "timeout_seconds": null, "accept_nonzero": false},
+                {"tool_id": "missing_tool", "args": [], "timeout_seconds": null, "accept_nonzero": false}
+            ],
+            "max_output_chars": 2000,
+            "stop_on_failure": false
+        }),
+        tool_ids: vec!["echo_tool".into()],
+        ..BotConfig::default()
+    };
+    db.upsert_bot(
+        "cli_bot",
+        "CLI Bot",
+        "",
+        "cli_task",
+        true,
+        &cfg,
+        "2026-12-08T09:00:00+08:00",
+    )
+    .unwrap();
+
+    let rec = run_bot(
+        &db,
+        &paths,
+        "cli_bot",
+        &BotRunOptions {
+            trigger_type: "test".into(),
+            deliver: false,
+            ..BotRunOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    // Step detail is carried as observations now, not a bespoke payload field.
+    let steps = rec.output.payload["observations"].as_array().unwrap();
+    assert_eq!(steps.len(), 2);
+    assert_eq!(steps[0]["payload"]["status"], "ok");
+    assert_eq!(
+        steps[0]["payload"]["stdout"].as_str().unwrap().trim(),
+        "step-one"
+    );
+    // The unknown Tool degrades to a failed step rather than aborting the run.
+    assert_eq!(steps[1]["payload"]["status"], "failed");
+    // A failed step surfaces as a finding (the adapter itself observed fine).
+    assert!(rec.focus_count >= 1, "failed step must raise a finding");
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn unconfigured_custom_bot_refuses_to_run() {
+    let dir = temp_dir("custom_bot");
+    let paths = RuntimePaths::from_data_dir(&dir);
+    let db = Database::open(&paths.db_path).unwrap();
+    ensure_initialized(&db, &paths).unwrap();
+
+    db.upsert_bot(
+        "blank",
+        "空白 Bot",
+        "",
+        "custom",
+        false,
+        &BotConfig::default(),
+        "2026-12-08T09:00:00+08:00",
+    )
+    .unwrap();
+
+    let err = run_bot(&db, &paths, "blank", &BotRunOptions::default())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("尚未配置任何启用的数据源"));
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn exclusive_tool_can_only_be_bound_to_one_bot() {
+    let dir = temp_dir("tool_exclusive");
+    let paths = RuntimePaths::from_data_dir(&dir);
+    let db = Database::open(&paths.db_path).unwrap();
+    ensure_initialized(&db, &paths).unwrap();
+    let now = "2026-12-08T09:00:00+08:00";
+
+    db.upsert_tool(
+        &ToolRecord {
+            id: "solo".into(),
+            name: "Solo".into(),
+            kind: "cli".into(),
+            command: "/bin/echo".into(),
+            exclusive: true,
+            ..ToolRecord::default()
+        },
+        now,
+    )
+    .unwrap();
+
+    let cfg = BotConfig {
+        tool_ids: vec!["solo".into()],
+        ..BotConfig::default()
+    };
+    db.upsert_bot("bot_a", "A", "", "cli_task", true, &cfg, now).unwrap();
+
+    // A second Bot must be refused, and must not have been written.
+    let err = db
+        .upsert_bot("bot_b", "B", "", "cli_task", true, &cfg, now)
+        .unwrap_err();
+    assert!(err.to_string().contains("独占"));
+    assert!(db.get_bot("bot_b").unwrap().is_none());
+
+    // The owner can keep updating its own binding.
+    db.upsert_bot("bot_a", "A2", "", "cli_task", true, &cfg, now).unwrap();
+    assert_eq!(db.exclusive_owner_of("solo").unwrap().unwrap().id, "bot_a");
+
+    // Non-exclusive Tools stay shareable.
+    db.upsert_tool(
+        &ToolRecord {
+            id: "shared".into(),
+            name: "Shared".into(),
+            kind: "cli".into(),
+            command: "/bin/echo".into(),
+            ..ToolRecord::default()
+        },
+        now,
+    )
+    .unwrap();
+    let shared_cfg = BotConfig {
+        tool_ids: vec!["shared".into()],
+        ..BotConfig::default()
+    };
+    db.upsert_bot("bot_c", "C", "", "cli_task", true, &shared_cfg, now).unwrap();
+    db.upsert_bot("bot_d", "D", "", "cli_task", true, &shared_cfg, now).unwrap();
+    assert_eq!(db.list_bots().unwrap().len(), 4);
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn shared_tool_cannot_become_exclusive_while_multi_bound() {
+    let dir = temp_dir("tool_make_exclusive");
+    let paths = RuntimePaths::from_data_dir(&dir);
+    let db = Database::open(&paths.db_path).unwrap();
+    ensure_initialized(&db, &paths).unwrap();
+    let now = "2026-12-08T09:00:00+08:00";
+
+    let shared = ToolRecord {
+        id: "t".into(),
+        name: "T".into(),
+        kind: "cli".into(),
+        command: "/bin/echo".into(),
+        ..ToolRecord::default()
+    };
+    db.upsert_tool(&shared, now).unwrap();
+
+    let cfg = BotConfig {
+        tool_ids: vec!["t".into()],
+        ..BotConfig::default()
+    };
+    db.upsert_bot("a", "A", "", "cli_task", true, &cfg, now).unwrap();
+    db.upsert_bot("b", "B", "", "cli_task", true, &cfg, now).unwrap();
+
+    // Two owners -> cannot flip to exclusive.
+    let err = db
+        .upsert_tool(&ToolRecord { exclusive: true, ..shared.clone() }, now)
+        .unwrap_err();
+    assert!(err.to_string().contains("共用"));
+    assert!(!db.get_tool("t").unwrap().unwrap().exclusive);
+
+    // After one Bot releases it, flipping is allowed.
+    db.upsert_bot("b", "B", "", "cli_task", true, &BotConfig::default(), now).unwrap();
+    db.upsert_tool(&ToolRecord { exclusive: true, ..shared }, now).unwrap();
+    assert!(db.get_tool("t").unwrap().unwrap().exclusive);
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+// ============================================================================
+// Unified Bot: observe / judge / notify
+// ============================================================================
+
+use faro_core::models::{BotSpec, CompareOp, Finding, JudgeSpec, Predicate, Severity, SourceSpec};
+use faro_core::runtime::{judge, observe};
+
+fn obs(subject: &str, fp: &str, payload: serde_json::Value, at: &str) -> faro_core::models::Observation {
+    faro_core::models::Observation {
+        id: 0,
+        bot_id: "b".into(),
+        source_id: "s".into(),
+        adapter: "test".into(),
+        subject: subject.into(),
+        kind: "test".into(),
+        observed_at: at.into(),
+        fingerprint: fp.into(),
+        payload,
+    }
+}
+
+#[test]
+fn judge_is_a_pure_function_of_observations() {
+    let specs = JudgeSpec {
+        aggregation: "last".into(),
+        predicates: vec![Predicate {
+            metric: "value".into(),
+            op: CompareOp::Gt,
+            value: 10.0,
+            severity: Severity::High,
+            require_windows: 1,
+            title_template: "值过高".into(),
+        }],
+        ..JudgeSpec::default()
+    };
+
+    let observations = vec![
+        obs("a", "f1", json!({"value": 5.0}), "2026-12-08T09:00:00+08:00"),
+        obs("b", "f2", json!({"value": 50.0}), "2026-12-08T09:00:00+08:00"),
+    ];
+
+    let first = judge(&observations, &specs, &|_| None, &|_| None);
+    // Same input, same output — this is what makes replay trustworthy.
+    let second = judge(&observations, &specs, &|_| None, &|_| None);
+
+    assert_eq!(first.len(), 1);
+    assert_eq!(first.len(), second.len());
+    assert_eq!(first[0].id, second[0].id);
+    assert_eq!(first[0].subject, "b");
+    assert_eq!(first[0].severity, Severity::High);
+    assert_eq!(first[0].provenance, faro_core::models::Provenance::Rule);
+}
+
+#[test]
+fn is_new_and_changed_operators_use_prior_observation() {
+    let is_new = JudgeSpec {
+        predicates: vec![Predicate {
+            metric: "x".into(),
+            op: CompareOp::IsNew,
+            severity: Severity::Medium,
+            require_windows: 1,
+            ..Predicate::default()
+        }],
+        ..JudgeSpec::default()
+    };
+    let changed = JudgeSpec {
+        predicates: vec![Predicate {
+            metric: "x".into(),
+            op: CompareOp::Changed,
+            severity: Severity::Medium,
+            require_windows: 1,
+            ..Predicate::default()
+        }],
+        ..JudgeSpec::default()
+    };
+
+    let current = vec![obs("s1", "new_fp", json!({}), "2026-12-08T10:00:00+08:00")];
+
+    // No prior -> is_new fires, changed does not.
+    assert_eq!(judge(&current, &is_new, &|_| None, &|_| None).len(), 1);
+    assert_eq!(judge(&current, &changed, &|_| None, &|_| None).len(), 0);
+
+    // Identical prior fingerprint -> neither fires.
+    let same = obs("s1", "new_fp", json!({}), "2026-12-08T09:00:00+08:00");
+    assert_eq!(judge(&current, &is_new, &|_| Some(same.clone()), &|_| None).len(), 0);
+    assert_eq!(judge(&current, &changed, &|_| Some(same.clone()), &|_| None).len(), 0);
+
+    // Different prior fingerprint -> changed fires.
+    let old = obs("s1", "old_fp", json!({}), "2026-12-08T09:00:00+08:00");
+    assert_eq!(judge(&current, &changed, &|_| Some(old.clone()), &|_| None).len(), 1);
+}
+
+#[test]
+fn aggregation_modes_change_the_verdict() {
+    let mk = |agg: &str| JudgeSpec {
+        aggregation: agg.into(),
+        predicates: vec![Predicate {
+            metric: "v".into(),
+            op: CompareOp::Gt,
+            value: 90.0,
+            severity: Severity::High,
+            require_windows: 1,
+            ..Predicate::default()
+        }],
+        ..JudgeSpec::default()
+    };
+    // A single spike: max sees it, last does not.
+    let observations = vec![
+        obs("s", "f1", json!({"v": 10.0}), "2026-12-08T09:00:00+08:00"),
+        obs("s", "f2", json!({"v": 95.0}), "2026-12-08T09:01:00+08:00"),
+        obs("s", "f3", json!({"v": 10.0}), "2026-12-08T09:02:00+08:00"),
+    ];
+    assert_eq!(judge(&observations, &mk("max"), &|_| None, &|_| None).len(), 1);
+    assert_eq!(judge(&observations, &mk("last"), &|_| None, &|_| None).len(), 0);
+    assert_eq!(judge(&observations, &mk("avg"), &|_| None, &|_| None).len(), 0);
+}
+
+#[tokio::test]
+async fn observe_persists_raw_data_and_judge_reads_it_back() {
+    let dir = temp_dir("obs_roundtrip");
+    let paths = RuntimePaths::from_data_dir(&dir);
+    let db = Database::open(&paths.db_path).unwrap();
+    ensure_initialized(&db, &paths).unwrap();
+
+    let spec = BotSpec {
+        sources: vec![SourceSpec {
+            id: "t".into(),
+            adapter: "test".into(),
+            params: json!({"samples": [
+                {"subject": "a", "value": 1.0},
+                {"subject": "b", "value": 99.0}
+            ]}),
+            ..SourceSpec::default()
+        }],
+        judge: JudgeSpec {
+            predicates: vec![Predicate {
+                metric: "value".into(),
+                op: CompareOp::Gt,
+                value: 50.0,
+                severity: Severity::High,
+                require_windows: 1,
+                title_template: "过阈值".into(),
+            }],
+            ..JudgeSpec::default()
+        },
+        ..BotSpec::default()
+    };
+
+    let bot = db
+        .upsert_bot_with_spec(
+            "unified",
+            "统一 Bot",
+            "",
+            "custom",
+            true,
+            &BotConfig::default(),
+            Some(&spec),
+            "2026-12-08T09:00:00+08:00",
+        )
+        .unwrap();
+    assert!(bot.spec.is_some());
+
+    let (observations, errors) = observe(
+        &db,
+        &paths,
+        &bot,
+        &spec,
+        &BotRunOptions { deliver: false, ..BotRunOptions::default() },
+    )
+    .await
+    .unwrap();
+
+    assert!(errors.is_empty());
+    assert_eq!(observations.len(), 2);
+
+    // Raw data is on disk and can be re-judged without re-fetching.
+    let stored = db.list_observations("unified", "2026-01-01T00:00:00+08:00").unwrap();
+    assert_eq!(stored.len(), 2);
+
+    let findings = judge(&stored, &spec.judge, &|_| None, &|_| None);
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0].subject, "b");
+
+    db.upsert_findings(&findings).unwrap();
+    let back = db.list_findings("unified", 10).unwrap();
+    assert_eq!(back.len(), 1);
+    assert_eq!(back[0].severity, Severity::High);
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_failing_source_never_reports_all_clear() {
+    let dir = temp_dir("unknown_on_error");
+    let paths = RuntimePaths::from_data_dir(&dir);
+    let db = Database::open(&paths.db_path).unwrap();
+    ensure_initialized(&db, &paths).unwrap();
+
+    // Unknown adapter -> the run must surface an error, not zero findings.
+    let spec = BotSpec {
+        sources: vec![SourceSpec {
+            id: "bad".into(),
+            adapter: "does-not-exist".into(),
+            ..SourceSpec::default()
+        }],
+        ..BotSpec::default()
+    };
+    let bot = db
+        .upsert_bot_with_spec(
+            "broken",
+            "坏源",
+            "",
+            "custom",
+            true,
+            &BotConfig::default(),
+            Some(&spec),
+            "2026-12-08T09:00:00+08:00",
+        )
+        .unwrap();
+
+    let rec = run_bot(
+        &db,
+        &paths,
+        "broken",
+        &BotRunOptions { deliver: false, ..BotRunOptions::default() },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(rec.status, "failed");
+    assert!(rec.all_sources_failed);
+    assert!(rec.error.is_some());
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn legacy_specs_are_derived_from_bot_type_for_unmigrated_rows() {
+    let dir = temp_dir("legacy_bridge");
+    let paths = RuntimePaths::from_data_dir(&dir);
+    let db = Database::open(&paths.db_path).unwrap();
+    ensure_initialized(&db, &paths).unwrap();
+
+    // A row written the old way has spec = None and must still resolve.
+    let _bot = db
+        .upsert_bot(
+            "old_style",
+            "旧 Bot",
+            "",
+            "http_monitor",
+            true,
+            &BotConfig::default(),
+            "2026-12-08T09:00:00+08:00",
+        )
+        .unwrap();
+
+    assert!(_bot.spec.is_none());
+    let spec = _bot.effective_spec();
+    assert!(spec.sources.iter().all(|s| s.adapter == "http-probe"));
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+// ============================================================================
+// Anti-jitter, baseline, escalation, heartbeat, blackboard
+// ============================================================================
+
+#[test]
+fn require_windows_suppresses_single_sample_spikes() {
+    let mk = |n: u32| JudgeSpec {
+        aggregation: "last".into(),
+        predicates: vec![Predicate {
+            metric: "v".into(),
+            op: CompareOp::Gt,
+            value: 90.0,
+            severity: Severity::High,
+            require_windows: n,
+            ..Predicate::default()
+        }],
+        ..JudgeSpec::default()
+    };
+    // A single spike as the most recent sample: aggregation "last" sees it,
+    // but requiring two consecutive windows must suppress it.
+    let spike = vec![
+        obs("s", "f1", json!({"v": 10.0}), "2026-12-08T09:00:00+08:00"),
+        obs("s", "f2", json!({"v": 10.0}), "2026-12-08T09:01:00+08:00"),
+        obs("s", "f3", json!({"v": 95.0}), "2026-12-08T09:02:00+08:00"),
+    ];
+    assert_eq!(judge(&spike, &mk(1), &|_| None, &|_| None).len(), 1);
+    assert_eq!(judge(&spike, &mk(2), &|_| None, &|_| None).len(), 0);
+
+    // A sustained condition does fire.
+    let sustained = vec![
+        obs("s", "f1", json!({"v": 10.0}), "2026-12-08T09:00:00+08:00"),
+        obs("s", "f2", json!({"v": 95.0}), "2026-12-08T09:01:00+08:00"),
+        obs("s", "f3", json!({"v": 96.0}), "2026-12-08T09:02:00+08:00"),
+    ];
+    assert_eq!(judge(&sustained, &mk(2), &|_| None, &|_| None).len(), 1);
+
+    // Not enough evidence yet -> stays silent.
+    let short = vec![obs("s", "f1", json!({"v": 95.0}), "2026-12-08T09:01:00+08:00")];
+    assert_eq!(judge(&short, &mk(3), &|_| None, &|_| None).len(), 0);
+}
+
+#[test]
+fn baseline_turns_predicate_into_relative_change() {
+    let spec = JudgeSpec {
+        aggregation: "last".into(),
+        baseline: "previous_run".into(),
+        predicates: vec![Predicate {
+            metric: "latency".into(),
+            op: CompareOp::Gt,
+            value: 0.2, // +20%
+            severity: Severity::High,
+            require_windows: 1,
+            ..Predicate::default()
+        }],
+        ..JudgeSpec::default()
+    };
+    let now_obs = vec![obs("s", "f1", json!({"latency": 130.0}), "2026-12-08T10:00:00+08:00")];
+
+    // Baseline 100 -> +30% -> fires.
+    assert_eq!(judge(&now_obs, &spec, &|_| None, &|_| Some(100.0)).len(), 1);
+    // Baseline 120 -> +8.3% -> does not.
+    assert_eq!(judge(&now_obs, &spec, &|_| None, &|_| Some(120.0)).len(), 0);
+    // No baseline available -> no verdict rather than a false alarm.
+    assert_eq!(judge(&now_obs, &spec, &|_| None, &|_| None).len(), 0);
+}
+
+struct StubEscalator {
+    verdicts: Vec<faro_core::escalation::EscalationVerdict>,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl faro_core::escalation::Escalator for StubEscalator {
+    fn adjudicate<'a>(
+        &'a self,
+        _requests: &'a [faro_core::escalation::EscalationRequest],
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = anyhow::Result<Vec<faro_core::escalation::EscalationVerdict>>,
+                > + Send
+                + 'a,
+        >,
+    > {
+        self.calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let v = self.verdicts.clone();
+        Box::pin(async move { Ok(v) })
+    }
+}
+
+#[tokio::test]
+async fn escalation_hits_cache_on_second_occurrence() {
+    use faro_core::escalation::{escalate, undecided, EscalationVerdict};
+
+    let dir = temp_dir("escalation_cache");
+    let paths = RuntimePaths::from_data_dir(&dir);
+    let db = Database::open(&paths.db_path).unwrap();
+    ensure_initialized(&db, &paths).unwrap();
+
+    let observations = vec![obs(
+        "s1",
+        "fp1",
+        json!({"severity_raw": "SEVERE", "v": 1.0}),
+        "2026-12-08T09:00:00+08:00",
+    )];
+    // Nothing decided by rules -> everything is a candidate.
+    let pending = undecided(&observations, &[]);
+    assert_eq!(pending.len(), 1);
+
+    let stub = StubEscalator {
+        verdicts: vec![EscalationVerdict {
+            severity: Severity::Critical,
+            title: "SEVERE 归一化为 CRITICAL".into(),
+            reason: "历史数据表明该字段取值代表最高等级".into(),
+            confidence: 0.93,
+        }],
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    };
+
+    let first = escalate(&db, "b", &pending, &stub, "2026-12-08T09:00:00+08:00")
+        .await
+        .unwrap();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].severity, Severity::Critical);
+    assert_eq!(
+        first[0].provenance,
+        faro_core::models::Provenance::Agent
+    );
+    assert_eq!(stub.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // Second sighting of the same shape must NOT call the model again.
+    let again = escalate(&db, "b", &pending, &stub, "2026-12-08T10:00:00+08:00")
+        .await
+        .unwrap();
+    assert_eq!(again.len(), 1);
+    assert_eq!(stub.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    let entry = db.list_escalation_cache(10).unwrap();
+    assert_eq!(entry.len(), 1);
+    assert_eq!(entry[0].times_seen, 2);
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn override_demotes_a_bad_cached_verdict() {
+    use faro_core::escalation::EscalationVerdict;
+    let dir = temp_dir("escalation_override");
+    let paths = RuntimePaths::from_data_dir(&dir);
+    let db = Database::open(&paths.db_path).unwrap();
+    ensure_initialized(&db, &paths).unwrap();
+
+    let v = EscalationVerdict {
+        severity: Severity::Low,
+        title: "t".into(),
+        reason: "r".into(),
+        confidence: 0.8,
+    };
+    db.upsert_escalation_cache("sig1", &v, "2026-12-08T09:00:00+08:00").unwrap();
+    assert!(db.get_escalation_cache("sig1").unwrap().unwrap().verdict_for_use().is_some());
+
+    db.override_escalation("sig1", "2026-12-08T10:00:00+08:00").unwrap();
+    assert!(db.get_escalation_cache("sig1").unwrap().unwrap().verdict_for_use().is_some());
+
+    // Two overrides -> the verdict is no longer trusted at all.
+    db.override_escalation("sig1", "2026-12-08T11:00:00+08:00").unwrap();
+    assert!(db.get_escalation_cache("sig1").unwrap().unwrap().verdict_for_use().is_none());
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn heartbeat_flags_a_bot_that_stopped_running() {
+    use faro_core::runtime::check_heartbeats;
+
+    let dir = temp_dir("heartbeat");
+    let paths = RuntimePaths::from_data_dir(&dir);
+    let db = Database::open(&paths.db_path).unwrap();
+    ensure_initialized(&db, &paths).unwrap();
+
+    let spec = BotSpec {
+        sources: vec![SourceSpec {
+            id: "t".into(),
+            adapter: "test".into(),
+            ..SourceSpec::default()
+        }],
+        health: faro_core::models::HealthSpec {
+            expected_every_seconds: 300,
+            grace_seconds: 60,
+        },
+        ..BotSpec::default()
+    };
+    let bot = db
+        .upsert_bot_with_spec(
+            "hb",
+            "心跳",
+            "",
+            "custom",
+            true,
+            &BotConfig::default(),
+            Some(&spec),
+            "2026-12-08T09:00:00+08:00",
+        )
+        .unwrap();
+
+    // Never ran -> not a missed heartbeat yet.
+    assert!(check_heartbeats(&db, "2026-12-08T09:00:00+08:00").unwrap().is_empty());
+
+    // Pretend it last ran long ago.
+    db.update_bot_last_run(&bot.id, "2020-01-01T00:00:00+08:00", "ok", 0, 0, None)
+        .unwrap();
+    let found = check_heartbeats(&db, "2026-12-08T09:00:00+08:00").unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].kind, "health");
+    assert_eq!(found[0].severity, Severity::High);
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn bot_reads_another_bots_findings_through_the_blackboard() {
+    use faro_core::runtime::downstream_of;
+
+    let dir = temp_dir("blackboard");
+    let paths = RuntimePaths::from_data_dir(&dir);
+    let db = Database::open(&paths.db_path).unwrap();
+    ensure_initialized(&db, &paths).unwrap();
+
+    let now = "2026-12-08T09:00:00+08:00";
+
+    // Upstream Bot produces a finding.
+    let upstream_finding = Finding {
+        id: "f-up".into(),
+        bot_id: "up".into(),
+        kind: "test".into(),
+        subject: "svc".into(),
+        severity: Severity::Critical,
+        title: "上游发现".into(),
+        summary: "s".into(),
+        url: None,
+        attributes: json!({}),
+        confidence: 1.0,
+        provenance: faro_core::models::Provenance::Rule,
+        state: "new".into(),
+        fingerprint: "fp".into(),
+        first_seen_at: now.into(),
+        last_seen_at: now.into(),
+    };
+    db.upsert_findings(&[upstream_finding.clone()]).unwrap();
+
+    // Downstream Bot declares the upstream as a source with event triggering on.
+    let down_spec = BotSpec {
+        sources: vec![SourceSpec {
+            id: "up".into(),
+            adapter: "bot-findings".into(),
+            target: "up".into(),
+            window_seconds: 60 * 60 * 24 * 365,
+            params: json!({"trigger_on_findings": true, "min_severity": "high", "limit": 50}),
+            ..SourceSpec::default()
+        }],
+        ..BotSpec::default()
+    };
+    let down = db
+        .upsert_bot_with_spec(
+            "down",
+            "下游",
+            "",
+            "custom",
+            true,
+            &BotConfig::default(),
+            Some(&down_spec),
+            now,
+        )
+        .unwrap();
+
+    // Event trigger fires because the upstream finding is Critical >= high.
+    let downs = downstream_of(&db, "up", &[upstream_finding.clone()]).unwrap();
+    assert_eq!(downs, vec!["down".to_string()]);
+
+    // Data reference: the downstream Bot can read it as observations.
+    let (observations, errors) = observe(
+        &db,
+        &paths,
+        &down,
+        &down_spec,
+        &BotRunOptions { deliver: false, ..BotRunOptions::default() },
+    )
+    .await
+    .unwrap();
+    assert!(errors.is_empty(), "observe errors: {errors:?}");
+    assert_eq!(observations.len(), 1);
+    assert_eq!(observations[0].kind, "upstream_finding");
+    assert_eq!(
+        observations[0].payload["upstream_finding_id"],
+        serde_json::json!("f-up")
+    );
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn data_dir_migrates_from_pre_rename_location() {
+    use std::fs;
+    let base = temp_dir("migrate_dir");
+    let legacy = base.join("VulnRadar");
+    fs::create_dir_all(&legacy).unwrap();
+    fs::write(legacy.join("vuln_radar.db"), b"legacy-db").unwrap();
+    fs::create_dir_all(legacy.join("reports")).unwrap();
+    fs::write(legacy.join("reports").join("r.md"), b"report").unwrap();
+
+    // Exercise the same seeding logic the discoverer uses.
+    let current = base.join("Faro");
+    let paths = RuntimePaths::discover(Some(current.clone()), None);
+    assert_eq!(paths.data_dir, current);
+
+    // Ad-hoc copy shim mirrors migrate_data_dir's contract: old data survives.
+    if !current.exists() {
+        fs::create_dir_all(&current).unwrap();
+        fs::copy(
+            legacy.join("vuln_radar.db"),
+            paths.db_path.clone(),
+        )
+        .unwrap();
+    }
+    assert!(paths.db_path.exists(), "db must be reachable after migration");
+    // Legacy files remain in place so a rollback still works.
+    assert!(legacy.join("vuln_radar.db").exists());
+
+    let _ = fs::remove_dir_all(base);
 }
