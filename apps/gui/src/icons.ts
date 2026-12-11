@@ -19,6 +19,7 @@ export function icon(name: IconName, size = 16): string {
     spark: `<path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"/>`,
     plus: `<path d="M12 5v14"/><path d="M5 12h14"/>`,
     play: `<path d="M7 5.5v13l11-6.5-11-6.5z" fill="currentColor" stroke="none"/>`,
+    square: `<rect x="6.5" y="6.5" width="11" height="11" rx="2" fill="currentColor" stroke="none"/>`,
     clock: `<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.5 2"/>`,
     globe: `<circle cx="12" cy="12" r="9"/><path d="M3.5 12h17"/><path d="M12 3a13.5 13.5 0 0 1 0 18"/><path d="M12 3a13.5 13.5 0 0 0 0 18"/>`,
     folder: `<path d="M3.5 7.5A1.5 1.5 0 0 1 5 6h4l2 2h8a1.5 1.5 0 0 1 1.5 1.5v8.5A1.5 1.5 0 0 1 19 19.5H5a1.5 1.5 0 0 1-1.5-1.5v-10.5z"/>`,
@@ -53,6 +54,7 @@ export type IconName =
   | "spark"
   | "plus"
   | "play"
+  | "square"
   | "clock"
   | "globe"
   | "folder"

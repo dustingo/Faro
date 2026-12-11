@@ -80,7 +80,9 @@ pub fn verify_summary_grounded(
             if let Ok(mentioned) = raw_num.as_str().parse::<f64>() {
                 match vuln.cvss_score {
                     None => {
-                        return Err(format!("fabricated CVSS score {mentioned:.1} when source has none"));
+                        return Err(format!(
+                            "fabricated CVSS score {mentioned:.1} when source has none"
+                        ));
                     }
                     Some(expected) if (mentioned - expected).abs() > 0.15 => {
                         return Err(format!(
@@ -94,4 +96,41 @@ pub fn verify_summary_grounded(
     }
 
     Ok(())
+}
+
+/// Use the Bot's local CLI for text prompts, or its existing API connection.
+pub(crate) async fn chat_completion(
+    settings: &crate::config::AppSettings,
+    http: &crate::http::HttpClient,
+    payload: &serde_json::Value,
+) -> anyhow::Result<serde_json::Value> {
+    if let Some(runtime) = &settings.agent_runtime {
+        let system = payload["messages"][0]["content"]
+            .as_str()
+            .unwrap_or_default();
+        let instruction = payload["messages"][1]["content"]
+            .as_str()
+            .unwrap_or_default();
+        let content = crate::agent_cli::complete_text(
+            runtime,
+            system,
+            instruction,
+            settings.llm_timeout_seconds,
+        )
+        .await?;
+        return Ok(serde_json::json!({ "choices": [{ "message": { "content": content } }] }));
+    }
+
+    let endpoint = format!(
+        "{}/chat/completions",
+        settings.llm_base_url.trim_end_matches('/')
+    );
+    let auth = format!("Bearer {}", settings.llm_api_key.trim());
+    http.post_json(
+        &endpoint,
+        payload,
+        &[("Authorization", auth.as_str())],
+        Some(settings.llm_timeout_seconds),
+    )
+    .await
 }

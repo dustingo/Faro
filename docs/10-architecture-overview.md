@@ -1,322 +1,76 @@
-# Faro 架构总述
+# Faro 架构与实现边界
 
-> 本文描述**当前代码的真实状态**，不是设想。凡未落地的部分单独标注。
-> 回答四件事：Bot 是什么、Adapter 是什么、Agent 在哪里、以及 **Bot 之间怎么通信**。
+[产品方向](product-direction.md)定义用户流程。本文说明当前桌面端、Rust Core、本机 CLI 和历史记录如何支撑该流程。
 
----
+## 从 Bot 到运行记录
 
-## 一、一张图
-
-```
-                        ┌──────────────────────────────┐
-                        │            Bot               │
-                        │  （唯一形态，与垂直领域无关）    │
-                        └──────────────────────────────┘
-                                    │
-        ┌───────────────────────────┼───────────────────────────┐
-        │                           │                           │
-   ┌────▼─────┐              ┌──────▼──────┐            ┌───────▼──────┐
-   │ OBSERVE  │              │    JUDGE    │            │   NOTIFY     │
-   │          │              │             │            │              │
-   │ 网络 I/O  │  ────────▶   │  纯函数      │  ────────▶ │  路由 + 去重  │
-   │ 写 obs    │  observations │ 写 findings │  findings  │  写 deliveries│
-   └────┬─────┘              └─────────────┘            └──────────────┘
-        │
-        │ 由 adapter 决定怎么拿
-        │
-   ┌────▼────────────────────────────────────────┐
-   │  adapters:  http-probe | cli | agent | test  │
-   │              （+ legacy 迁移桥）              │
-   └──────────────────────────────────────────────┘
+```text
+桌面「立即运行」 / 定时调度 / faro bots run
+                         │
+                         ▼
+                     run_bot
+                         │
+                         ▼
+           读取 Bot 配置和生效的 BotSpec
+                         │
+                         ▼
+            执行任务、保存单次 BotRunRecord
+                         │
+                         ▼
+                  最近结果 / 运行历史
+                         │
+                  用户主动发送问题
+                         ▼
+            读取选中的记录，以文本模式调用模型
 ```
 
-三段之间**只通过数据库通信**，不通过函数调用传递中间状态。这是整个设计的支点。
+| 对象 | 责任 |
+| --- | --- |
+| `BotRecord` / `BotConfig` | 保存身份、启停状态、任务配置和 Bot 自己的模型选择 |
+| `BotSpec` | 定义数据源、判定规则、投递规则和健康检查。普通 AI 或脚本任务只需一条任务来源 |
+| `ScheduleRecord` | 保存触发时间、重复星期和目标 Bot。新建时的每日计划使用单 Bot 目标，多 Bot 共享计划也可管理 |
+| `BotRunRecord` | 保存实际运行的起止时间、触发方式、执行状态、错误、结果和投递情况。历史页和 AI 探索以此为依据 |
 
----
+手动与定时入口进入 [pipeline.rs](../crates/core/src/pipeline.rs) 的 `run_bot`。常规 Bot 由 [runtime.rs](../crates/core/src/runtime.rs) 运行：执行 adapter、保留原始观察、判定、按配置投递，最终写入运行记录。漏洞雷达、RSS 和 AI 简报的兼容模板仍可经 [bots/mod.rs](../crates/core/src/bots/mod.rs) 的 `legacy` 路径执行。展示面向统一的运行记录，同时保留各模板专用视图。
 
-## 二、Bot 是什么
+## 脚本任务
 
-**Bot 不是一种类型，是一个形状。** 全部字段：
+新建的单脚本任务使用 `cli` adapter，命令和逐项参数保存为 `SourceSpec.params` 中的 `script_command` 和 `script_args`。它复用 [tools.rs](../crates/core/src/tools.rs) 的进程执行入口，使用参数数组、受限的子进程环境、执行超时和输出上限。没有另设工作目录时，脚本运行在该 Bot 的运行目录。
 
-```rust
-pub struct BotSpec {
-    pub sources: Vec<SourceSpec>,   // 观察什么
-    pub judge:   JudgeSpec,         // 什么算跨线
-    pub routes:  Vec<RouteSpec>,    // 跨线后告诉谁
-    pub health:  HealthSpec,        // 自己不跑也是故障
-}
-```
+命令的退出码、耗时、stdout 和 stderr 随结果保存。单脚本非零退出标为失败，并保留进程已产生的输出。已有的 `steps` 仍可调用注册工具，其工具绑定与执行许可由原有流程检查。实现见 [cli.rs](../crates/core/src/adapters/cli.rs)。
 
-**代码里已经没有 `match bot.bot_type` 了。** `dispatch_bot_run` 现在只做一件事：取 `effective_spec()`，然后交给 runtime。旧代码里那个按类型分叉的 `match` 已删除。
+## AI 任务和本机模型
 
-`bot_type` 字段还留在表里，但**只用于两件事**：一是旧行迁移时推导 spec，二是 `legacy` 桥接时决定调哪个老实现。它不再是分发轴。
+桌面端从 PATH 和常见安装位置探测已知 CLI，再用各 CLI 的原生接口读取模型。任务选择随 Bot 持久化，配置包含 CLI 标识、可执行路径和模型 ID。可选择 CLI 默认模型；此时由 CLI 解析实际模型。使用各 CLI 当前的登录状态和配置。
 
-### 四种参数与它们的来历
+| CLI | 模型目录来源 | 执行能力 |
+| --- | --- | --- |
+| Claude Code | `list_models` 控制请求 | 受限文本任务、交互探索 |
+| Codex | app-server 的 `model/list` | 受限文本任务、交互探索 |
+| Gemini CLI | `models --output-format json` | 受限文本任务、交互探索 |
+| Antigravity | `agy models` | 交互探索 |
+| Pi | `pi --list-models` | 受限文本任务、交互探索 |
+| OpenCode | `opencode models` | 目录探测 |
 
-| 参数 | 来自哪条能力 | 不设会怎样 |
-|---|---|---|
-| `sources[].every_seconds` | 高频低成本 | 退化成每日一次，失去意义 |
-| `judge.predicates[].require_windows` | 抗抖动 | 一次瞬时尖峰就告警，用户立刻不信 |
-| `judge.baseline` | 基线对比 | 只会比绝对值，看不出"比昨天这个时候差" |
-| `judge.on_source_error = unknown` | 失败即 unknown | 源挂了被读成"没超阈值所以没事" |
-| `routes[].dedupe = fingerprint` | 只报变化 | 同一个问题每天重复轰炸 |
-| `health.expected_every` | 心跳 | Bot 死了没人知道 |
+后台 AI 任务由 Rust 直接启动本机 CLI。Faro 使用各 CLI 的权限控制限制命令执行、文件操作和工具加载，默认 5 分钟超时，可通过任务参数 `timeout_seconds` 调整。需要更广权限时，用户可打开交互探索，由所选 CLI 处理权限。已有显式配置的自定义桥接脚本仍由该脚本负责权限。目录探测与启动参数见 [agent_cli.rs](../crates/core/src/agent_cli.rs)。
 
-**没有 `prompt` 字段。** 需要 prompt 的任务应该走 `agent` adapter，而不是成为一个新的 Bot 参数。
+## 结果探索
 
----
+后端按 Bot ID 和运行 ID 共同读取选中的记录。CLI 和原会话匹配时尝试恢复会话。新会话在临时目录启动，目录包含 `run.md`、完整的 `run.json` 和提供上下文的说明文件。关闭会话时 Faro 清理其临时文件。运行记录被删除或裁剪后，桌面端关闭对应的会话。
 
-## 三、Adapter 是什么
+探索使用所选 CLI 的交互终端。CLI 可访问会话工作目录，按其账号配置发送内容，并遵循自身的交互权限设置。当前实现见 [Tauri 命令注册与处理](../apps/gui/src-tauri/src/lib.rs)。
 
-Adapter 只回答一个问题：**外面的世界现在长什么样。**
+## 调度、存储和兼容
 
-```rust
-pub trait Adapter: Send + Sync {
-    fn id(&self) -> &'static str;
-    fn describe(&self) -> &'static str;
-    fn fetch<'a>(&'a self, ctx: &'a AdapterCtx<'a>, source: &'a SourceSpec)
-        -> BoxFuture<'a, Result<Vec<RawObservation>>>;
-}
-```
+- [scheduler.rs](../crates/core/src/scheduler.rs) 按北京时间计算触发时间。定时计划支持按星期选择，桌面端和守护进程使用数据库旁的系统文件锁协调运行。SQLite 按日期记录每个目标 Bot 的执行尝试，繁忙目标在有效触发窗口内重试。进程中断后，未开始的目标可以继续，可能已产生副作用的任务标为中断。桌面端关闭窗口后继续后台调度，命令行部署可运行 `faro daemon`。
+- 配置了期望运行周期的 Bot 逾期后会出现在「待关注」，守护进程也会记录状态变化。
+- [db.rs](../crates/core/src/db.rs) 使用 SQLite 保存 Bot、定时计划、观察、判定结果与运行记录。运行记录按每个 Bot 的保留设置清理，相关输出随运行记录保存。
+- 高级用法可通过 `bot-findings` adapter 读取其他 Bot 已保存的结论，或使用判定、投递和模型裁决。普通脚本和 AI 任务沿用简化的创建与结果查看流程。
+- HTTP 请求按全局配置限制内网访问。使用出口代理解析域名时，只有代理已配置为阻止私网目标，才应启用「代理限制私网目标」，命令行部署可用 `FARO_PROXY_FILTERS_DESTINATIONS=true`。
+- 预置数据源和内置提示词在 [config](../config) 中维护。工作目录、数据库和报告的路径可通过 `FARO_DATA_DIR` 等运行配置指定。
 
-**它不许做的事**：判定、通知、写 findings。违反这条，回放就失效了。
+## 验证方式
 
-现有四个：
-
-| adapter | 干什么 | 状态 |
-|---|---|---|
-| `http-probe` | 探测 URL 状态码与延迟 | ✅ 已实现 |
-| `cli` | 执行 Tool 注册表里的 CLI | ✅ 已实现 |
-| `agent` | 交给 Agent 运行时 | ✅ 已实现 |
-| `test` | 内置自检源 | ✅ 已实现 |
-| `legacy` | 桥接旧 pipeline | ⚠️ 临时，待删除 |
-
-### 跨 adapter 的一条约定
-
-任何"被观察的东西失败了"的观察，payload 里必须有一个数值 `failed` 字段（0 或 1）。
-
-这不是随手定的：`judge` 在 Bot 未配置任何谓词时会自动套用一条默认规则 `failed > 0 → High`。没有它，一个什么都没配的 Bot 会在工具报错时返回"ok"——正是这套系统存在要消灭的那种静默成功。
-
----
-
-## 四、Agent 在哪里
-
-Agent **不是**一个平行物种，是四个 adapter 里的一个。但有三种完全不同的用法，必须区分：
-
-### 用法 1：Agent 当数据源（`agent` adapter）
-Bot 要"调研某件事"，agent 去搜、去读、去总结，结果作为一条 observation 落库。
-**它的输出仍然要被 judge 判定**——agent 不能绕过流水线。
-
-### 用法 2：Agent 当升级器（`judge.escalate_below`）
-规则判不了的条目（置信度低于阈值）交给 agent 裁决。
-**这是核心机制，但尚未落地**（`escalate_below` 字段已存在，逻辑在 P5）。
-落地后，agent 的裁决要写回缓存，第二次同签名直接命中规则——见 `09` 文档的规则沉淀。
-
-### 用法 3：整个 Bot 就是一次 agent 任务
-`agent_task` 类型的旧 Bot，迁移后就是 `sources = [{ adapter: "agent" }]`。它和用法 1 在结构上完全一样，区别只在判定规则是否为空。
-
-**一句话**：Agent 在 Faro 里的地位是**一个可被调用的能力**，不是决策者。它的输出永远只是 observation，必须过 judge。
-
----
-
-## 五、Tool / MCP / Skill 的调用路径
-
-这三个东西经常被混为一谈，架构上它们的归宿完全不同：
-
-```
-┌──────────────┬─────────────────────────────────────────────┐
-│              │  谁在调用                                    │
-├──────────────┼─────────────────────────────────────────────┤
-│ 内置 Adapter  │  不用 Tool。直接编译进二进制，自己实现协议       │
-│              │  （阿里云 CDN、NVD、RSS 探针…）                │
-├──────────────┼─────────────────────────────────────────────┤
-│ CLI Tool     │  deterministic 路径：cli adapter 直接 exec    │
-│              │  reasoning 路径：传给 agent，由它自主决定调不调  │
-├──────────────┼─────────────────────────────────────────────┤
-│ MCP Server   │  只走 reasoning 路径。MCP 是给 LLM 用的协议，  │
-│              │  确定性路径不需要它                            │
-├──────────────┼─────────────────────────────────────────────┤
-│ Skill 目录    │  只走 reasoning 路径。SKILL.md 是给 agent 的   │
-│              │  说明书，确定性代码读不懂                      │
-└──────────────┴─────────────────────────────────────────────┘
-```
-
-### 完整调用链
-
-**确定性路径（CLI）**
-```
-Bot.sources[{adapter:"cli", params:{steps:[{tool_id:"gh"}]}}]
-  → CliAdapter.fetch()
-    → db.resolve_bot_tools(bot.config.tool_ids)   取工具定义
-    → tools::invoke_tool()                        统一执行入口
-        ├─ 检查 allow_exec（未授权 → blocked，不是跳过）
-        ├─ env_clear() + 白名单注入（LLM_API_KEY 不会泄漏）
-        ├─ tokio::process::Command + 超时强杀
-        └─ 截断输出、解析 JSON
-    → RawObservation { payload: {status, stdout, failed} }
-  → 落库 observations
-```
-
-**推理路径（MCP / Skill）**
-```
-Bot.sources[{adapter:"agent", params:{instruction, tool_ids}}]
-  → AgentAdapter.fetch()
-    → db.resolve_bot_tools()  → 过滤 enabled && allow_exec
-    → 组装 manifest（名称/类型/描述，不含密钥）
-    → 写 JSON 到子进程 stdin：
-       { instruction, tools: manifest, allowed_tool_ids, max_turns, cwd }
-    → python3 config/agent_bridge.py
-        ├─ 优先 claude_agent_sdk（进程内，无 CLI 冷启动）
-        └─ 降级 claude -p（CLI fork）
-    → 逐行读 JSON：{"type":"text"|"error"}
-    → RawObservation { payload: {text, error, failed} }
-  → 落库 observations
-```
-
-**关键安全点**：adapter 只把**它被授权的那部分**工具传给 agent。agent 无法调出 Bot 没绑定的能力，也无法绕过 `allow_exec`。
-
----
-
-## 六、Bot 之间怎么通信（黑板模型）
-
-这是之前没讲清楚的部分，也是最容易做错的地方。
-
-### 核心决策：**通过库通信，不通过调用通信**
-
-错误做法是让 Bot A 直接调用 Bot B 的函数/RPC。一旦这么做，会立刻得到三个问题：隐式依赖图、环形死锁、以及**无法回放**（A 的结果变了，B 的历史结论就不可复现）。
-
-正确做法是**黑板（blackboard）**：
-
-```
-         ┌─────────────────────────────────────┐
-         │         observations / findings      │   ← 共享黑板
-         └─────────────────────────────────────┘
-            ▲        ▲         ▲        │
-            │写      │写        │写       │读
-         ┌──┴──┐  ┌──┴──┐   ┌──┴──┐  ┌──▼──┐
-         │Bot A│  │Bot B│   │Bot C│  │Bot D│
-         └─────┘  └─────┘   └─────┘  └─────┘
-```
-
-**Bot 之间零直接调用。** 一个 Bot 的产出写进 findings 表，另一个 Bot 读它。
-
-### 四种通信模式
-
-| 模式 | 机制 | 适合 | 状态 |
-|---|---|---|---|
-| **共享主题** | 两个 Bot 的 adapter 探同一个 target，findings 按 `subject` 合并 | 多角度观察同一对象 | ⚠️ 部分（findings 有 subject，但没有跨 bot 合并视图） |
-| **事件触发** | A 产出符合条件的新 finding → 触发 B | 流水线 | ❌ 未实现 |
-| **数据引用** | B 运行时读 A 的近期 findings 当输入 | B 需要 A 的结论 | ❌ 未实现 |
-| **心跳聚合** | 所有 Bot 的健康状态汇总成"系统是否正常" | 运维总览 | ❌ 未实现 |
-
-**目前只实现了"共享主题"的底层**（`findings.subject` + `fingerprint`），其余三种是 P2/P3 的事。
-
-### 为什么通过库通信能解决那三个问题
-
-- **隐式依赖 → 显式依赖**：B 的 source 里声明 `from_bot: "A"`，依赖写在配置里，画得出图。
-- **死锁 → 无死锁**：没有循环等待，只有 DAG + 事件队列。即使 A↔B 互相依赖，也是各自读对方的历史快照，不会卡住。
-- **不可回放 → 可回放**：B 的输入是**当时的** findings 快照。要重跑 B 的判定，读那时的 findings 即可，不需要 A 重新跑一遍。
-
-### 与 subagent 的本质区别
-
-| | subagent（agent 产品） | Faro 黑板 |
-|---|---|---|
-| 调用方式 | 同步调用，等结果 | 异步，各写各的 |
-| 中间状态 | 在上下文里 | 在数据库里 |
-| 可回放 | 否 | 是 |
-| 失败传播 | 编排器要处理 | 各自独立，互不影响 |
-
-**这是 Faro 和 agent 框架在架构上的分水岭。** 不是"我们也有多 agent"，而是"我们的 agent 之间不互相调用"。
-
----
-
-## 七、数据落库
-
-| 表 | 何时写 | 谁读 | 保留 |
-|---|---|---|---|
-| `observations` | observe 阶段，**判定之前** | judge（含回放） | 7 天，自动清理 |
-| `findings` | judge 阶段 | notify、收件箱 | 永久 |
-| `finding_deliveries` | notify 阶段 | 去重判断 | 永久 |
-| `bot_runs` | 运行结束 | 历史视图 | 可配上限 |
-
-`observations` 是**回放能力的物理载体**。judge 是只读它的纯函数，所以同一份数据可以拿不同规则反复重算。
-
----
-
-## 八、运行语义
-
-```
-tick
- └─ 对每个到期的 Bot：
-     1. observe   —— 逐 source 独立执行，失败只记不改判
-                     （一个源挂了不拖累其他源）
-     2. judge     —— 纯函数，读 observations，写 findings
-     3. notify    —— 按 fingerprint 去重后发送，写 deliveries
-     4. 清理      —— observations 超过 7 天的删掉
-```
-
-- **状态语义**：`failed` 表示"Bot 没能观察到"，**不是**"观察到了坏消息"。探到一个 500 应该是 `ok` + 一条 High finding。
-- **幂等**：同一时间窗重跑，observations 会多写一份，但 findings 按 id upsert，通知按 fingerprint 去重。
-- **退避**：❌ 未实现。某源连续失败目前仍会每次重试。
-- **补跑**：❌ 未实现。进程停止期间的空档不会自动补齐。
-
----
-
-## 九、当前实现的边界（诚实清单）
-
-**已落地并测试通过**（33 项测试全绿）：
-
-- 统一 Bot 模型，`bot_type` 分发已删除
-- observe / judge / notify 三段分离，observations 先落库
-- `judge` 是纯函数（有测试验证"同输入必同输出"）
-- **`require_windows`**：连续 N 窗口全部满足才报，单点尖峰被抑制
-- **`baseline`**：`previous_run` / `same_time_last_week`，谓词变成相对变化
-- **条目级升级**：规则判不了的条目交给模型，攒批 ≤20
-- **裁决缓存**：同签名第二次不再调模型（实测：调用次数 1 → 1）
-- **推翻降级**：人工推翻 2 次后该裁决不再被信任
-- **自动固化**：times_seen ≥3、零推翻、≥7 天 → 提升为硬规则
-- **心跳**：超过期望周期 + 宽限未跑，产出 Health finding
-- **退避**：源连续失败按 `周期 × 2^n` 退避，上限 1 小时
-- **黑板通信**：`bot-findings` adapter 读上游 Bot 的 findings
-- **事件触发**：上游产出达标 finding 时触发下游
-- **按内容去重**：fingerprint 相同不重发，变化必发
-- **通知记账修正**：未真正发送的渠道不再标为已送达
-- 5 个 adapter：`http-probe` / `cli` / `agent` / `bot-findings` / `test`
-- GUI 三段式配置（数据源 / 判定规则 / 投递）+ 收件箱视图
-
-**需要真实凭证才能验证**：
-- `agent` adapter（本机需 claude-agent-sdk 或 claude CLI）
-- `LlmEscalator`（需 OpenAI 兼容端点与 key）
-
-**已知缺口**：
-- `vuln_radar` / `rss_digest` / `ai_brief` 仍走 `legacy` 桥，collector 未 port 成 adapter
-- `corroboration`（跨源印证）字段存在但未参与判定
-- `throttle_per_hour` 只存储未执行
-- 补跑：进程停机期间的空档不会自动补齐（`is_overdue` 已提供判断，调度器未接）
-- 观测使用真实时钟，回放需要注入可控时钟才能精确重演
-
-**未实现**：
-- 阿里云 / 腾讯云 / Cloudflare 连接器（CDN 场景的 P5）
-- 回放试算界面
-- Action（权重调整）
-
----
-
-## 十、这轮改动的代价
-
-新增：`runtime.rs`（~780 行）、`adapters/`（~560 行）、`escalation.rs`（~330 行）。
-删除：`bots/mod.rs` 里按 `bot_type` 分发的 `match`。
-GUI：`renderRightInspector` 整体重写为四段式，`collectConnectorsConfig` 拆成 `collectSpec` + 通知配置。
-
-**旧 bot 现在怎么跑**：`vuln_radar` / `rss_digest` / `ai_brief` 通过 `legacy` adapter 走原 pipeline，行为不变。`http_monitor` / `cli_task` / `agent_task` 已真正走新路径。
-
-**验证方式**：33 项单元/集成测试 + CLI 端到端实跑（含两次运行验证去重、通知禁用验证不误记账）+ `dist` 产物逐项比对。
-
----
-
-## 十一、下一步优先级
-
-1. **collector → adapter 移植**（数天）：删掉 `legacy` 桥，`vuln_radar` 才会真正享受到升级与回放。
-2. **`corroboration` 实现**（半天）：字段已在，接上就能用"两源印证"提高置信度。
-3. **CDN 连接器**（数天）：`08` 文档 P5，需真实凭证。
-4. **回放试算界面**（数天）：`observations` 已支持，缺的是交互。
+- `cargo test --workspace` 覆盖运行、调度、记录读取和模型选择。脚本回归用例校验定时执行产生的失败状态、退出码和保存日志。
+- `npm --prefix apps/gui run build` 校验桌面前端。
+- 桌面验收按[产品方向中的两个场景](product-direction.md#验收场景)从创建走到查看。核对历史追问上下文时，可使用隔离数据库和测试 CLI，确认发出的请求对应选中的记录。

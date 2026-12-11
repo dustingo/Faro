@@ -347,12 +347,9 @@ impl Default for CliTaskParams {
 #[serde(default)]
 pub struct AgentTaskParams {
     pub instruction: String,
-    /// Interpreter used to launch the SDK bridge script (`python3`, `node`, ...).
     pub bridge_command: String,
-    /// Path to the bridge script; empty falls back to the bundled `agent_bridge.py`.
     pub bridge_script: String,
     pub timeout_seconds: u64,
-    /// Max agent turns before the run is cut off.
     pub max_turns: u32,
     /// Tools the agent is allowed to call. Empty = all Tools bound to this Bot.
     pub allowed_tool_ids: Vec<String>,
@@ -362,10 +359,10 @@ impl Default for AgentTaskParams {
     fn default() -> Self {
         Self {
             instruction: String::new(),
-            bridge_command: "python3".to_string(),
+            bridge_command: String::new(),
             bridge_script: String::new(),
-            timeout_seconds: 300,
-            max_turns: 8,
+            timeout_seconds: 0,
+            max_turns: 0,
             allowed_tool_ids: Vec::new(),
         }
     }
@@ -449,6 +446,20 @@ pub struct BotConfig {
     pub llm_api_key: String,
     pub llm_model: String,
     pub llm_timeout_seconds: u64,
+    /// 引用系统设置里的一条模型连接。留空表示跟随系统默认连接。
+    /// `llm_base_url` / `llm_model` / `llm_api_key` 保留只为兼容旧数据，
+    /// 新界面不再写入它们。
+    pub model_connection_id: String,
+    /// 引用系统设置里的一套提示词；留空跟随该类型的默认提示词。
+    pub prompt_profile_id: String,
+    /// 兼容之前保存的全局运行时引用。
+    pub agent_runtime_id: String,
+    /// Bot 直接保存的本机 CLI 和模型。缺省时沿用全局运行时。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_runtime: Option<crate::config::ResolvedAgentRuntime>,
+    /// Older Agent Bots can still read their pre-existing shared runtime.
+    pub inherit_agent_runtime: bool,
+    /// 旧字段：仅用于读取老数据。新界面不再写入，改由 `prompt_profile_id` 决定。
     pub prompt_override: String,
 
     pub notify_enabled: bool,
@@ -457,6 +468,45 @@ pub struct BotConfig {
     pub webhook_dingtalk: String,
     pub webhook_wecom: String,
     pub webhook_generic: String,
+
+    /// Agent 跨次记忆：注入上次记忆基线并维护滚动摘要。
+    #[serde(default = "default_true")]
+    pub memory_enabled: bool,
+    /// 当 Agent 判断本次无新增变化时，静默跳过外部通知推送。
+    #[serde(default = "default_true")]
+    pub quiet_when_unchanged: bool,
+    /// 可选的上游联动触发规则：上游 Bot 跑完且满足条件时自动触发本 Bot。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chain_trigger: Option<ChainTrigger>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ChainTrigger {
+    pub enabled: bool,
+    pub upstream_bot_id: String,
+    /// "on_attention" | "on_findings" | "on_failure" | "always"
+    pub when: String,
+}
+
+impl Default for ChainTrigger {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            upstream_bot_id: String::new(),
+            when: "on_attention".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct BotMemoryRecord {
+    pub bot_id: String,
+    pub summary_md: String,
+    pub incidents_json: String,
+    pub last_delta: String,
+    pub last_run_id: Option<i64>,
+    pub updated_at: String,
 }
 
 impl Default for BotConfig {
@@ -475,6 +525,11 @@ impl Default for BotConfig {
             llm_api_key: String::new(),
             llm_model: "deepseek-chat".to_string(),
             llm_timeout_seconds: 45,
+            model_connection_id: String::new(),
+            prompt_profile_id: String::new(),
+            agent_runtime_id: String::new(),
+            agent_runtime: None,
+            inherit_agent_runtime: true,
             prompt_override: String::new(),
 
             notify_enabled: false,
@@ -483,6 +538,9 @@ impl Default for BotConfig {
             webhook_dingtalk: String::new(),
             webhook_wecom: String::new(),
             webhook_generic: String::new(),
+            memory_enabled: true,
+            quiet_when_unchanged: true,
+            chain_trigger: None,
         }
     }
 }
@@ -597,6 +655,14 @@ pub struct BotRunRecord {
     pub digest: Option<DailyDigest>,
     pub deliveries: Vec<DeliveryResult>,
     pub error: Option<String>,
+    #[serde(default)]
+    pub parent_run_id: Option<i64>,
+    #[serde(default)]
+    pub parent_bot_id: Option<String>,
+    #[serde(default)]
+    pub root_run_id: Option<i64>,
+    #[serde(default)]
+    pub chain_depth: u8,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

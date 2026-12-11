@@ -230,6 +230,10 @@ pub async fn run(
         digest: None,
         deliveries,
         error: err_msg,
+        parent_run_id: None,
+        parent_bot_id: None,
+        root_run_id: None,
+        chain_depth: 0,
     })
 }
 

@@ -16,6 +16,8 @@ use crate::config::AppSettings;
 use crate::db::Database;
 use crate::http::HttpClient;
 use crate::models::{RawObservation, SourceSpec};
+use crate::pipeline::ProgressCallback;
+use crate::scheduler::CancelToken;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -28,6 +30,9 @@ pub struct AdapterCtx<'a> {
     pub http: &'a HttpClient,
     pub db: &'a Database,
     pub now: DateTime<FixedOffset>,
+    pub progress: Option<ProgressCallback>,
+    pub cancel: Option<CancelToken>,
+    pub chain_context: Option<&'a crate::memory::ChainTriggerContext>,
 }
 
 pub trait Adapter: Send + Sync {

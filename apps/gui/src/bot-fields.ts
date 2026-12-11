@@ -1,4 +1,5 @@
 import type { CliTaskStep, SourceRecord, ToolRecord } from "./api";
+import { t } from "./i18n";
 
 export function esc(raw: string | null | undefined): string {
   return (raw ?? "")
@@ -11,7 +12,7 @@ export function esc(raw: string | null | undefined): string {
 type Field = {
   key: string;
   label: string;
-  type?: "lines" | "text" | "textarea" | "password" | "checkbox" | "number";
+  type?: "lines" | "arguments" | "text" | "textarea" | "password" | "checkbox" | "number";
   fallback?: string | number | boolean;
   min?: number;
   max?: number;
@@ -48,10 +49,6 @@ const fieldsBySource: Record<string, Field[]> = {
   ],
   agent: [
     { key: "instruction", label: "Agent 任务指令", type: "textarea" },
-    { key: "timeout_seconds", label: "执行超时秒数", type: "number", min: 10, max: 1800, fallback: 300 },
-    { key: "max_turns", label: "最大轮数", type: "number", min: 1, fallback: 8 },
-    { key: "bridge_command", label: "桥接解释器", fallback: "python3" },
-    { key: "bridge_script", label: "桥接脚本路径（可选）" },
     { key: "allowed_tool_ids", label: "允许使用的已绑定工具 ID（每行一个）", type: "lines" },
   ],
 };
@@ -90,7 +87,7 @@ function clampNumber(field: Field, value: number): number {
 
 function fieldMarkup(field: Field, id: string, params: Record<string, unknown>): string {
   const raw = params[field.key] ?? field.fallback;
-  const name = esc(field.label);
+  const name = esc(t(field.label));
   const attributes = `id="${id}" data-param="${field.key}" data-format="${field.type ?? "text"}"`;
   if (field.type === "checkbox") {
     return `<label class="check-inline"><input type="checkbox" ${attributes} ${raw ? "checked" : ""}><span>${name}</span></label>`;
@@ -111,6 +108,13 @@ export function renderSourceFields(
   sources: SourceRecord[],
   tools: ToolRecord[],
 ): string | null {
+  if (kind === "cli" && typeof params.script_command === "string") {
+    const scriptFields: Field[] = [
+      { key: "script_command", label: "命令或可执行脚本" },
+      { key: "script_args", label: "参数（可选，每行一个）", type: "arguments" },
+    ];
+    return scriptFields.map((field) => fieldMarkup(field, `param-${index}-${field.key}`, params)).join("");
+  }
   const fields = fieldsBySource[kind];
   if (!fields || (kind === "http-probe" && Array.isArray(params.targets))) return null;
   const controls = fields
@@ -129,6 +133,13 @@ export function renderSourceFields(
       </div>`;
     }).join("");
     return `<div class="check-list">${choices}</div>${controls}`;
+  }
+  if (kind === "agent") {
+    const [instruction, ...advanced] = fields;
+    return fieldMarkup(instruction, `param-${index}-instruction`, params) +
+      `<details class="task-details"><summary>${t("执行选项")}</summary>${advanced.map((field) =>
+        fieldMarkup(field, `param-${index}-${field.key}`, coerceParams(kind, params))
+      ).join("")}</details>`;
   }
   if (kind !== "cli") return controls;
 
@@ -202,6 +213,9 @@ export function collectSourceFields(
         params[key] = spec ? clampNumber(spec, n) : n;
         break;
       }
+      case "arguments":
+        params[key] = field.value ? field.value.split(/\r?\n/) : [];
+        break;
       case "lines":
         params[key] = field.value.split(/\r?\n/).map((value) => value.trim()).filter(Boolean);
         break;

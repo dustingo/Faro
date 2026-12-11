@@ -1,5 +1,7 @@
 use crate::bots::{build_http_client, effective_settings_for_bot, sha256_hex};
-use crate::config::{beijing_now, beijing_today_str, format_beijing_sec, AppSettings, RuntimePaths};
+use crate::config::{
+    beijing_now, beijing_today_str, format_beijing_sec, AppSettings, RuntimePaths,
+};
 use crate::db::Database;
 use crate::models::{BotRecord, BotRunOutput, BotRunRecord};
 use crate::notifiers::deliver_markdown_for_bot;
@@ -48,21 +50,17 @@ pub async fn run(
     let mut status = "ok";
     let mut err_msg: Option<String> = None;
 
-    let body_md = if settings.llm_enabled && !settings.llm_api_key.trim().is_empty() {
-        let system_prompt = if bot.config.prompt_override.trim().is_empty() {
-            "你是一个精准的自动化简报助手，请根据任务说明与参考材料输出条理清晰的中文 Markdown 报告。"
-        } else {
-            bot.config.prompt_override.as_str()
-        };
+    let body_md = if settings.agent_runtime.is_some()
+        || (settings.llm_enabled && !settings.llm_api_key.trim().is_empty())
+    {
+        let resolved_prompt =
+            crate::bots::resolve_prompt(global, bot, crate::config::PURPOSE_BRIEF);
+        let system_prompt = resolved_prompt
+            .as_deref()
+            .unwrap_or(crate::config::DEFAULT_BRIEF_PROMPT_MD);
         let context_text = serde_json::to_string_pretty(&fetched_refs).unwrap_or_default();
-        let user_msg = format!(
-            "日期：{digest_date}\n任务说明：{instruction}\n\n参考资料：\n{context_text}"
-        );
-        let endpoint = format!(
-            "{}/chat/completions",
-            settings.llm_base_url.trim_end_matches('/')
-        );
-        let auth = format!("Bearer {}", settings.llm_api_key.trim());
+        let user_msg =
+            format!("日期：{digest_date}\n任务说明：{instruction}\n\n参考资料：\n{context_text}");
         let payload = json!({
             "model": settings.llm_model,
             "temperature": 0.2,
@@ -71,15 +69,7 @@ pub async fn run(
                 { "role": "user", "content": user_msg }
             ]
         });
-        match http
-            .post_json(
-                &endpoint,
-                &payload,
-                &[("Authorization", auth.as_str())],
-                Some(settings.llm_timeout_seconds),
-            )
-            .await
-        {
+        match crate::summarizer::chat_completion(&settings, &http, &payload).await {
             Ok(resp) => resp
                 .pointer("/choices/0/message/content")
                 .and_then(|v| v.as_str())
@@ -93,7 +83,7 @@ pub async fn run(
         }
     } else {
         format!(
-            "> 当前未开启 LLM API Key，以下为简报任务与参考网页抓取预览。\n\n## 任务说明\n\n{instruction}\n\n## 参考资料抓取 ({} 条)\n\n{}",
+            "> 当前未配置本机 CLI 或可用的模型连接，以下为简报任务与参考网页抓取预览。\n\n## 任务说明\n\n{instruction}\n\n## 参考资料抓取 ({} 条)\n\n{}",
             fetched_refs.len(),
             fetched_refs
                 .iter()
@@ -180,6 +170,10 @@ pub async fn run(
         digest: None,
         deliveries,
         error: err_msg,
+        parent_run_id: None,
+        parent_bot_id: None,
+        root_run_id: None,
+        chain_depth: 0,
     })
 }
 

@@ -1117,6 +1117,22 @@ async fn cli_tool_times_out_and_truncates() {
     let inv = invoke_tool(&slow, &[], &run_dir, Some(1), false, 1000).await;
     assert_eq!(inv.status, "timeout");
 
+    #[cfg(unix)]
+    {
+        let wrapper = ToolRecord {
+            command: "/bin/sh".into(),
+            args_template: vec![
+                "-c".into(),
+                "/bin/sh -c '/bin/sleep 1.4; echo done > late-write' & wait".into(),
+            ],
+            ..slow.clone()
+        };
+        let inv = invoke_tool(&wrapper, &[], &run_dir, Some(1), false, 1000).await;
+        assert_eq!(inv.status, "timeout");
+        tokio::time::sleep(std::time::Duration::from_millis(550)).await;
+        assert!(!run_dir.join("late-write").exists());
+    }
+
     let long = ToolRecord {
         id: "long".into(),
         name: "Long".into(),
@@ -2338,4 +2354,811 @@ esac
     assert_eq!(report["text"], "stub report");
     assert!(report["error"].is_null());
     let _ = std::fs::remove_dir_all(dir);
+}
+
+// ---- Agent 运行时权限与提示词 ------------------------------------------------
+
+/// 回归：曾经把 Faro 的 Tool ID 直接当 allowed_tools 传给运行时，运行时一个都
+/// 不认，于是 agent 起来之后连 WebFetch 都被权限系统拦掉 —— 任务跑完只得到一句
+/// 「所有网络访问手段均被权限系统拦截」。
+#[test]
+fn agent_allowlist_maps_tool_kind_to_runtime_tool_names() {
+    let bare = faro_core::bots::agent_task::claude_tool_allowlist(&[]).0;
+    assert!(bare.contains(&"WebSearch".to_string()));
+    assert!(bare.contains(&"WebFetch".to_string()));
+    assert!(
+        !bare.contains(&"Bash".to_string()),
+        "没有绑定 CLI 工具时不该给出 Bash"
+    );
+
+    let cli_tool = ToolRecord { kind: "cli".into(), id: "gh".into(), name: "gh".into(), allow_exec: true, ..ToolRecord::default() };
+    let with_cli = faro_core::bots::agent_task::claude_tool_allowlist(&[cli_tool]).0;
+    assert!(with_cli.contains(&"Bash".to_string()));
+    assert!(!with_cli.contains(&"gh".to_string()), "Tool ID 不是运行时认识的工具名");
+}
+
+/// 桥接收到的必须是「运行时工具名 + 系统提示词」，而不是 Tool ID 和一句硬编码的
+/// Markdown 要求。
+#[tokio::test]
+async fn agent_bridge_gets_system_prompt_and_runtime_tool_names() {
+    let dir = temp_dir("agent_bridge_wire");
+    let paths = RuntimePaths::from_data_dir(&dir);
+    let db = Database::open(&paths.db_path).unwrap();
+    let now = "2026-12-08T09:00:00+08:00";
+    let bridge = dir.join("stub-bridge.sh");
+    std::fs::write(
+        &bridge,
+        r#"request=$(cat)
+case "$request" in *WebFetch*) ;; *) exit 2 ;; esac
+case "$request" in *Bash*) ;; *) exit 3 ;; esac
+case "$request" in *交付格式*) ;; *) exit 4 ;; esac
+printf '%s\n' '{"type":"text","text":"ok"}'
+"#,
+    )
+    .unwrap();
+    db.upsert_tool(
+        &ToolRecord {
+            id: "gh".into(),
+            name: "gh".into(),
+            kind: "cli".into(),
+            command: "/bin/echo".into(),
+            allow_exec: true,
+            ..ToolRecord::default()
+        },
+        now,
+    )
+    .unwrap();
+    let cfg = BotConfig {
+        params: json!({
+            "instruction": "查一下今天的开源安全动态",
+            "bridge_command": "/bin/sh",
+            "bridge_script": bridge,
+        }),
+        tool_ids: vec!["gh".into()],
+        ..BotConfig::default()
+    };
+    db.upsert_bot("agent_wire", "Agent Wire", "", "agent_task", true, &cfg, now)
+        .unwrap();
+    let run = run_bot(&db, &paths, "agent_wire", &BotRunOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(run.status, "ok", "stub 桥接退出码说明请求里缺了东西: {:?}", run.error);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+// ---- 模型连接 ---------------------------------------------------------------
+
+fn conn(id: &str, provider: &str, base_url: &str, model: &str) -> faro_core::config::ModelConnection {
+    faro_core::config::ModelConnection {
+        id: id.into(),
+        name: id.into(),
+        provider: provider.into(),
+        base_url: base_url.into(),
+        api_key: format!("key-{id}"),
+        model: model.into(),
+    }
+}
+
+#[test]
+fn model_connection_resolves_bot_then_default_then_first() {
+    let dir = temp_dir("model_conn");
+    let paths = RuntimePaths::from_data_dir(&dir);
+    let db = Database::open(&paths.db_path).unwrap();
+    let now = "2026-12-08T09:00:00+08:00";
+
+    let settings = AppSettings {
+        model_connections: vec![
+            conn("conn_claude", "anthropic", "https://api.anthropic.com", "claude-sonnet-4-5"),
+            conn("conn_ds", "openai", "https://api.deepseek.com/v1", "deepseek-chat"),
+        ],
+        default_connection_id: "conn_claude".into(),
+        ..AppSettings::default()
+    };
+
+    let follow_default = db.upsert_bot("b1", "B1", "", "agent_task", true, &BotConfig::default(), now).unwrap();
+    let eff = faro_core::bots::effective_settings_for_bot(&settings, &follow_default);
+    assert_eq!(eff.llm_model, "claude-sonnet-4-5");
+    assert_eq!(eff.model_provider, "anthropic");
+    assert!(eff.llm_enabled, "选了连接就等于开了模型，不该再要求用户点一次开关");
+
+    let pinned = db
+        .upsert_bot(
+            "b2",
+            "B2",
+            "",
+            "ai_brief",
+            true,
+            &BotConfig { model_connection_id: "conn_ds".into(), ..BotConfig::default() },
+            now,
+        )
+        .unwrap();
+    let eff = faro_core::bots::effective_settings_for_bot(&settings, &pinned);
+    assert_eq!(eff.model_provider, "openai");
+    assert_eq!(eff.llm_model, "deepseek-chat");
+    assert_eq!(eff.llm_base_url, "https://api.deepseek.com/v1");
+    assert_eq!(eff.llm_api_key, "key-conn_ds");
+
+    // 默认连接被删掉（悬空 id）时回落到表里第一条，而不是干脆没有凭据。
+    let dangling = AppSettings { default_connection_id: "gone".into(), ..settings.clone() };
+    let eff = faro_core::bots::effective_settings_for_bot(&dangling, &follow_default);
+    assert_eq!(eff.model_provider, "anthropic");
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Agent 运行时只认 Anthropic 凭据。选错 provider 时必须当场说清楚，而不是拿着
+/// 一个 OpenAI 兼容的 key 去连 Anthropic 然后以超时收场。
+#[tokio::test]
+async fn agent_bot_refuses_non_anthropic_connection() {
+    let dir = temp_dir("agent_provider");
+    let paths = RuntimePaths::from_data_dir(&dir);
+    let db = Database::open(&paths.db_path).unwrap();
+    let now = "2026-12-08T09:00:00+08:00";
+
+    db.save_settings(
+        &AppSettings {
+            model_connections: vec![conn("conn_ds", "openai", "https://api.deepseek.com/v1", "deepseek-chat")],
+            default_connection_id: "conn_ds".into(),
+            ..AppSettings::default()
+        },
+        now,
+    )
+    .unwrap();
+
+    let cfg = BotConfig {
+        params: json!({ "instruction": "随便查点什么" }),
+        ..BotConfig::default()
+    };
+    db.upsert_bot("agent_ds", "Agent DS", "", "agent_task", true, &cfg, now)
+        .unwrap();
+    let run = run_bot(&db, &paths, "agent_ds", &BotRunOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(run.status, "failed");
+    let err = run.error.unwrap_or_default();
+    assert!(err.contains("Anthropic"), "错误文案要指出该换哪种连接: {err}");
+    assert!(err.contains("openai"), "错误文案要指出当前用的是哪种: {err}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// 验证原生 Rust 执行路径无需 Python 即可直接启动 CLI 并提取会话。
+#[cfg(unix)]
+#[tokio::test]
+async fn native_agent_bot_runs_cli_directly_without_python() {
+    use faro_core::config::ResolvedAgentRuntime;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp_dir("native_agent_bot");
+    let paths = RuntimePaths::from_data_dir(&dir);
+    let db = Database::open(&paths.db_path).unwrap();
+    let now = "2026-12-11T10:00:00+08:00";
+
+    let stub = dir.join("claude");
+    std::fs::write(
+        &stub,
+        r#"#!/bin/sh
+printf '%s\n' '{"type":"system","subtype":"init","session_id":"s-native-1","model":"sonnet"}'
+printf '%s\n' '{"type":"result","session_id":"s-native-1","result":"native ok"}'
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let cfg = BotConfig {
+        agent_runtime: Some(ResolvedAgentRuntime {
+            cli_id: "claude".into(),
+            command: stub.to_string_lossy().into_owned(),
+            model: "sonnet".into(),
+        }),
+        params: json!({ "instruction": "跑一次原生 CLI", "timeout_seconds": 1 }),
+        ..BotConfig::default()
+    };
+    db.upsert_bot("native_bot", "Native Bot", "", "agent_task", true, &cfg, now)
+        .unwrap();
+    let run = run_bot(&db, &paths, "native_bot", &BotRunOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(run.status, "ok", "{:?}", run.error);
+    let report = &run.output.payload["observations"][0]["payload"];
+    assert_eq!(report["text"], "native ok");
+    let sess = faro_core::agent_cli::extract_run_session(&run).unwrap();
+    assert_eq!(sess.session_id, "s-native-1");
+
+    std::fs::write(&stub, "#!/bin/sh\nprintf 'test error\n' >&2\nexit 23\n").unwrap();
+    let failed = run_bot(&db, &paths, "native_bot", &BotRunOptions::default()).await.unwrap();
+    assert_eq!(failed.status, "failed");
+    assert!(failed.error.unwrap().contains("test error"));
+    assert_eq!(db.get_bot_run("native_bot", failed.id).unwrap().unwrap().status, "failed");
+
+    std::fs::write(&stub, "#!/bin/sh\n/bin/sleep 10\n").unwrap();
+    let timed_out = tokio::time::timeout(
+        std::time::Duration::from_secs(4),
+        run_bot(&db, &paths, "native_bot", &BotRunOptions::default()),
+    ).await.unwrap().unwrap();
+    assert_eq!(timed_out.status, "failed");
+    assert!(timed_out.error.unwrap().contains("超时"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+// ---- 提示词 profile ---------------------------------------------------------
+
+#[test]
+fn prompt_profile_resolves_bot_then_purpose_then_legacy() {
+    use faro_core::config::{PromptProfile, PURPOSE_AGENT, PURPOSE_SUMMARY};
+
+    let dir = temp_dir("prompt_profile");
+    let paths = RuntimePaths::from_data_dir(&dir);
+    let db = Database::open(&paths.db_path).unwrap();
+    let now = "2026-12-08T09:00:00+08:00";
+
+    let settings = AppSettings {
+        prompt_profiles: vec![
+            PromptProfile { id: "p_sum".into(), name: "摘要".into(), purpose: PURPOSE_SUMMARY.into(), text: "自定义摘要提示词".into() },
+            PromptProfile { id: "p_agent".into(), name: "Agent".into(), purpose: PURPOSE_AGENT.into(), text: "自定义交付规范".into() },
+        ],
+        ..AppSettings::default()
+    };
+
+    // 没选 profile → 用同用途的那一套
+    let bot = db.upsert_bot("b1", "B1", "", "vuln_radar", true, &BotConfig::default(), now).unwrap();
+    assert_eq!(
+        faro_core::bots::resolve_prompt(&settings, &bot, PURPOSE_SUMMARY).as_deref(),
+        Some("自定义摘要提示词")
+    );
+
+    // Bot 显式选了别的用途的 profile → 以 Bot 的选择为准
+    let pinned = db
+        .upsert_bot(
+            "b2",
+            "B2",
+            "",
+            "vuln_radar",
+            true,
+            &BotConfig { prompt_profile_id: "p_agent".into(), ..BotConfig::default() },
+            now,
+        )
+        .unwrap();
+    assert_eq!(
+        faro_core::bots::resolve_prompt(&settings, &pinned, PURPOSE_SUMMARY).as_deref(),
+        Some("自定义交付规范")
+    );
+
+    // 工作台里没配 → None，调用方回落到内置默认
+    let bare = AppSettings::default();
+    assert!(faro_core::bots::resolve_prompt(&bare, &bot, PURPOSE_SUMMARY).is_none());
+
+    // 老数据的 prompt_override 仍然能用
+    let legacy = db
+        .upsert_bot(
+            "b3",
+            "B3",
+            "",
+            "vuln_radar",
+            true,
+            &BotConfig { prompt_override: "旧提示词".into(), ..BotConfig::default() },
+            now,
+        )
+        .unwrap();
+    assert_eq!(
+        faro_core::bots::resolve_prompt(&bare, &legacy, PURPOSE_SUMMARY).as_deref(),
+        Some("旧提示词")
+    );
+
+    // Agent 交付规范会落到派生设置里，供 adapter 直接取用
+    let eff = faro_core::bots::effective_settings_for_bot(&settings, &bot);
+    assert_eq!(eff.agent_system_prompt, "自定义交付规范");
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// 提示词也上收到全局：首次启动要能看见三套内置的，且删掉之后不会被塞回来。
+#[test]
+fn builtin_prompt_profiles_are_seeded_once() {
+    let dir = temp_dir("prompt_seed");
+    let paths = RuntimePaths::from_data_dir(&dir);
+    let db = Database::open(&paths.db_path).unwrap();
+    ensure_initialized(&db, &paths).unwrap();
+
+    let settings = db.get_settings().unwrap();
+    assert_eq!(settings.prompt_profiles.len(), 3, "三套内置提示词都要摆出来");
+    for purpose in ["summary", "brief", "agent"] {
+        assert!(
+            settings.prompt_profiles.iter().any(|p| p.purpose == purpose && !p.text.trim().is_empty()),
+            "缺少 {purpose} 用途的默认提示词"
+        );
+    }
+
+    // 重复初始化不重复追加。
+    ensure_initialized(&db, &paths).unwrap();
+    assert_eq!(db.get_settings().unwrap().prompt_profiles.len(), 3);
+
+    // 用户删光之后，下次启动不该又冒出来。
+    let mut s = db.get_settings().unwrap();
+    s.prompt_profiles.clear();
+    db.save_settings(&s, "2026-12-08T09:00:00+08:00").unwrap();
+    ensure_initialized(&db, &paths).unwrap();
+    assert!(db.get_settings().unwrap().prompt_profiles.is_empty());
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+// ---- Agent 运行时（本机 CLI + 模型）------------------------------------------
+
+fn agent_runtime(id: &str, cli: &str, model: &str) -> faro_core::config::AgentRuntime {
+    faro_core::config::AgentRuntime {
+        id: id.into(),
+        name: format!("{cli} · {model}"),
+        cli_id: cli.into(),
+        command: format!("/usr/local/bin/{cli}"),
+        model: model.into(),
+    }
+}
+
+#[test]
+fn agent_runtime_resolves_bot_then_default_then_first() {
+    let dir = temp_dir("agent_runtime_resolve");
+    let paths = RuntimePaths::from_data_dir(&dir);
+    let db = Database::open(&paths.db_path).unwrap();
+    let now = "2026-12-09T09:00:00+08:00";
+
+    let settings = AppSettings {
+        agent_runtimes: vec![
+            agent_runtime("rt_claude", "claude", "opus"),
+            agent_runtime("rt_codex", "codex", "gpt-5"),
+        ],
+        default_agent_runtime_id: "rt_codex".into(),
+        ..AppSettings::default()
+    };
+
+    // 没指定就跟随系统默认。
+    let bot = db.upsert_bot("a1", "A1", "", "agent_task", true, &BotConfig::default(), now).unwrap();
+    let eff = faro_core::bots::effective_settings_for_bot(&settings, &bot);
+    let rt = eff.agent_runtime.expect("应当解析出运行时");
+    assert_eq!(rt.cli_id, "codex");
+    assert_eq!(rt.model, "gpt-5");
+    assert_eq!(rt.command, "/usr/local/bin/codex");
+
+    // Bot 自己选的优先。
+    let pinned = db
+        .upsert_bot(
+            "a2",
+            "A2",
+            "",
+            "agent_task",
+            true,
+            &BotConfig { agent_runtime_id: "rt_claude".into(), ..BotConfig::default() },
+            now,
+        )
+        .unwrap();
+    let eff = faro_core::bots::effective_settings_for_bot(&settings, &pinned);
+    assert_eq!(eff.agent_runtime.unwrap().model, "opus");
+
+    // 一条都没配：None，调用方据此提示"去配一个"，而不是拿空命令去 spawn。
+    let eff = faro_core::bots::effective_settings_for_bot(&AppSettings::default(), &bot);
+    assert!(eff.agent_runtime.is_none());
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// 选中的 CLI 和模型必须原样出现在桥接收到的 JSON 里。
+#[tokio::test]
+async fn agent_bridge_receives_selected_cli_and_model() {
+    let dir = temp_dir("agent_runtime_wire");
+    let paths = RuntimePaths::from_data_dir(&dir);
+    let db = Database::open(&paths.db_path).unwrap();
+    let now = "2026-12-09T09:00:00+08:00";
+
+    let bridge = dir.join("stub-bridge.sh");
+    std::fs::write(
+        &bridge,
+        r#"request=$(cat)
+case "$request" in *'"cli_id":"claude"'*) ;; *) exit 2 ;; esac
+case "$request" in *'"model":"opus"'*) ;; *) exit 3 ;; esac
+case "$request" in *'/usr/local/bin/claude'*) ;; *) exit 4 ;; esac
+printf '%s\n' '{"type":"text","text":"ok"}'
+"#,
+    )
+    .unwrap();
+
+    db.save_settings(
+        &AppSettings {
+            agent_runtimes: vec![agent_runtime("rt_codex", "codex", "other-model")],
+            default_agent_runtime_id: "rt_codex".into(),
+            ..AppSettings::default()
+        },
+        now,
+    )
+    .unwrap();
+
+    let cfg = BotConfig {
+        agent_runtime: Some(faro_core::config::ResolvedAgentRuntime {
+            cli_id: "claude".into(),
+            command: "/usr/local/bin/claude".into(),
+            model: "opus".into(),
+        }),
+        params: json!({
+            "instruction": "查点东西",
+            "bridge_command": "/bin/sh",
+            "bridge_script": bridge,
+        }),
+        ..BotConfig::default()
+    };
+    db.upsert_bot("agent_rt", "Agent RT", "", "agent_task", true, &cfg, now)
+        .unwrap();
+    let run = run_bot(&db, &paths, "agent_rt", &BotRunOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(run.status, "ok", "stub 退出码说明请求里缺了字段: {:?}", run.error);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn scheduled_script_keeps_failed_exit_and_saved_logs() {
+    use faro_core::models::{BotSpec, SourceSpec};
+    use faro_core::{run_schedule_now, SchedulerController};
+
+    let dir = temp_dir("script_bot_schedule");
+    let paths = RuntimePaths::from_data_dir(&dir);
+    let db = Database::open(&paths.db_path).unwrap();
+    let now = "2026-12-09T09:00:00+08:00";
+    let spec = BotSpec {
+        sources: vec![SourceSpec {
+            id: "script".into(),
+            adapter: "cli".into(),
+            enabled: true,
+            params: json!({
+                "script_command": "/bin/sh",
+                "script_args": ["-c", "printf 'checking backup\n'; printf 'backup index missing\n' >&2; exit 23"],
+            }),
+            ..SourceSpec::default()
+        }],
+        ..BotSpec::default()
+    };
+    db.upsert_bot_with_spec("backup", "备份检查", "", "cli_task", true, &BotConfig::default(), Some(&spec), now).unwrap();
+    db.upsert_schedule("backup_daily", "备份检查", true, 9, 0, &[1, 2, 3, 4, 5, 6, 7], &["backup".into()], now).unwrap();
+    let controller = SchedulerController::default();
+    let runs = run_schedule_now(&db, &paths, &controller, "backup_daily", "schedule", None).await.unwrap();
+    let run = &runs[0];
+    assert_eq!(run.status, "failed");
+    assert_eq!(run.trigger_type, "schedule");
+    let stored = db.get_bot_run("backup", run.id).unwrap().unwrap();
+    let payload = &stored.output.payload["observations"][0]["payload"];
+    assert_eq!(payload["exit_code"], 23);
+    assert_eq!(payload["stdout"], "checking backup\n");
+    assert_eq!(payload["stderr"], "backup index missing\n");
+    assert!(db.get_bot_run("other", run.id).unwrap().is_none());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn two_brief_bots_use_their_own_cli_models() {
+    use faro_core::config::ResolvedAgentRuntime;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp_dir("brief_cli_models");
+    let paths = RuntimePaths::from_data_dir(&dir);
+    let db = Database::open(&paths.db_path).unwrap();
+    let now = "2026-12-09T09:00:00+08:00";
+    let stub = r#"#!/bin/sh
+if [ "$1" = mcp ]; then
+    printf '[]'
+    exit 0
+fi
+for arg in "$@"; do
+    case "$arg" in
+        --model=*) printf '%s:%s' "${0##*/}" "${arg#--model=}"; exit 0 ;;
+    esac
+done
+exit 2
+"#;
+    for (bot, cli, model) in [("morning", "claude", "sonnet"), ("evening", "codex", "gpt-test")] {
+        let command = dir.join(cli);
+        std::fs::write(&command, stub).unwrap();
+        std::fs::set_permissions(&command, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let config = BotConfig {
+            params: json!({ "instruction": "生成简报" }),
+            agent_runtime: Some(ResolvedAgentRuntime {
+                cli_id: cli.into(),
+                command: command.to_string_lossy().into_owned(),
+                model: model.into(),
+            }),
+            inherit_agent_runtime: false,
+            ..BotConfig::default()
+        };
+        db.upsert_bot(bot, bot, "", "ai_brief", true, &config, now).unwrap();
+    }
+
+    for (bot, expected) in [("morning", "claude:sonnet"), ("evening", "codex:gpt-test")] {
+        let run = run_bot(&db, &paths, bot, &BotRunOptions::default()).await.unwrap();
+        assert_eq!(run.status, "ok", "{:?}", run.error);
+        assert!(run.output.markdown.contains(expected), "{}", run.output.markdown);
+    }
+    assert!(db.get_settings().unwrap().agent_runtimes.is_empty());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// 选了还没接通的 CLI 要当场说清楚，而不是起一个必然失败的子进程。
+#[tokio::test]
+async fn unsupported_cli_fails_with_actionable_message() {
+    let dir = temp_dir("agent_runtime_unsupported");
+    let paths = RuntimePaths::from_data_dir(&dir);
+    let db = Database::open(&paths.db_path).unwrap();
+    let now = "2026-12-09T09:00:00+08:00";
+    db.save_settings(
+        &AppSettings {
+            agent_runtimes: vec![agent_runtime("rt_qwen", "qwen", "qwen3")],
+            default_agent_runtime_id: "rt_qwen".into(),
+            ..AppSettings::default()
+        },
+        now,
+    )
+    .unwrap();
+    let cfg = BotConfig { params: json!({ "instruction": "查点东西" }), ..BotConfig::default() };
+    db.upsert_bot("agent_qwen", "Agent Qwen", "", "agent_task", true, &cfg, now)
+        .unwrap();
+
+    let bot = db.get_bot("agent_qwen").unwrap().unwrap();
+    let settings = faro_core::bots::effective_settings_for_bot(&db.get_settings().unwrap(), &bot);
+    assert_eq!(settings.agent_runtime.unwrap().cli_id, "qwen");
+
+    let run = run_bot(&db, &paths, "agent_qwen", &BotRunOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(run.status, "failed");
+    let err = run.error.unwrap_or_default();
+    assert!(err.contains("qwen"), "错误要指出是哪个运行时: {err}");
+    assert!(err.contains("尚未接入后台执行"), "错误要说明原因: {err}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn validate_chain_trigger_rejects_self_links_cycles_and_deep_chains() {
+    let dir = temp_dir("chain_validation");
+    let db = Database::open(dir.join("test.db")).unwrap();
+    let now = "2026-12-11T10:00:00+08:00";
+
+    db.upsert_bot("a", "Bot A", "", "custom", true, &BotConfig::default(), now).unwrap();
+    db.upsert_bot(
+        "b",
+        "Bot B",
+        "",
+        "custom",
+        true,
+        &BotConfig {
+            chain_trigger: Some(faro_core::ChainTrigger {
+                enabled: true,
+                upstream_bot_id: "a".into(),
+                when: "on_attention".into(),
+            }),
+            ..BotConfig::default()
+        },
+        now,
+    )
+    .unwrap();
+
+    assert!(faro_core::validate_chain_trigger(
+        &db,
+        "a",
+        &faro_core::ChainTrigger {
+            enabled: true,
+            upstream_bot_id: "a".into(),
+            when: "always".into(),
+        }
+    )
+    .is_err());
+
+    assert!(faro_core::validate_chain_trigger(
+        &db,
+        "a",
+        &faro_core::ChainTrigger {
+            enabled: true,
+            upstream_bot_id: "b".into(),
+            when: "on_attention".into(),
+        }
+    )
+    .is_err());
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn trigger_downstream_chains_executes_and_persists_provenance() {
+    let dir = temp_dir("chain_exec");
+    let paths = RuntimePaths::from_data_dir(&dir);
+    let db = Database::open(&paths.db_path).unwrap();
+    let now = "2026-12-11T10:00:00+08:00";
+
+    let up_spec = faro_core::BotSpec {
+        sources: vec![faro_core::SourceSpec {
+            id: "s1".into(),
+            adapter: "test".into(),
+            target: "up".into(),
+            enabled: true,
+            every_seconds: 60,
+            window_seconds: 300,
+            auth_ref: String::new(),
+            params: json!({
+                "samples": [{ "subject": "api/health", "failed": 1.0 }]
+            }),
+        }],
+        judge: faro_core::JudgeSpec {
+            predicates: vec![faro_core::Predicate {
+                metric: "failed".into(),
+                op: faro_core::CompareOp::Gt,
+                value: 0.0,
+                severity: faro_core::Severity::High,
+                require_windows: 1,
+                title_template: "服务异常".into(),
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    db.upsert_bot_with_spec("up", "上游哨兵", "", "custom", true, &BotConfig::default(), Some(&up_spec), now)
+        .unwrap();
+
+    let down_cfg = BotConfig {
+        chain_trigger: Some(faro_core::ChainTrigger {
+            enabled: true,
+            upstream_bot_id: "up".into(),
+            when: "on_attention".into(),
+        }),
+        ..BotConfig::default()
+    };
+    let down_spec = faro_core::BotSpec {
+        sources: vec![faro_core::SourceSpec {
+            id: "s_down".into(),
+            adapter: "test".into(),
+            target: "down".into(),
+            enabled: true,
+            every_seconds: 60,
+            window_seconds: 300,
+            auth_ref: String::new(),
+            params: json!({ "observations": [{ "subject": "triage", "kind": "check", "payload": { "ok": 1 } }] }),
+        }],
+        ..Default::default()
+    };
+    db.upsert_bot_with_spec("down", "下游排查", "", "custom", true, &down_cfg, Some(&down_spec), now)
+        .unwrap();
+
+    // Test on_attention skips when upstream has 0 findings & status ok
+    let mut clean_run = run_bot(&db, &paths, "down", &BotRunOptions::default()).await.unwrap();
+    clean_run.focus_count = 0;
+    clean_run.secondary_count = 0;
+    clean_run.status = "ok".into();
+    let (should, _) = faro_core::should_trigger_downstream("on_attention", &clean_run);
+    assert!(!should);
+
+    // Run upstream and fire chain
+    let up_run = run_bot(&db, &paths, "up", &BotRunOptions::default()).await.unwrap();
+    assert_eq!(up_run.focus_count, 1);
+    let up_bot = db.get_bot("up").unwrap().unwrap();
+    db.update_bot_run_chain_meta(up_run.id, None, None, Some(up_run.id), 0).unwrap();
+
+    let ctrl = faro_core::SchedulerController::new();
+    let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let events_ref = events.clone();
+    let cb = faro_core::ChainCallback::new(move |ev| {
+        events_ref.lock().unwrap().push(ev.kind);
+    });
+
+    let produced = faro_core::trigger_downstream_chains(
+        &paths,
+        &ctrl,
+        up_bot,
+        up_run.clone(),
+        up_run.id,
+        0,
+        None,
+        Some(cb),
+    )
+    .await;
+
+    assert_eq!(produced.len(), 1);
+    let child_run = &produced[0];
+    assert_eq!(child_run.bot_id, "down");
+    assert_eq!(child_run.trigger_type, "chain");
+    assert_eq!(child_run.parent_run_id, Some(up_run.id));
+    assert_eq!(child_run.parent_bot_id.as_deref(), Some("up"));
+    assert_eq!(child_run.root_run_id, Some(up_run.id));
+    assert_eq!(child_run.chain_depth, 1);
+
+    let saved = db.get_bot_run("down", child_run.id).unwrap().unwrap();
+    assert_eq!(saved.parent_run_id, Some(up_run.id));
+    assert_eq!(saved.chain_depth, 1);
+
+    let kinds = events.lock().unwrap().clone();
+    assert!(kinds.contains(&"handoff_start".to_string()));
+    assert!(kinds.contains(&"bot_started".to_string()));
+    assert!(kinds.contains(&"bot_finished".to_string()));
+    assert!(kinds.contains(&"chain_completed".to_string()));
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+
+#[tokio::test]
+async fn scheduled_occurrence_retries_busy_targets_without_repeating_completed_work() {
+    use faro_core::{run_schedule_now, SchedulerController};
+
+    let dir = tempfile::tempdir().unwrap();
+    let paths = RuntimePaths::from_data_dir(dir.path());
+    let db = Database::open(&paths.db_path).unwrap();
+    let started = "2025-01-01T00:00:00+08:00";
+    let spec = BotSpec {
+        sources: vec![SourceSpec {
+            id: "test".into(),
+            adapter: "test".into(),
+            ..SourceSpec::default()
+        }],
+        ..BotSpec::default()
+    };
+    for id in ["ready", "busy"] {
+        db.upsert_bot_with_spec(id, id, "", "custom", true, &BotConfig::default(), Some(&spec), started)
+            .unwrap();
+    }
+    db.upsert_schedule("both", "Both", true, 0, 0, &[], &["ready".into(), "busy".into()], started)
+        .unwrap();
+    let desktop = SchedulerController::new();
+    let daemon = SchedulerController::new();
+    assert!(desktop.try_acquire_bot("busy"));
+
+    let first = run_schedule_now(&db, &paths, &desktop, "both", "schedule", None)
+        .await.unwrap();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].bot_id, "ready");
+    assert!(db.get_schedule("both").unwrap().unwrap().last_run_date.is_none());
+
+    desktop.release_bot("busy");
+    let (second, competing) = tokio::join!(
+        run_schedule_now(&db, &paths, &desktop, "both", "schedule", None),
+        run_schedule_now(&db, &paths, &daemon, "both", "schedule", None),
+    );
+    let new_runs: Vec<_> = second.unwrap().into_iter().chain(competing.unwrap()).collect();
+    assert_eq!(new_runs.len(), 1);
+    assert_eq!(new_runs[0].bot_id, "busy");
+    for id in ["ready", "busy"] {
+        assert_eq!(db.list_bot_runs(id, 10).unwrap().len(), 1);
+    }
+    assert_eq!(db.get_schedule("both").unwrap().unwrap().last_status.as_deref(), Some("ok"));
+}
+
+#[tokio::test]
+async fn scheduler_emits_overdue_health_then_resolves_it() {
+    use faro_core::config::{beijing_now, format_beijing_sec};
+    use faro_core::{run_scheduler_loop, SchedulerController};
+    let dir = tempfile::tempdir().unwrap();
+    let paths = RuntimePaths::from_data_dir(dir.path());
+    let db = Database::open(&paths.db_path).unwrap();
+    let spec = BotSpec {
+        health: faro_core::models::HealthSpec {
+            expected_every_seconds: 300,
+            grace_seconds: 0,
+        },
+        ..BotSpec::default()
+    };
+    db.upsert_bot_with_spec(
+        "overdue", "Overdue", "", "custom", true, &BotConfig::default(),
+        Some(&spec), "2025-01-01T00:00:00+08:00",
+    ).unwrap();
+    let controller = SchedulerController::new();
+    let (send, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let worker = tokio::spawn(run_scheduler_loop(paths, controller.clone(), move |event| {
+        if let Some(health) = event.health {
+            let _ = send.send(health);
+        }
+    }));
+    let findings = tokio::time::timeout(std::time::Duration::from_secs(3), events.recv())
+        .await.unwrap().unwrap();
+    assert_eq!(findings[0].bot_id, "overdue");
+    assert_eq!(db.active_heartbeats().unwrap().len(), 1);
+    db.update_bot_last_run("overdue", &format_beijing_sec(beijing_now()), "ok", 0, 0, None).unwrap();
+    controller.wake();
+    let cleared = tokio::time::timeout(std::time::Duration::from_secs(3), events.recv())
+        .await.unwrap().unwrap();
+    assert!(cleared.is_empty());
+    assert!(db.active_heartbeats().unwrap().is_empty());
+    worker.abort();
 }

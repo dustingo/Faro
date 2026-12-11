@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::process::Command;
 
-use crate::models::ToolRecord;
+use crate::{child_process::ChildProcess, models::ToolRecord};
 
 /// Hard ceiling on how long any single Tool invocation may run.
 pub const MAX_TOOL_TIMEOUT_SECONDS: u64 = 1800;
@@ -183,10 +183,7 @@ pub async fn invoke_tool(
     cmd.stdin(Stdio::null());
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
-    // Kill the whole process group on timeout so wrapper scripts don't linger.
-    cmd.kill_on_drop(true);
-
-    let child = match cmd.spawn() {
+    let (child, mut process) = match ChildProcess::spawn(&mut cmd) {
         Ok(c) => c,
         Err(e) => {
             return ToolInvocation::failed(
@@ -218,6 +215,7 @@ pub async fn invoke_tool(
         }
     };
 
+    process.disarm();
     let duration_ms = started.elapsed().as_millis() as i64;
     let (stdout, t1) = truncate_chars(&String::from_utf8_lossy(&output.stdout), cap);
     let (stderr, t2) = truncate_chars(&String::from_utf8_lossy(&output.stderr), cap);

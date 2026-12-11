@@ -130,6 +130,54 @@ export interface SchedulerState {
   running_now: boolean;
 }
 
+/** Mirrors the Rust `ModelConnection` in `crates/core/src/config.rs`. */
+export interface ModelConnection {
+  id: string;
+  name: string;
+  /** "anthropic" 可给 Agent 档用；"openai" 只走 OpenAI 兼容的 chat 接口。 */
+  provider: string;
+  base_url: string;
+  api_key: string;
+  model: string;
+}
+
+/** Mirrors the Rust `PromptProfile` in `crates/core/src/config.rs`. */
+export interface PromptProfile {
+  id: string;
+  name: string;
+  /** "summary" 漏洞摘要 / "brief" 定时简报 / "agent" Agent 交付规范 */
+  purpose: string;
+  text: string;
+}
+
+/** Mirrors `faro_core::agent_cli::AgentModel`. */
+export interface AgentModel {
+  id: string;
+  label: string;
+  description: string;
+}
+
+/** Mirrors `faro_core::agent_cli::DetectedAgentCli`. */
+export interface DetectedAgentCli {
+  id: string;
+  name: string;
+  command: string;
+  version: string;
+  models: AgentModel[];
+  note: string;
+  /** 我们能不能把后台任务交给它跑。 */
+  runnable: boolean;
+}
+
+/** Mirrors `faro_core::config::AgentRuntime`. */
+export interface AgentRuntime {
+  id: string;
+  name: string;
+  cli_id: string;
+  command: string;
+  model: string;
+}
+
 export interface AppSettings {
   schedule_enabled: boolean;
   schedule_hour: number;
@@ -141,6 +189,11 @@ export interface AppSettings {
   llm_api_key: string;
   llm_model: string;
   llm_timeout_seconds: number;
+  model_connections?: ModelConnection[];
+  default_connection_id?: string;
+  prompt_profiles?: PromptProfile[];
+  agent_runtimes?: AgentRuntime[];
+  default_agent_runtime_id?: string;
   notify_enabled: boolean;
   notify_channels: string[];
   webhook_feishu: string;
@@ -149,11 +202,15 @@ export interface AppSettings {
   webhook_generic: string;
   webhook_ops: string;
   egress_proxy_url: string;
+  proxy_filters_destinations?: boolean;
   http_timeout_seconds: number;
   allow_private_network: boolean;
   github_token: string;
   nvd_api_key: string;
   max_runs_per_bot: number;
+  keep_awake_while_running?: boolean;
+  keep_awake_on_ac_watch?: boolean;
+  schedule_catch_up_hours?: number;
 }
 
 /** Mirrors the Rust `VulnScanParams` in `crates/core/src/models.rs`. */
@@ -245,6 +302,39 @@ export interface ToolInvocation {
   parsed_json: Record<string, unknown> | null;
 }
 
+export interface ChainTrigger {
+  enabled: boolean;
+  upstream_bot_id: string;
+  /** "on_attention" | "on_findings" | "on_failure" | "always" */
+  when: string;
+}
+
+export interface BotMemoryRecord {
+  bot_id: string;
+  summary_md: string;
+  incidents_json: string;
+  last_delta: string;
+  last_run_id: number | null;
+  updated_at: string;
+}
+
+export interface ChainEvent {
+  kind: "handoff_start" | "handoff_skipped" | "bot_started" | "bot_finished" | "chain_completed";
+  root_run_id: number;
+  from_bot_id: string;
+  from_bot_name: string;
+  to_bot_id: string;
+  to_bot_name: string;
+  from_run_id: number;
+  to_run_id: number | null;
+  reason: string;
+  status: string | null;
+  delta: string | null;
+  item_count: number;
+  depth: number;
+  ts: string;
+}
+
 export interface BotConfig {
   params: Record<string, unknown>;
   avatar?: string;
@@ -254,6 +344,15 @@ export interface BotConfig {
   llm_api_key: string;
   llm_model: string;
   llm_timeout_seconds: number;
+  /** 引用系统设置里的一条模型连接；留空跟随系统默认。 */
+  model_connection_id?: string;
+  /** 兼容之前保存的全局运行时引用。 */
+  agent_runtime_id?: string;
+  inherit_agent_runtime?: boolean;
+  agent_runtime?: Pick<AgentRuntime, "cli_id" | "command" | "model"> | null;
+  /** 引用系统设置里的一套提示词；留空跟随该类型默认。 */
+  prompt_profile_id?: string;
+  /** 旧字段，仅用于读取老数据。 */
   prompt_override: string;
   notify_enabled: boolean;
   notify_channels: string[];
@@ -261,6 +360,9 @@ export interface BotConfig {
   webhook_dingtalk: string;
   webhook_wecom: string;
   webhook_generic: string;
+  memory_enabled?: boolean;
+  quiet_when_unchanged?: boolean;
+  chain_trigger?: ChainTrigger | null;
 }
 
 export interface BotRecord {
@@ -278,6 +380,31 @@ export interface BotRecord {
   last_focus_count: number;
   last_secondary_count: number;
   last_error: string | null;
+}
+
+export interface BotRunProgressEvent {
+  bot_id: string;
+  phase: string;
+  message: string;
+  detail?: string | null;
+  ts: string;
+}
+
+export interface PtySpawnPayload {
+  session_id: string;
+  cli_id: string;
+  cli_name: string;
+  work_dir: string;
+  resumed: boolean;
+}
+
+export interface PtyOutputEvent {
+  session_id: string;
+  data: string;
+}
+
+export interface PtyExitEvent {
+  session_id: string;
 }
 
 export interface BotRunOutput {
@@ -307,6 +434,10 @@ export interface BotRunRecord {
   digest: DailyDigest | null;
   deliveries: DeliveryResult[];
   error: string | null;
+  parent_run_id?: number | null;
+  parent_bot_id?: string | null;
+  root_run_id?: number | null;
+  chain_depth?: number;
 }
 
 export interface ScheduleRecord {
@@ -332,6 +463,7 @@ export interface WorkspaceBootstrapPayload {
   tools: ToolRecord[];
   settings: AppSettings;
   latest_runs: Record<string, BotRunRecord>;
+  health_findings: Finding[];
   status: StatusSummary;
   scheduler: SchedulerState;
   running_bot_ids: string[];
@@ -465,16 +597,6 @@ export const ADAPTER_CATALOG: Array<{ id: string; label: string; hint: string }>
   { id: "test", label: "自检源", hint: "固定样本，用于验证规则" },
 ];
 
-/** What the `agent` adapter would launch on this machine. */
-export interface AgentRuntimeInfo {
-  python: string | null;
-  sdk: boolean;
-  cli: string | null;
-  bridge_script: string;
-  summary: string;
-  available: boolean;
-}
-
 export function emptySpec(): BotSpec {
   return {
     sources: [],
@@ -576,6 +698,7 @@ function buildPreviewFallback(): WorkspaceBootstrapPayload {
     llm_api_key: "",
     llm_model: "deepseek-chat",
     llm_timeout_seconds: 45,
+    model_connection_id: "",
     prompt_override: "",
     notify_enabled: false,
     notify_channels: ["file"],
@@ -634,6 +757,7 @@ function buildPreviewFallback(): WorkspaceBootstrapPayload {
     tools: [],
     settings: { schedule_enabled: true, schedule_hour: 9, schedule_minute: 0, lookback_hours: 24, all_high: false, llm_enabled: false, llm_base_url: "https://api.deepseek.com/v1", llm_api_key: "", llm_model: "deepseek-chat", llm_timeout_seconds: 45, notify_enabled: false, notify_channels: ["file"], webhook_feishu: "", webhook_dingtalk: "", webhook_wecom: "", webhook_generic: "", webhook_ops: "", egress_proxy_url: "", http_timeout_seconds: 20, allow_private_network: false, github_token: "", nvd_api_key: "", max_runs_per_bot: 30 },
     latest_runs,
+    health_findings: [],
     status: { db_path: "preview.db", sources, vulnerabilities_total: 240, high_risk_total: 240, completed_llm_receipts: 0, last_scheduled_run_date: "2026-12-08", recent_deliveries: [] },
     scheduler: { enabled: true, hour: 9, minute: 0, last_run_date: "2026-12-08", next_run_at: computePreviewNextRun(9, 0, [1, 2, 3, 4, 5, 6, 7], true, 1), running_now: false },
     running_bot_ids: [],
@@ -784,7 +908,29 @@ export const api = {
   }): Promise<RunBotPayload> => {
     if (!isTauriRuntime()) {
       const store = getPreviewStore();
-      const existing = store.latest_runs[params.botId] ?? Object.values(store.latest_runs)[0];
+      let existing = store.latest_runs[params.botId];
+      if (!existing) {
+        const bot = store.bots.find((entry) => entry.id === params.botId);
+        if (!bot) throw new Error("找不到 Bot");
+        const time = new Date().toISOString();
+        const text = "运行结果预览。实际输出由桌面应用在本机执行后生成。";
+        const cli = bot.bot_type === "cli_task";
+        existing = {
+          id: Date.now(), bot_id: bot.id, schedule_id: null, trigger_type: "manual",
+          started_at: time, finished_at: time, status: "ok", digest_date: time.slice(0, 10),
+          window_start: time, window_end: time, focus_count: 0, secondary_count: 0,
+          all_sources_failed: false, digest: null, error: null, deliveries: [],
+          output: {
+            kind: "observation", title: bot.name, summary: "运行预览", item_count: 0,
+            markdown: text, payload: {observations: [{
+              subject: bot.name, source_id: "preview", kind: cli ? "cli" : "agent_text",
+              payload: cli ? {stdout: text, exit_code: 0, duration_ms: 0} : {text},
+            }]},
+          },
+        };
+        previewRunsByBot[bot.id] = [existing];
+        syncPreviewBotSummary(store, bot.id);
+      }
       return {
         run: structuredClone(existing),
         bots: structuredClone(store.bots),
@@ -799,12 +945,56 @@ export const api = {
       dryRun: params.dryRun ?? false,
     });
   },
+  stopBotRun: async (botId: string): Promise<boolean> => {
+    if (!isTauriRuntime()) return false;
+    return invoke<boolean>("stop_bot_run", { botId });
+  },
   getBotRuns: async (botId: string, limit = 20): Promise<BotRunRecord[]> => {
     if (!isTauriRuntime()) {
       getPreviewStore();
       return structuredClone((previewRunsByBot[botId] ?? []).slice(0, limit));
     }
     return invoke<BotRunRecord[]>("get_bot_runs", { botId, limit });
+  },
+  getBotMemory: async (botId: string): Promise<BotMemoryRecord | null> => {
+    if (!isTauriRuntime()) return null;
+    return invoke<BotMemoryRecord | null>("get_bot_memory", { botId });
+  },
+  clearBotMemory: async (botId: string): Promise<boolean> => {
+    if (!isTauriRuntime()) return false;
+    return invoke<boolean>("clear_bot_memory", { botId });
+  },
+  ptySpawn: async (params: {
+    sessionId: string;
+    botId: string;
+    runId: number;
+    cliId: string;
+    model: string;
+    cols: number;
+    rows: number;
+  }): Promise<PtySpawnPayload> => {
+    if (!isTauriRuntime()) {
+      return {
+        session_id: "preview-pty",
+        cli_id: params.cliId,
+        cli_name: params.cliId,
+        work_dir: "data/runs/explore",
+        resumed: false,
+      };
+    }
+    return invoke<PtySpawnPayload>("pty_spawn", params);
+  },
+  ptyWrite: async (sessionId: string, data: string): Promise<void> => {
+    if (!isTauriRuntime()) return;
+    return invoke("pty_write", { sessionId, data });
+  },
+  ptyResize: async (sessionId: string, cols: number, rows: number): Promise<void> => {
+    if (!isTauriRuntime()) return;
+    return invoke("pty_resize", { sessionId, cols, rows });
+  },
+  ptyClose: async (sessionId: string): Promise<void> => {
+    if (!isTauriRuntime()) return;
+    return invoke("pty_close", { sessionId });
   },
   deleteBotRun: async (botId: string, runId: number): Promise<BotRunsMutatedPayload> => {
     if (!isTauriRuntime()) {
@@ -968,19 +1158,38 @@ export const api = {
     if (!isTauriRuntime()) return structuredClone(getPreviewStore().tools);
     return invoke<ToolRecord[]>("list_tools");
   },
-  /** What the `agent` adapter would launch on this machine. */
-  detectAgentRuntime: async (): Promise<AgentRuntimeInfo> => {
+  /** 本机装了哪些 Agent CLI，以及各自能报出来的模型。 */
+  detectAgentClis: async (): Promise<DetectedAgentCli[]> => {
     if (!isTauriRuntime()) {
-      return {
-        python: "python3",
-        sdk: false,
-        cli: null,
-        bridge_script: "(预览模式)",
-        summary: "预览模式不会真实运行 Agent",
-        available: true,
-      };
+      return [
+        {
+          id: "claude",
+          name: "Claude Code",
+          command: "/usr/local/bin/claude",
+          version: "2.1.337 (Claude Code)",
+          models: [
+            { id: "default", label: "Default (recommended)", description: "" },
+            { id: "opus", label: "Opus", description: "Best for everyday, complex tasks" },
+            { id: "sonnet", label: "Sonnet", description: "" },
+            { id: "haiku", label: "Haiku", description: "" },
+          ],
+          note: "支持直接读取模型列表",
+          runnable: true,
+        },
+        {
+          id: "codex",
+          name: "Codex",
+          command: "/usr/local/bin/codex",
+          version: "",
+          models: [
+            { id: "gpt-preview", label: "GPT 预览模型", description: "" },
+          ],
+          note: "",
+          runnable: true,
+        },
+      ];
     }
-    return invoke<AgentRuntimeInfo>("detect_agent_runtime");
+    return invoke<DetectedAgentCli[]>("detect_agent_clis");
   },
   upsertTool: async (tool: ToolRecord): Promise<ToolRecord[]> => {
     if (!isTauriRuntime()) {
@@ -1021,12 +1230,33 @@ export const api = {
     }
     return invoke<ToolInvocation>("test_tool", { toolId, args });
   },
-  onSchedulerEvent: async (cb: (payload: unknown) => void): Promise<UnlistenFn> => {
+  onSchedulerEvent: async (cb: (payload: {
+    event: string;
+    error: string | null;
+    health_findings: Finding[] | null;
+    status: string | null;
+  }) => void): Promise<UnlistenFn> => {
     if (!isTauriRuntime()) return () => {};
-    return listen("scheduler-event", (ev) => cb(ev.payload));
+    return listen<Parameters<typeof cb>[0]>("scheduler-event", (ev) => cb(ev.payload));
   },
   onTrayRunNow: async (cb: () => void): Promise<UnlistenFn> => {
     if (!isTauriRuntime()) return () => {};
     return listen("tray-run-now", () => cb());
+  },
+  onBotRunProgress: async (cb: (ev: BotRunProgressEvent) => void): Promise<UnlistenFn> => {
+    if (!isTauriRuntime()) return () => {};
+    return listen<BotRunProgressEvent>("bot-run-progress", (ev) => cb(ev.payload));
+  },
+  onBotChainEvent: async (cb: (ev: ChainEvent) => void): Promise<UnlistenFn> => {
+    if (!isTauriRuntime()) return () => {};
+    return listen<ChainEvent>("bot-chain-event", (ev) => cb(ev.payload));
+  },
+  onPtyOutput: async (cb: (ev: PtyOutputEvent) => void): Promise<UnlistenFn> => {
+    if (!isTauriRuntime()) return () => {};
+    return listen<PtyOutputEvent>("pty-output", (ev) => cb(ev.payload));
+  },
+  onPtyExit: async (cb: (ev: PtyExitEvent) => void): Promise<UnlistenFn> => {
+    if (!isTauriRuntime()) return () => {};
+    return listen<PtyExitEvent>("pty-exit", (ev) => cb(ev.payload));
   },
 };

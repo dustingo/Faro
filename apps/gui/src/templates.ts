@@ -144,10 +144,6 @@ export const BOT_TEMPLATES: BotTemplate[] = [
     tier: "reasoning",
     params: {
       instruction: "",
-      bridge_command: "python3",
-      bridge_script: "",
-      timeout_seconds: 300,
-      max_turns: 8,
       allowed_tool_ids: [],
     },
     spec: {

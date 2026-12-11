@@ -1,0 +1,568 @@
+import {
+  api,
+  specOf,
+  type BotRecord,
+  type BotRunRecord,
+  type ScheduleRecord,
+} from "./api";
+import { getLanguage, t } from "./i18n";
+import { botTypeLabel } from "./icons";
+import {
+  activeBot,
+  botScheduleLabel,
+  DAILY_WEEKDAYS,
+  formatWeekdays,
+  normalizeBotType,
+  notify,
+  pad2,
+  requestRender,
+  state,
+  type ContextMenuItem,
+  type ContextMenuState,
+} from "./state";
+import { NO_TEMPLATE } from "./templates";
+import { startTerminalSession } from "./terminal";
+
+let probingAgentClis = false;
+let agentPickerRefreshers: Array<() => void> = [];
+
+export function registerAgentPickerRefresher(fn: () => void): void {
+  agentPickerRefreshers.push(fn);
+}
+
+export function isProbingAgentClis(): boolean {
+  return probingAgentClis;
+}
+
+export function ensureAgentClisLoaded(): void {
+  if (state.agentClis === null && !probingAgentClis) {
+    void refreshAgentClis();
+  }
+}
+
+export async function refreshAgentClis(): Promise<void> {
+  if (probingAgentClis) return;
+  probingAgentClis = true;
+  state.agentClis = null;
+  state.agentCliProbeError = false;
+  for (const fn of agentPickerRefreshers) fn();
+  try {
+    state.agentClis = await api.detectAgentClis();
+  } catch {
+    state.agentClis = [];
+    state.agentCliProbeError = true;
+  }
+  probingAgentClis = false;
+  for (const fn of agentPickerRefreshers) fn();
+}
+
+export function openContextMenu(menu: ContextMenuState): void {
+  state.contextMenu = menu;
+  requestRender();
+}
+
+export function openCreateBotModal(): void {
+  ensureAgentClisLoaded();
+  state.createDraft = {
+    name: "",
+    mode: "ai",
+    templateId: NO_TEMPLATE,
+    instruction: "",
+    command: "",
+    args: "",
+    runtime: null,
+    daily: false,
+    time: "09:00",
+    pending: false,
+    error: "",
+  };
+  requestRender();
+  document.getElementById("new-bot-name")?.focus();
+}
+
+export function openBotSchedule(bot: BotRecord): void {
+  const linked = state.schedules.filter((schedule) => schedule.bot_ids.includes(bot.id));
+  if (linked.length > 1 || linked.some((schedule) => schedule.bot_ids.length !== 1)) {
+    state.center = { kind: "automations" };
+    state.inspectorCollapsed = true;
+    requestRender();
+    return;
+  }
+  const schedule = linked[0];
+  state.scheduleModal = {
+    id: schedule?.id ?? `bot_daily_${bot.id}`,
+    name: schedule?.name ?? bot.name,
+    enabled: schedule?.enabled ?? true,
+    hour: schedule?.hour ?? 9,
+    minute: schedule?.minute ?? 0,
+    weekdays: schedule?.weekdays ?? DAILY_WEEKDAYS,
+    botIds: [bot.id],
+    forBot: true,
+  };
+  requestRender();
+}
+
+export function openScheduleModalFor(s: ScheduleRecord): void {
+  state.scheduleModal = {
+    id: s.id,
+    name: s.name,
+    enabled: s.enabled,
+    hour: s.hour,
+    minute: s.minute,
+    weekdays: s.weekdays.length > 0 ? [...s.weekdays] : [...DAILY_WEEKDAYS],
+    botIds: [...s.bot_ids],
+  };
+  requestRender();
+}
+
+export async function runBot(botId: string): Promise<void> {
+  if (state.runningBots.has(botId)) return;
+  const target = state.bots.find((b) => b.id === botId);
+  if (!target) return;
+  if (!specOf(target).sources.some((source) => source.enabled)) {
+    notify("该 Bot 尚未配置启用的数据源");
+    return;
+  }
+  if (!target.enabled) {
+    notify("该 Bot 已暂停，请先在右键菜单中启用后再运行");
+    return;
+  }
+  state.runningBots.add(botId);
+  state.stoppingBots.delete(botId);
+  state.runLogs[botId] = [];
+  state.workExpanded = true;
+  requestRender();
+  try {
+    const res = await api.runBotNow({ botId });
+    state.bots = res.bots;
+    state.status = res.status;
+    state.scheduler = res.scheduler;
+    state.latestRuns[botId] = res.run;
+    const cached = state.botRunsCache[botId];
+    state.botRunsCache[botId] = cached
+      ? [res.run, ...cached.filter((r) => r.id !== res.run.id)].slice(0, 25)
+      : await api.getBotRuns(botId, 25);
+    if (activeBot()?.id === botId) {
+      state.selectedSnapshot = null;
+      state.previewDigest = null;
+      state.previewLookbackHours = null;
+      state.previewAllHigh = null;
+      state.expandedFindingId = null;
+    }
+    const statusLabel = res.run.status === "failed" ? "运行失败" : res.run.status === "partial" ? "部分完成" : "运行完成";
+    notify(`${statusLabel}：${res.run.error ?? res.run.output.summary}`);
+  } catch (err) {
+    const msg = String(err);
+    notify(msg.includes("手动停止") ? t("任务已停止") : `运行失败: ${msg}`);
+  } finally {
+    state.runningBots.delete(botId);
+    state.stoppingBots.delete(botId);
+    requestRender();
+  }
+}
+
+export async function stopBot(botId: string): Promise<void> {
+  if (!state.runningBots.has(botId) || state.stoppingBots.has(botId)) return;
+  state.stoppingBots.add(botId);
+  requestRender();
+  try {
+    await api.stopBotRun(botId);
+  } catch (err) {
+    state.stoppingBots.delete(botId);
+    notify(`停止失败: ${err}`);
+    requestRender();
+  }
+}
+
+export async function deleteBotRunAction(botId: string, runId: number): Promise<void> {
+  try {
+    const res = await api.deleteBotRun(botId, runId);
+    state.botRunsCache[botId] = res.runs;
+    state.bots = res.bots;
+    if (res.latest_run) {
+      state.latestRuns[botId] = res.latest_run;
+    } else {
+      delete state.latestRuns[botId];
+    }
+    if (state.selectedSnapshot?.id === runId) {
+      state.selectedSnapshot = null;
+      state.expandedFindingId = null;
+    }
+    notify("已删除该执行记录");
+    requestRender();
+  } catch (err) {
+    notify(`删除失败: ${err}`);
+  }
+}
+
+export async function clearBotRunsAction(botId: string): Promise<void> {
+  try {
+    const res = await api.clearBotRuns(botId);
+    state.botRunsCache[botId] = [];
+    delete state.latestRuns[botId];
+    state.bots = res.bots;
+    if (state.selectedSnapshot?.bot_id === botId) {
+      state.selectedSnapshot = null;
+      state.expandedFindingId = null;
+    }
+    state.previewDigest = null;
+    notify("已清空全部执行历史");
+    requestRender();
+  } catch (err) {
+    notify(`清空失败: ${err}`);
+  }
+}
+
+export async function toggleBotEnabledAction(bot: BotRecord, nextEnabled: boolean): Promise<void> {
+  if (nextEnabled && !specOf(bot).sources.some((source) => source.enabled)) {
+    notify("请先添加并保存至少一个启用的数据源");
+    return;
+  }
+  try {
+    const res = await api.updateBot({
+      id: bot.id,
+      name: bot.name,
+      description: bot.description,
+      botType: normalizeBotType(bot.bot_type),
+      enabled: nextEnabled,
+      config: bot.config,
+    });
+    state.bots = res.bots;
+    notify(nextEnabled ? `已启用「${bot.name}」` : `已暂停「${bot.name}」`);
+    requestRender();
+  } catch (err) {
+    notify(`更新失败: ${err}`);
+  }
+}
+
+export function askDeleteBotAction(bot: BotRecord): void {
+  state.confirmDialog = {
+    title: "删除 Bot",
+    message: `确定删除「${bot.name}」？此操作将清除该 Bot 的配置与运行历史，并从关联的 Automations 中移除。`,
+    confirmLabel: "删除 Bot",
+    onConfirm: async () => {
+      const res = await api.deleteBot(bot.id);
+      state.bots = res.bots;
+      state.schedules = res.schedules;
+      delete state.latestRuns[bot.id];
+      delete state.botRunsCache[bot.id];
+      if (state.selectedSnapshot?.bot_id === bot.id) {
+        state.selectedSnapshot = null;
+        state.expandedFindingId = null;
+      }
+      if (state.center.kind === "bot" && state.center.botId === bot.id) {
+        const first = res.bots[0]?.id;
+        state.center = first ? { kind: "bot", botId: first } : { kind: "automations" };
+        state.inspectorCollapsed = true;
+      }
+      notify(`已删除「${bot.name}」`);
+    },
+  };
+  requestRender();
+}
+
+export async function runSchedule(scheduleId: string): Promise<void> {
+  notify("正在按计划执行目标 Bots...");
+  try {
+    const res = await api.executeScheduleNow(scheduleId);
+    state.bots = res.bots;
+    state.schedules = res.schedules;
+    state.status = res.status;
+    state.scheduler = res.scheduler;
+    for (const run of res.runs) {
+      state.latestRuns[run.bot_id] = run;
+      const cached = state.botRunsCache[run.bot_id];
+      if (cached) {
+        state.botRunsCache[run.bot_id] = [run, ...cached.filter((item) => item.id !== run.id)].slice(0, 25);
+      }
+    }
+    const status = res.schedules.find((schedule) => schedule.id === scheduleId)?.last_status;
+    const label = status === "failed" ? "调度失败" : status === "partial" ? "调度部分完成" : "调度完成";
+    notify(`${label}，共运行 ${res.runs.length} 个 Bot`);
+  } catch (err) {
+    notify(`执行失败: ${err}`);
+  }
+}
+
+export async function reloadPreview(bot: BotRecord): Promise<void> {
+  try {
+    const win = specOf(bot).sources[0]?.window_seconds ?? 86400;
+    state.previewDigest = await api.previewBotWindow({
+      botId: bot.id,
+      date: null,
+      hours: state.previewLookbackHours ?? Math.max(1, Math.round(win / 3600)),
+      allHigh: state.previewAllHigh ?? false,
+    });
+    state.expandedFindingId = null;
+    requestRender();
+  } catch (err) {
+    notify(`预览失败: ${err}`);
+  }
+}
+
+export async function launchDockedPty(): Promise<void> {
+  const d = state.terminalDock;
+  const mountEl = document.getElementById("terminal-mount");
+  if (!d || !mountEl) return;
+  d.status = "starting";
+  d.error = "";
+  requestRender();
+
+  const freshMount = document.getElementById("terminal-mount");
+  if (!freshMount) return;
+  try {
+    const payload = await startTerminalSession({
+      mountEl: freshMount,
+      botId: d.botId,
+      runId: d.runId,
+      cliId: d.cliId,
+      model: d.model,
+      theme: state.theme,
+      onExit: () => {
+        if (state.terminalDock === d) {
+          d.status = "exited";
+          d.sessionId = null;
+          requestRender();
+        }
+      },
+    });
+    if (state.terminalDock === d && payload && d.status === "starting") {
+      d.sessionId = payload.session_id;
+      d.resumed = payload.resumed;
+      d.status = "running";
+      requestRender();
+    }
+  } catch (err) {
+    if (state.terminalDock === d) {
+      d.status = "error";
+      d.error = String(err);
+      requestRender();
+    }
+  }
+}
+
+export function savedRunSession(run: BotRunRecord): { cli_id: string; model: string } | null {
+  const obs = run.output.payload?.observations as Array<{ payload?: Record<string, unknown> }> | undefined;
+  const fromObs = obs?.find((o) => {
+    const s = o.payload?.session as { cli_id?: string; session_id?: string } | undefined;
+    return Boolean(s?.cli_id && s?.session_id);
+  })?.payload?.session as { cli_id?: string; model?: string } | undefined;
+  const raw = fromObs ?? (run.output.payload?.session as { cli_id?: string; session_id?: string; model?: string } | undefined);
+  if (!raw?.cli_id) return null;
+  return { cli_id: raw.cli_id, model: raw.model ?? "" };
+}
+
+export async function openExploreTerminal(bot: BotRecord, run: BotRunRecord): Promise<void> {
+  if (state.agentClis === null && !probingAgentClis) {
+    await refreshAgentClis();
+  }
+  const runSession = savedRunSession(run);
+  const configured = bot.config.agent_runtime;
+  const preferredCliId = runSession?.cli_id ?? configured?.cli_id;
+  const preferred =
+    state.agentClis?.find((cli) => cli.id === preferredCliId) ??
+    state.agentClis?.find((cli) => cli.runnable) ??
+    state.agentClis?.[0];
+  const cliId = preferred?.id ?? preferredCliId ?? "";
+  if (!cliId) {
+    notify(t("未发现可用 CLI。"));
+    return;
+  }
+  const model =
+    runSession && runSession.cli_id === cliId
+      ? runSession.model
+      : preferred && preferred.id === configured?.cli_id
+        ? (configured?.model ?? "")
+        : "";
+  state.terminalDock = {
+    botId: bot.id,
+    botName: bot.name,
+    runId: run.id,
+    runTime: run.finished_at.slice(5, 16).replace("T", " "),
+    cliId,
+    model: model === "default" ? "" : model,
+    sessionId: null,
+    resumed: null,
+    status: "starting",
+    error: "",
+    height: state.terminalDock?.height ?? 340,
+    expanded: false,
+  };
+  requestRender();
+  await launchDockedPty();
+}
+
+export function openBotContextMenu(bot: BotRecord, x: number, y: number, onEdit: () => void): void {
+  const isRunning = state.runningBots.has(bot.id);
+  const isStopping = state.stoppingBots.has(bot.id);
+  const hasEnabledSource = specOf(bot).sources.some((s) => s.enabled);
+  openContextMenu({
+    x,
+    y,
+    headerTitle: bot.name,
+    headerSub: `${botTypeLabel(bot.bot_type)} · ${bot.enabled ? "已启用" : "已暂停"}`,
+    items: [
+      isRunning
+        ? {
+            kind: "action",
+            label: isStopping ? "正在停止…" : "停止运行",
+            iconName: "square",
+            danger: true,
+            disabled: isStopping,
+            onSelect: () => stopBot(bot.id),
+          }
+        : {
+            kind: "action",
+            label: "立即运行",
+            iconName: "play",
+            disabled: !bot.enabled || !hasEnabledSource,
+            onSelect: () => runBot(bot.id),
+          },
+      { kind: "action", label: "编辑配置", iconName: "sliders", onSelect: onEdit },
+      {
+        kind: "action",
+        label: `定时计划（${botScheduleLabel(bot.id)}）`,
+        iconName: "clock",
+        onSelect: () => openBotSchedule(bot),
+      },
+      {
+        kind: "action",
+        label: bot.enabled ? "暂停此 Bot" : "启用此 Bot",
+        iconName: bot.enabled ? "x" : "check",
+        onSelect: () => toggleBotEnabledAction(bot, !bot.enabled),
+      },
+      { kind: "divider" },
+      { kind: "action", label: "删除 Bot", iconName: "trash", danger: true, onSelect: () => askDeleteBotAction(bot) },
+    ],
+  });
+}
+
+export function openScheduleContextMenu(s: ScheduleRecord, x: number, y: number): void {
+  const items: ContextMenuItem[] = [
+    { kind: "action", label: "立即执行", iconName: "play", onSelect: () => runSchedule(s.id) },
+    {
+      kind: "action",
+      label: "编辑计划",
+      iconName: "sliders",
+      onSelect: () => {
+        state.center = { kind: "automations" };
+        openScheduleModalFor(s);
+      },
+    },
+    {
+      kind: "action",
+      label: s.enabled ? "暂停此计划" : "启用此计划",
+      iconName: "clock",
+      onSelect: async () => {
+        try {
+          state.schedules = await api.toggleSchedule(s.id, !s.enabled);
+          notify(!s.enabled ? "定时计划已启用" : "定时计划已暂停");
+          requestRender();
+        } catch (err) {
+          notify(`切换失败: ${err}`);
+        }
+      },
+    },
+    { kind: "divider" },
+    {
+      kind: "action",
+      label: "删除计划",
+      iconName: "trash",
+      danger: true,
+      onSelect: () => {
+        state.confirmDialog = {
+          title: "删除定时计划",
+          message: `确定删除定时计划「${s.name}」？`,
+          confirmLabel: "删除计划",
+          onConfirm: async () => {
+            state.schedules = await api.deleteSchedule(s.id);
+            if (state.scheduleModal?.id === s.id) state.scheduleModal = null;
+            notify(`已删除定时计划「${s.name}」`);
+          },
+        };
+        requestRender();
+      },
+    },
+  ];
+  openContextMenu({
+    x,
+    y,
+    headerTitle: s.name,
+    headerSub: `${pad2(s.hour)}:${pad2(s.minute)} · ${formatWeekdays(s.weekdays)} · ${s.enabled ? "已启用" : "已暂停"}`,
+    items,
+  });
+}
+
+export function openRunContextMenu(run: BotRunRecord, botId: string, x: number, y: number): void {
+  openContextMenu({
+    x,
+    y,
+    headerTitle: `${run.trigger_type === "schedule" ? "定时执行" : run.trigger_type === "chain" ? "协同执行" : "手动执行"} · ${run.finished_at.slice(5, 16).replace("T", " ")}`,
+    headerSub: `状态 ${run.status} · 重点 ${run.focus_count} 项`,
+    items: [
+      {
+        kind: "action",
+        label: "查看此快照",
+        iconName: "history",
+        onSelect: () => {
+          state.center = { kind: "bot", botId };
+          state.selectedSnapshot = run;
+          state.previewDigest = null;
+          state.expandedFindingId = null;
+          requestRender();
+        },
+      },
+      {
+        kind: "action",
+        label: "复制 Markdown 报告",
+        iconName: "copy",
+        onSelect: async () => {
+          if (!run.output.markdown) {
+            notify("该记录没有 Markdown 报告");
+            return;
+          }
+          await navigator.clipboard.writeText(run.output.markdown);
+          notify("已复制 Markdown 报告");
+        },
+      },
+      { kind: "divider" },
+      { kind: "action", label: "删除此记录", iconName: "trash", danger: true, onSelect: () => deleteBotRunAction(botId, run.id) },
+      {
+        kind: "action",
+        label: "清空全部执行历史",
+        iconName: "trash",
+        danger: true,
+        onSelect: () => {
+          state.confirmDialog = {
+            title: "清空执行历史",
+            message: "确定清空该 Bot 的全部执行历史记录？",
+            confirmLabel: "清空全部",
+            onConfirm: () => clearBotRunsAction(botId),
+          };
+          requestRender();
+        },
+      },
+    ],
+  });
+}
+
+export async function refreshWorkspace(): Promise<void> {
+  const boot = await api.bootstrap();
+  state.bots = boot.bots;
+  state.schedules = boot.schedules;
+  state.sources = boot.sources;
+  state.tools = boot.tools ?? [];
+  state.settings = boot.settings;
+  if (state.language !== getLanguage()) state.language = getLanguage();
+  state.latestRuns = boot.latest_runs;
+  state.healthFindings = boot.health_findings;
+  state.status = boot.status;
+  state.scheduler = boot.scheduler;
+  state.reportsDir = boot.reports_dir;
+  state.runningBots = new Set(boot.running_bot_ids);
+  if (state.center.kind === "bot" && !state.bots.some((b) => b.id === (state.center as { botId: string }).botId)) {
+    if (state.bots[0]) {
+      state.center = { kind: "bot", botId: state.bots[0].id };
+    }
+  }
+}

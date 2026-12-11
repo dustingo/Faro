@@ -80,11 +80,8 @@ pub async fn run(
     } else {
         Some(vp.source_ids.clone())
     };
-    let prompt_override = if bot.config.prompt_override.trim().is_empty() {
-        None
-    } else {
-        Some(bot.config.prompt_override.as_str())
-    };
+    let resolved_prompt = crate::bots::resolve_prompt(global, bot, crate::config::PURPOSE_SUMMARY);
+    let prompt_override = resolved_prompt.as_deref();
 
     let digest = assemble_digest_scoped(
         db,
@@ -195,5 +192,9 @@ pub async fn run(
         digest: Some(digest),
         deliveries,
         error: run_error,
+        parent_run_id: None,
+        parent_bot_id: None,
+        root_run_id: None,
+        chain_depth: 0,
     })
 }

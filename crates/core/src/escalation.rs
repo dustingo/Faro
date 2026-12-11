@@ -214,6 +214,7 @@ pub struct LlmEscalator {
     pub api_key: String,
     pub model: String,
     pub timeout_seconds: u64,
+    pub runtime: Option<crate::config::ResolvedAgentRuntime>,
 }
 
 impl Escalator for LlmEscalator {
@@ -223,8 +224,6 @@ impl Escalator for LlmEscalator {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<EscalationVerdict>>> + Send + 'a>>
     {
         Box::pin(async move {
-            let http = crate::http::HttpClient::new(self.timeout_seconds, None, false)?;
-
             let items: Vec<Value> = requests
                 .iter()
                 .map(|r| json!({"subject": r.subject, "kind": r.kind, "payload": r.payload}))
@@ -235,28 +234,32 @@ impl Escalator for LlmEscalator {
                           \"title\":\"简短标题\",\"reason\":\"依据\",\"confidence\":0.0-1.0}]}\n\
                           条目数量必须与输入一致，顺序必须一致。";
 
-            let payload = json!({
-                "model": self.model,
-                "temperature": 0.0,
-                "messages": [
-                    {"role": "system", "content": system},
-                    {"role": "user", "content": serde_json::to_string(&items)?}
-                ]
-            });
-
-            let endpoint = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
-            let auth = format!("Bearer {}", self.api_key.trim());
-            let resp = http
-                .post_json(&endpoint, &payload, &[("Authorization", auth.as_str())], Some(self.timeout_seconds))
-                .await?;
-
-            let content = resp
-                .pointer("/choices/0/message/content")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| anyhow::anyhow!("模型未返回内容"))?;
+            let instruction = serde_json::to_string(&items)?;
+            let content = if let Some(runtime) = &self.runtime {
+                crate::agent_cli::complete_text(runtime, system, &instruction, self.timeout_seconds).await?
+            } else {
+                let http = crate::http::HttpClient::new(self.timeout_seconds, None, false)?;
+                let payload = json!({
+                    "model": self.model,
+                    "temperature": 0.0,
+                    "messages": [
+                        {"role": "system", "content": system},
+                        {"role": "user", "content": instruction}
+                    ]
+                });
+                let endpoint = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
+                let auth = format!("Bearer {}", self.api_key.trim());
+                let resp = http
+                    .post_json(&endpoint, &payload, &[("Authorization", auth.as_str())], Some(self.timeout_seconds))
+                    .await?;
+                resp.pointer("/choices/0/message/content")
+                    .and_then(|value| value.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("模型未返回内容"))?
+                    .to_owned()
+            };
 
             // The model may wrap JSON in a fence; take the outermost object.
-            let json_text = extract_json_object(content)
+            let json_text = extract_json_object(&content)
                 .ok_or_else(|| anyhow::anyhow!("模型输出不是合法 JSON：{}", &content.chars().take(200).collect::<String>()))?;
 
             let parsed: Value = serde_json::from_str(&json_text)?;

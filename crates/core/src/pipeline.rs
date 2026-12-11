@@ -59,6 +59,52 @@ pub struct PipelineRunResult {
     pub deliveries: Vec<DeliveryResult>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct RunProgressEvent {
+    pub bot_id: String,
+    pub phase: String,
+    pub message: String,
+    pub detail: Option<String>,
+    pub ts: String,
+}
+
+#[derive(Clone)]
+pub struct ProgressCallback(Arc<dyn Fn(RunProgressEvent) + Send + Sync>);
+
+impl std::fmt::Debug for ProgressCallback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ProgressCallback(..)")
+    }
+}
+
+impl ProgressCallback {
+    pub fn new(f: impl Fn(RunProgressEvent) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(f))
+    }
+
+    pub fn emit(&self, ev: RunProgressEvent) {
+        (self.0)(ev);
+    }
+}
+
+pub fn emit_progress(
+    cb: &Option<ProgressCallback>,
+    bot_id: &str,
+    phase: &str,
+    message: impl Into<String>,
+    detail: Option<String>,
+) {
+    if let Some(cb) = cb {
+        cb.emit(RunProgressEvent {
+            bot_id: bot_id.to_string(),
+            phase: phase.to_string(),
+            message: message.into(),
+            detail,
+            ts: beijing_now().format("%H:%M:%S").to_string(),
+        });
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BotRunOptions {
     pub date: Option<String>,
@@ -69,6 +115,12 @@ pub struct BotRunOptions {
     pub deliver: bool,
     pub schedule_id: Option<String>,
     pub trigger_type: String,
+    #[serde(skip)]
+    pub progress: Option<ProgressCallback>,
+    #[serde(skip)]
+    pub cancel: Option<crate::scheduler::CancelToken>,
+    #[serde(skip)]
+    pub chain_context: Option<crate::memory::ChainTriggerContext>,
 }
 
 impl Default for BotRunOptions {
@@ -82,6 +134,9 @@ impl Default for BotRunOptions {
             deliver: true,
             schedule_id: None,
             trigger_type: "manual".to_string(),
+            progress: None,
+            cancel: None,
+            chain_context: None,
         }
     }
 }
@@ -102,6 +157,7 @@ pub fn ensure_initialized(db: &Database, paths: &RuntimePaths) -> Result<()> {
     };
     db.sync_sources_if_empty(&configs, &now_iso)?;
     db.seed_default_bots_and_schedules(&now_iso)?;
+    db.seed_prompt_profiles_if_empty(&now_iso)?;
     Ok(())
 }
 
@@ -123,16 +179,7 @@ pub async fn run_pipeline(
         settings.schedule_minute,
     )?;
 
-    let proxy_opt = if settings.egress_proxy_url.trim().is_empty() {
-        None
-    } else {
-        Some(settings.egress_proxy_url.trim())
-    };
-    let http = Arc::new(HttpClient::new(
-        settings.http_timeout_seconds,
-        proxy_opt,
-        settings.allow_private_network,
-    )?);
+    let http = Arc::new(crate::bots::build_http_client(&settings)?);
 
     let all_sources = db.list_sources(false)?;
     let filter_set: Option<HashSet<String>> = opts
@@ -221,6 +268,17 @@ pub async fn run_bot(
     bot_id: &str,
     opts: &BotRunOptions,
 ) -> Result<BotRunRecord> {
+    let _lock = db.try_run_lock("bot", bot_id)?
+        .ok_or_else(|| anyhow::anyhow!("Bot '{bot_id}' 正在执行中，请稍候"))?;
+    run_locked_bot(db, paths, bot_id, opts).await
+}
+
+pub(crate) async fn run_locked_bot(
+    db: &Database,
+    paths: &RuntimePaths,
+    bot_id: &str,
+    opts: &BotRunOptions,
+) -> Result<BotRunRecord> {
     let rec = crate::bots::dispatch_bot_run(db, paths, bot_id, opts).await?;
     if !opts.dry_run {
         if let Ok(settings) = db.get_settings() {
@@ -271,11 +329,8 @@ pub async fn preview_bot_digest(
     } else {
         Some(vp.source_ids.as_slice())
     };
-    let prompt_override = if bot.config.prompt_override.trim().is_empty() {
-        None
-    } else {
-        Some(bot.config.prompt_override.as_str())
-    };
+    let resolved_prompt = crate::bots::resolve_prompt(&global, &bot, crate::config::PURPOSE_SUMMARY);
+    let prompt_override = resolved_prompt.as_deref();
 
     assemble_digest_scoped(
         db,
@@ -319,16 +374,7 @@ pub async fn build_digest_only(
         settings.schedule_minute,
     )?;
 
-    let proxy_opt = if settings.egress_proxy_url.trim().is_empty() {
-        None
-    } else {
-        Some(settings.egress_proxy_url.trim())
-    };
-    let http = HttpClient::new(
-        settings.http_timeout_seconds,
-        proxy_opt,
-        settings.allow_private_network,
-    )?;
+    let http = crate::bots::build_http_client(&settings)?;
 
     let stats = db.latest_source_stats()?;
     assemble_digest(

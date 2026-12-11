@@ -1,7 +1,9 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
+use reqwest::dns::{Name, Resolve, Resolving};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, CONTENT_TYPE, USER_AGENT};
 use reqwest::{redirect::Policy, Client, Proxy, Response};
 use serde::de::DeserializeOwned;
@@ -84,34 +86,32 @@ pub fn assert_public_ip_literal(raw_url: &str, allow_private: bool) -> Result<Ur
     Ok(parsed)
 }
 
-async fn assert_public_url(raw_url: &str, allow_private: bool) -> Result<Url> {
-    let parsed = assert_public_ip_literal(raw_url, allow_private)?;
-    if allow_private {
-        return Ok(parsed);
-    }
-    let host = parsed.host_str().unwrap_or_default().trim_matches(|c| c == '[' || c == ']');
-    if host.parse::<IpAddr>().is_ok() {
-        return Ok(parsed);
-    }
-    let port = parsed.port_or_known_default().unwrap_or(443);
-    let addrs = lookup_host((host, port))
-        .await
-        .with_context(|| format!("DNS lookup failed for {host}"))?;
-    let mut found = false;
-    for sock in addrs {
-        found = true;
-        if is_restricted_ip(sock.ip()) {
-            return Err(HttpGuardError::SsrfBlocked {
-                host: host.to_string(),
-                ip: sock.ip(),
+struct PublicDns;
+
+impl Resolve for PublicDns {
+    fn resolve(&self, name: Name) -> Resolving {
+        Box::pin(async move {
+            let addrs = lookup_host((name.as_str(), 0)).await?.collect::<Vec<_>>();
+            if let Some(addr) = addrs.iter().find(|addr| is_restricted_ip(addr.ip())) {
+                return Err(HttpGuardError::SsrfBlocked {
+                    host: name.as_str().to_owned(),
+                    ip: addr.ip(),
+                }.into());
             }
-            .into());
+            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+fn strip_redirect_credentials(headers: &mut HeaderMap, from: &Url, to: &Url) {
+    if from.origin() != to.origin() {
+        let accept = headers.get(ACCEPT).cloned();
+        headers.clear();
+        headers.insert(USER_AGENT, HeaderValue::from_static(DEFAULT_USER_AGENT));
+        if let Some(accept) = accept {
+            headers.insert(ACCEPT, accept);
         }
     }
-    if !found {
-        return Err(anyhow!("no IP resolved for {host}"));
-    }
-    Ok(parsed)
 }
 
 #[derive(Clone)]
@@ -119,13 +119,24 @@ pub struct HttpClient {
     client: Client,
     timeout: Duration,
     max_bytes: usize,
-    proxy_url: Option<String>,
+    uses_proxy: bool,
+    proxy_filters_destinations: bool,
     allow_private: bool,
 }
 
 impl HttpClient {
     pub fn new(timeout_secs: u64, proxy_url: Option<&str>, allow_private: bool) -> Result<Self> {
+        Self::with_proxy_policy(timeout_secs, proxy_url, allow_private, false)
+    }
+
+    pub fn with_proxy_policy(
+        timeout_secs: u64,
+        proxy_url: Option<&str>,
+        allow_private: bool,
+        proxy_filters_destinations: bool,
+    ) -> Result<Self> {
         let mut builder = Client::builder()
+            .no_proxy()
             .timeout(Duration::from_secs(timeout_secs.max(5)))
             .connect_timeout(Duration::from_secs(10))
             .redirect(Policy::none());
@@ -134,16 +145,34 @@ impl HttpClient {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         if let Some(p) = &clean_proxy {
-            builder = builder.proxy(Proxy::all(p).with_context(|| format!("invalid proxy URL {p}"))?);
+            builder = builder.proxy(Proxy::all(p).context("invalid egress proxy URL")?);
+        } else if !allow_private {
+            builder = builder.dns_resolver(Arc::new(PublicDns));
         }
         let client = builder.build().context("failed to build reqwest client")?;
         Ok(Self {
             client,
             timeout: Duration::from_secs(timeout_secs.max(5)),
             max_bytes: DEFAULT_MAX_BYTES,
-            proxy_url: clean_proxy,
+            uses_proxy: clean_proxy.is_some(),
+            proxy_filters_destinations,
             allow_private,
         })
+    }
+
+    fn checked_url(&self, raw_url: &str) -> Result<Url> {
+        let url = assert_public_ip_literal(raw_url, self.allow_private)?;
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err(anyhow!("credentials in HTTP URLs are unsupported"));
+        }
+        if self.uses_proxy && !self.allow_private && !self.proxy_filters_destinations
+            && matches!(url.host(), Some(url::Host::Domain(_)))
+        {
+            return Err(anyhow!(
+                "出口代理负责域名解析。请先在代理端阻止私网目标，再启用「代理限制私网目标」"
+            ));
+        }
+        Ok(url)
     }
 
     pub async fn get_text(&self, raw_url: &str, extra_headers: &[(&str, &str)]) -> Result<String> {
@@ -164,7 +193,7 @@ impl HttpClient {
         extra_headers: &[(&str, &str)],
         timeout_seconds: Option<u64>,
     ) -> Result<Response> {
-        let mut current_url = raw_url.to_string();
+        let mut current_url = self.checked_url(raw_url)?;
         let mut headers = HeaderMap::new();
         headers.insert(USER_AGENT, HeaderValue::from_static(DEFAULT_USER_AGENT));
         for (k, v) in extra_headers {
@@ -174,15 +203,9 @@ impl HttpClient {
         }
 
         for _hop in 0..=5 {
-            if self.proxy_url.is_none() {
-                assert_public_url(&current_url, self.allow_private).await?;
-            } else {
-                assert_public_ip_literal(&current_url, true)?;
-            }
-
             let resp = self
                 .client
-                .get(&current_url)
+                .get(current_url.clone())
                 .headers(headers.clone())
                 .timeout(timeout_seconds.map_or(self.timeout, |secs| Duration::from_secs(secs.max(1))))
                 .send()
@@ -196,8 +219,9 @@ impl HttpClient {
                     .get("location")
                     .and_then(|v| v.to_str().ok())
                     .ok_or_else(|| anyhow!("redirect without location header"))?;
-                let base = Url::parse(&current_url)?;
-                current_url = base.join(loc)?.to_string();
+                let next = self.checked_url(current_url.join(loc)?.as_str())?;
+                strip_redirect_credentials(&mut headers, &current_url, &next);
+                current_url = next;
                 continue;
             }
             return Ok(resp);
@@ -239,11 +263,7 @@ impl HttpClient {
     }
 
     pub async fn post_json(&self, raw_url: &str, payload: &Value, extra_headers: &[(&str, &str)], timeout_override_secs: Option<u64>) -> Result<Value> {
-        if self.proxy_url.is_none() {
-            assert_public_url(raw_url, self.allow_private).await?;
-        } else {
-            assert_public_ip_literal(raw_url, true)?;
-        }
+        let url = self.checked_url(raw_url)?;
         let mut headers = HeaderMap::new();
         headers.insert(USER_AGENT, HeaderValue::from_static(DEFAULT_USER_AGENT));
         headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
@@ -255,7 +275,7 @@ impl HttpClient {
         }
         let resp = self
             .client
-            .post(raw_url)
+            .post(url)
             .headers(headers)
             .json(payload)
             .timeout(Duration::from_secs(timeout_override_secs.unwrap_or(self.timeout.as_secs())))
@@ -263,11 +283,47 @@ impl HttpClient {
             .await
             .with_context(|| format!("POST failed for {raw_url}"))?;
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        let text = self.read_text(resp).await?;
         if !status.is_success() {
             let preview: String = text.chars().take(240).collect();
             return Err(anyhow!("HTTP {} from {}: {}", status.as_u16(), raw_url, preview));
         }
         serde_json::from_str(&text).with_context(|| format!("invalid JSON response from {raw_url}"))
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redirect_headers_keep_credentials_on_the_same_origin_only() {
+        let mut headers = HeaderMap::new();
+        headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
+        headers.insert("authorization", HeaderValue::from_static("fixture"));
+        headers.insert("x-api-key", HeaderValue::from_static("fixture"));
+        let source = Url::parse("https://example.test/a").unwrap();
+        for target in ["https://other.test/a", "http://example.test/a", "https://example.test:8080/a"] {
+            let mut redirected = headers.clone();
+            strip_redirect_credentials(&mut redirected, &source, &Url::parse(target).unwrap());
+            assert_eq!(redirected.get(ACCEPT), headers.get(ACCEPT));
+            assert!(!redirected.contains_key("authorization"));
+            assert!(!redirected.contains_key("x-api-key"));
+        }
+        strip_redirect_credentials(&mut headers, &source, &source.join("/b").unwrap());
+        assert!(headers.contains_key("x-api-key"));
+    }
+
+    #[test]
+    fn proxy_policy_keeps_private_literals_blocked_and_requires_dns_enforcement() {
+        let proxy = Some("http://127.0.0.1:8080");
+        let ordinary = HttpClient::new(5, proxy, false).unwrap();
+        let filtered = HttpClient::with_proxy_policy(5, proxy, false, true).unwrap();
+        for client in [&ordinary, &filtered] {
+            assert!(client.checked_url("http://127.0.0.1/").is_err());
+        }
+        assert!(ordinary.checked_url("https://example.test/").is_err());
+        assert!(filtered.checked_url("https://example.test/").is_ok());
     }
 }

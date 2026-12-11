@@ -25,7 +25,7 @@ use crate::models::{
     Predicate, Provenance, RouteSpec, Severity,
 };
 use crate::notifiers::deliver_markdown;
-use crate::pipeline::BotRunOptions;
+use crate::pipeline::{emit_progress, BotRunOptions};
 
 use crate::adapters::{self, AdapterCtx};
 
@@ -65,12 +65,18 @@ pub async fn observe(
         http: &http,
         db,
         now,
+        progress: opts.progress.clone(),
+        cancel: opts.cancel.clone(),
+        chain_context: opts.chain_context.as_ref(),
     };
 
     let mut all = Vec::new();
     let mut errors = Vec::new();
 
     for source in spec.sources.iter().filter(|s| s.enabled) {
+        if opts.cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+            anyhow::bail!("任务已手动停止");
+        }
         // Backoff: an upstream that keeps failing should not be hammered at the
         // same cadence as a healthy one.
         if let Some(next) = if opts.dry_run {
@@ -95,8 +101,23 @@ pub async fn observe(
             continue;
         };
 
+        emit_progress(
+            &opts.progress,
+            &bot.id,
+            "source",
+            format!("采集数据源 {}", source.adapter),
+            (!source.target.is_empty()).then(|| source.target.clone()),
+        );
+
         match adapter.fetch(&ctx, source).await {
             Ok(raws) if opts.dry_run => {
+                emit_progress(
+                    &opts.progress,
+                    &bot.id,
+                    "source",
+                    format!("{} 完成（{} 条观察）", source.adapter, raws.len()),
+                    None,
+                );
                 all.extend(raws.into_iter().map(|raw| Observation {
                     id: 0,
                     bot_id: bot.id.clone(),
@@ -110,13 +131,40 @@ pub async fn observe(
                 }));
             }
             Ok(raws) => {
+                let count = raws.len();
                 let saved =
                     db.save_observations(&bot.id, &source.id, &source.adapter, &raws, &observed_at)?;
                 all.extend(saved);
                 db.mark_source_ok(&bot.id, &source.id, &observed_at)?;
+                emit_progress(
+                    &opts.progress,
+                    &bot.id,
+                    "source",
+                    format!("{} 完成（{} 条观察）", source.adapter, count),
+                    None,
+                );
             }
-            Err(e) if opts.dry_run => errors.push((source.id.clone(), e.to_string())),
+            Err(e) if opts.dry_run => {
+                emit_progress(
+                    &opts.progress,
+                    &bot.id,
+                    "source",
+                    format!("{} 失败", source.adapter),
+                    Some(e.to_string()),
+                );
+                errors.push((source.id.clone(), e.to_string()));
+            }
             Err(e) => {
+                if opts.cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+                    anyhow::bail!("任务已手动停止");
+                }
+                emit_progress(
+                    &opts.progress,
+                    &bot.id,
+                    "source",
+                    format!("{} 失败", source.adapter),
+                    Some(e.to_string()),
+                );
                 let delay = db.mark_source_failed(
                     &bot.id,
                     &source.id,
@@ -445,7 +493,8 @@ fn escalator_for(
     bot: &BotRecord,
 ) -> Result<Option<Box<dyn crate::escalation::Escalator>>> {
     let settings = effective_settings_for_bot(&db.get_settings()?, bot);
-    if !settings.llm_enabled || settings.llm_api_key.trim().is_empty() {
+    let runtime = bot.config.agent_runtime.clone();
+    if runtime.is_none() && (!settings.llm_enabled || settings.llm_api_key.trim().is_empty()) {
         return Ok(None);
     }
     Ok(Some(Box::new(crate::escalation::LlmEscalator {
@@ -453,6 +502,7 @@ fn escalator_for(
         api_key: settings.llm_api_key.clone(),
         model: settings.llm_model.clone(),
         timeout_seconds: settings.llm_timeout_seconds.max(10),
+        runtime,
     })))
 }
 
@@ -465,7 +515,8 @@ fn escalator_for(
 /// Nothing else in the system will notice a dead schedule: the scheduler simply
 /// does not fire, and silence is indistinguishable from "nothing to report".
 pub fn check_heartbeats(db: &Database, now_iso: &str) -> Result<Vec<Finding>> {
-    let now = beijing_now();
+    let now = chrono::DateTime::parse_from_rfc3339(now_iso)?;
+    let previous = db.active_heartbeats()?;
     let mut out = Vec::new();
 
     for bot in db.list_bots()? {
@@ -473,9 +524,7 @@ pub fn check_heartbeats(db: &Database, now_iso: &str) -> Result<Vec<Finding>> {
         if !bot.enabled || spec.health.expected_every_seconds == 0 {
             continue;
         }
-        let Some(last) = bot.last_run_at.as_deref() else {
-            continue; // never ran yet: not a missed heartbeat
-        };
+        let last = bot.last_run_at.as_deref().unwrap_or(&bot.created_at);
         let Ok(last_dt) = chrono::DateTime::parse_from_rfc3339(last) else {
             continue;
         };
@@ -494,7 +543,8 @@ pub fn check_heartbeats(db: &Database, now_iso: &str) -> Result<Vec<Finding>> {
             severity: Severity::High,
             title: "Bot 未按预期运行".to_string(),
             summary: format!(
-                "上次运行 {}，已超过期望间隔 {} 秒（宽限 {} 秒）",
+                "{} {}，已超过期望间隔 {} 秒（宽限 {} 秒）",
+                if bot.last_run_at.is_some() { "上次运行" } else { "从未运行，创建于" },
                 last, spec.health.expected_every_seconds, spec.health.grace_seconds
             ),
             url: None,
@@ -506,14 +556,24 @@ pub fn check_heartbeats(db: &Database, now_iso: &str) -> Result<Vec<Finding>> {
             confidence: 1.0,
             provenance: Provenance::Rule,
             state: "new".to_string(),
-            fingerprint: sha256_hex(&format!("{now_iso}{subject}")),
+            fingerprint: sha256_hex(&format!("{last}|{subject}|{}|{}",
+                spec.health.expected_every_seconds, spec.health.grace_seconds)),
             first_seen_at: now_iso.to_string(),
             last_seen_at: now_iso.to_string(),
         });
     }
 
-    if !out.is_empty() {
-        db.upsert_findings(&out)?;
+    let changed: Vec<_> = out.iter().filter(|finding| {
+        !previous.iter().any(|old| old.id == finding.id && old.fingerprint == finding.fingerprint)
+    }).cloned().collect();
+    db.upsert_findings(&changed)?;
+    for finding in &changed {
+        db.set_finding_state(&finding.id, "new")?;
+    }
+    for old in previous {
+        if !out.iter().any(|finding| finding.id == old.id) {
+            db.set_finding_state(&old.id, "resolved")?;
+        }
     }
     Ok(out)
 }
@@ -708,8 +768,18 @@ pub async fn run(
 
     // --- 1. observe
     let (observations, mut source_errors) = observe(db, paths, bot, spec, opts).await?;
+    if opts.cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+        anyhow::bail!("任务已手动停止");
+    }
 
     // --- 2. judge (pure, with prior lookups supplied from the DB)
+    emit_progress(
+        &opts.progress,
+        &bot.id,
+        "judge",
+        format!("分析 {} 条观察数据…", observations.len()),
+        None,
+    );
     let history_lookup = |first: &Observation, limit: usize| {
         db.observations_before(first, limit).unwrap_or_default()
     };
@@ -731,7 +801,6 @@ pub async fn run(
     );
 
     let source_count = spec.sources.iter().filter(|source| source.enabled).count();
-    let all_failed = source_errors.len() == source_count;
 
     // --- 2b. escalation: only the items no rule could decide
     if !opts.dry_run && spec.judge.escalate_below > 0.0 {
@@ -765,10 +834,61 @@ pub async fn run(
         db.upsert_findings(&findings)?;
     }
 
-    // --- 3. notify
-    let deliveries = notify(db, paths, bot, spec, &findings, opts).await?;
+    // Check agent delta / next_memory if an agent_text observation ran.
+    let agent_obs = observations
+        .iter()
+        .find(|o| o.kind == "agent_text" && o.payload.get("failed").and_then(|v| v.as_f64()) != Some(1.0));
+    let agent_delta = agent_obs
+        .and_then(|o| o.payload.get("delta").and_then(|v| v.as_str()))
+        .map(str::to_string);
+    let agent_next_memory = agent_obs
+        .and_then(|o| o.payload.get("next_memory").and_then(|v| v.as_str()))
+        .map(str::to_string)
+        .filter(|s| !s.trim().is_empty());
+    let is_agent_unchanged = agent_delta.as_deref() == Some("unchanged");
+    let skip_notify_for_unchanged = is_agent_unchanged && bot.config.quiet_when_unchanged;
 
-    // --- status
+    // --- 3. notify
+    emit_progress(
+        &opts.progress,
+        &bot.id,
+        "notify",
+        if skip_notify_for_unchanged {
+            "无新增变化，已静默跳过推送".to_string()
+        } else {
+            format!("生成结果与投递（{} 条结论）", findings.len())
+        },
+        None,
+    );
+    let deliveries = if skip_notify_for_unchanged {
+        vec![crate::models::DeliveryResult {
+            channel_id: "quiet".to_string(),
+            status: "skipped_unchanged".to_string(),
+            detail: "无新增变化，已静默".to_string(),
+        }]
+    } else {
+        notify(db, paths, bot, spec, &findings, opts).await?
+    };
+
+    // CLI adapters preserve output on failure, so their results can include errors.
+    for source in spec.sources.iter().filter(|source| source.enabled) {
+        let tracks_execution = source.adapter == "agent"
+            || (source.adapter == "cli" && source.params["script_command"].is_string());
+        if !tracks_execution {
+            continue;
+        }
+        if let Some(failed) = observations.iter().find(|obs| {
+            obs.source_id == source.id && obs.payload["failed"].as_f64() == Some(1.0)
+        }) {
+            source_errors.push((
+                source.id.clone(),
+                failed.payload["error"].as_str().unwrap_or("任务执行失败").to_owned(),
+            ));
+        }
+    }
+    let all_failed = spec.sources.iter().filter(|source| source.enabled).all(|source| {
+        source_errors.iter().any(|(id, _)| id == &source.id)
+    });
     let status = if all_failed {
         "failed"
     } else if !source_errors.is_empty() {
@@ -776,17 +896,10 @@ pub async fn run(
     } else {
         "ok"
     };
-    let err_msg = if source_errors.is_empty() {
-        None
-    } else {
-        Some(
-            source_errors
-                .iter()
-                .map(|(s, e)| format!("{s}: {e}"))
-                .collect::<Vec<_>>()
-                .join("; "),
-        )
-    };
+    let err_msg = (!source_errors.is_empty()).then(|| {
+        source_errors.iter().map(|(id, error)| format!("{id}: {error}"))
+            .collect::<Vec<_>>().join("; ")
+    });
 
     let finished_at = format_beijing_sec(beijing_now());
     let high_count = findings
@@ -811,13 +924,18 @@ pub async fn run(
     let output = BotRunOutput {
         kind: "observation".to_string(),
         title: format!("{} ({digest_date})", bot.name),
-        summary: format!("{} 条观察 · {} 条结论", observations.len(), findings.len()),
+        summary: if skip_notify_for_unchanged {
+            "无新增变化（已静默）".to_string()
+        } else {
+            format!("{} 条观察 · {} 条结论", observations.len(), findings.len())
+        },
         item_count: findings.len(),
         markdown: md,
         payload: json!({
             "observation_count": observations.len(),
             "observations": observations,
             "findings": findings,
+            "delta": agent_delta,
             "source_errors": source_errors.iter().map(|(s,e)| json!({"source": s, "error": e})).collect::<Vec<_>>(),
         }),
     };
@@ -853,6 +971,20 @@ pub async fn run(
     };
 
     if !opts.dry_run {
+        if bot.config.memory_enabled && status == "ok" {
+            if let Some(mem_md) = agent_next_memory.as_deref() {
+                let delta_val = agent_delta.as_deref().unwrap_or("changed");
+                let _ = db.upsert_bot_memory(
+                    &bot.id,
+                    mem_md,
+                    "{}",
+                    delta_val,
+                    Some(run_id),
+                    &finished_at,
+                );
+                crate::memory::write_memory_file(&paths.data_dir, &bot.id, mem_md);
+            }
+        }
         let _ = db.prune_observations(&format_beijing_sec(now - Duration::days(8)));
         let _ = db.promote_ready_escalations(3, 7, &finished_at);
     }
@@ -875,5 +1007,9 @@ pub async fn run(
         digest: None,
         deliveries,
         error: err_msg,
+        parent_run_id: None,
+        parent_bot_id: None,
+        root_run_id: None,
+        chain_depth: 0,
     })
 }

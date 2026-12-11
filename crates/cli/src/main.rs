@@ -303,12 +303,22 @@ enum ConfigAction {
     },
 }
 
+fn check_bot_run_status(run: &faro_core::BotRunRecord) -> Result<()> {
+    if run.status == "failed" {
+        bail!("Bot '{}' 执行失败：{}", run.bot_id, run.error.as_deref().unwrap_or("请查看运行记录"));
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     let paths = RuntimePaths::discover(cli.data_dir, None);
     let db = Database::open(&paths.db_path)?;
     ensure_initialized(&db, &paths)?;
+    if let Err(error) = faro_core::agent_cli::remove_legacy_explore_files(&paths.data_dir) {
+        eprintln!("Faro 无法清理旧探索文件：{error}");
+    }
 
     match cli.command {
         Commands::Daemon { run_now } => {
@@ -350,9 +360,16 @@ async fn main() -> Result<()> {
             tokio::select! {
                 _ = run_scheduler_loop(paths_cl, controller, |tick| {
                     let ts = format_beijing_sec(beijing_now());
-                    if let Some(e) = tick.error {
+                    if let Some(findings) = tick.health {
+                        for finding in findings {
+                            eprintln!("[{ts}] bot={} {} · {}", finding.bot_id, finding.title, finding.summary);
+                        }
+                    } else if let Some(e) = tick.error {
                         eprintln!("[{ts}] {} schedule={}: {e}", tick.event, tick.schedule_id);
                     } else {
+                        if let Some(status) = tick.status {
+                            println!("[{ts}] schedule={} status={status}", tick.schedule_id);
+                        }
                         for r in &tick.runs {
                             println!(
                                 "[{ts}] {} schedule={} bot={} status={} focus={} secondary={}",
@@ -382,6 +399,7 @@ async fn main() -> Result<()> {
                     deliver: true,
                     schedule_id: None,
                     trigger_type: "cli".to_string(),
+                    ..BotRunOptions::default()
                 };
                 let run_rec = run_bot(&db, &paths, &bot_id, &opts).await?;
                 if args.json {
@@ -394,6 +412,7 @@ async fn main() -> Result<()> {
                         println!("  - {}: [{}] {}", d.channel_id, d.status, d.detail);
                     }
                 }
+                check_bot_run_status(&run_rec)?;
             } else {
                 let opts = RunOptions {
                     date: args.date,
@@ -594,6 +613,7 @@ async fn main() -> Result<()> {
                     } else {
                         println!("{}", rec.output.markdown);
                     }
+                    check_bot_run_status(&rec)?;
                 }
                 BotsAction::Delete { id } => {
                     if !db.delete_bot(&id, &now_iso)? {

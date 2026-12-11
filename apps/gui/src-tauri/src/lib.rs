@@ -2,6 +2,7 @@ use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashMap;
 use tauri::{
+    image::Image,
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     AppHandle, Emitter, Manager, State, WindowEvent,
@@ -9,15 +10,20 @@ use tauri::{
 use faro_core::{
     config::{beijing_now, format_beijing_sec, AppSettings, RuntimePaths},
     current_scheduler_state, ensure_initialized, ingest_external_file,
-    list_schedules_with_next, preview_bot_digest, run_bot, run_schedule_now, run_scheduler_loop,
-    BotConfig, BotRecord, BotRunOptions, BotRunRecord, DailyDigest, Database, ScheduleRecord,
-    SchedulerController, SchedulerState, SourceConfig, SourceRecord, StatusSummary, ToolRecord,
+    list_schedules_with_next, preview_bot_digest, run_bot, run_schedule_now_with_callbacks,
+    run_scheduler_loop_with_callbacks, trigger_downstream_chains, validate_chain_trigger,
+    BotConfig, BotMemoryRecord, BotRecord, BotRunOptions, BotRunRecord, ChainCallback,
+    DailyDigest, Database, ProgressCallback, ScheduleRecord, SchedulerController, SchedulerState,
+    SourceConfig, SourceRecord, StatusSummary, ToolRecord,
 };
+mod pty;
+
 use faro_core::models::BotSpec;
 
 struct AppState {
     paths: RuntimePaths,
     scheduler: SchedulerController,
+    pty: pty::PtyManager,
 }
 
 #[derive(Serialize)]
@@ -28,6 +34,7 @@ struct WorkspaceBootstrapPayload {
     tools: Vec<ToolRecord>,
     settings: AppSettings,
     latest_runs: HashMap<String, BotRunRecord>,
+    health_findings: Vec<faro_core::Finding>,
     status: StatusSummary,
     scheduler: SchedulerState,
     running_bot_ids: Vec<String>,
@@ -148,6 +155,7 @@ async fn bootstrap_workspace(
         tools,
         settings,
         latest_runs,
+        health_findings: db.active_heartbeats().map_err(|e| e.to_string())?,
         status,
         scheduler,
         running_bot_ids: state.scheduler.running_bot_ids(),
@@ -189,6 +197,14 @@ async fn create_bot(
             &now_iso,
         )
         .map_err(|e| e.to_string())?;
+    if let Some(ref trigger) = config.chain_trigger {
+        if trigger.enabled {
+            if let Err(err) = validate_chain_trigger(&db, &bot.id, trigger) {
+                let _ = db.delete_bot(&bot.id, &now_iso);
+                return Err(err.to_string());
+            }
+        }
+    }
     let bots = workspace_bots(&db)?;
     Ok(BotMutatedPayload { bot, bots })
 }
@@ -205,6 +221,9 @@ async fn update_bot(
     spec: Option<BotSpec>,
 ) -> Result<BotMutatedPayload, String> {
     let db = Database::open(&state.paths.db_path).map_err(|e| e.to_string())?;
+    if let Some(ref trigger) = config.chain_trigger {
+        validate_chain_trigger(&db, id.trim(), trigger).map_err(|e| e.to_string())?;
+    }
     let now_iso = format_beijing_sec(beijing_now());
     let bot = db
         .upsert_bot_with_spec(
@@ -232,6 +251,7 @@ async fn delete_bot(
     let now_iso = format_beijing_sec(beijing_now());
     db.delete_bot(&bot_id, &now_iso)
         .map_err(|e| e.to_string())?;
+    state.pty.close_missing(&db);
     let bots = workspace_bots(&db)?;
     let schedules = list_schedules_with_next(&db).map_err(|e| e.to_string())?;
     state.scheduler.wake();
@@ -240,15 +260,16 @@ async fn delete_bot(
 
 #[tauri::command]
 async fn run_bot_now(
+    app: AppHandle,
     state: State<'_, AppState>,
     bot_id: String,
     hours: Option<i64>,
     all_high: Option<bool>,
     dry_run: Option<bool>,
 ) -> Result<RunBotPayload, String> {
-    if !state.scheduler.try_acquire_bot(&bot_id) {
+    let Some(cancel) = state.scheduler.acquire_bot_with_cancel(&bot_id) else {
         return Err(format!("Bot '{bot_id}' 正在执行中，请稍候"));
-    }
+    };
 
     let db = match Database::open(&state.paths.db_path) {
         Ok(d) => d,
@@ -265,6 +286,10 @@ async fn run_bot_now(
         }
     }
 
+    let app_for_progress = app.clone();
+    let progress = ProgressCallback::new(move |ev| {
+        let _ = app_for_progress.emit("bot-run-progress", &ev);
+    });
     let opts = BotRunOptions {
         lookback_hours: hours,
         all_high,
@@ -272,12 +297,49 @@ async fn run_bot_now(
         deliver: true,
         schedule_id: None,
         trigger_type: "manual".to_string(),
+        progress: Some(progress),
+        cancel: Some(cancel.clone()),
         ..BotRunOptions::default()
     };
-    let res = run_bot(&db, &state.paths, &bot_id, &opts).await;
+    let res = tokio::select! {
+        r = run_bot(&db, &state.paths, &bot_id, &opts) => r,
+        _ = cancel.cancelled() => Err(anyhow::anyhow!("任务已手动停止")),
+    };
     state.scheduler.release_bot(&bot_id);
 
-    let run = res.map_err(|e| e.to_string())?;
+    let mut run = res.map_err(|e| e.to_string())?;
+    state.pty.close_missing(&db);
+    let dry_run_flag = dry_run.unwrap_or(false);
+    if !dry_run_flag && run.id > 0 {
+        let _ = db.update_bot_run_chain_meta(run.id, None, None, Some(run.id), 0);
+        run.root_run_id = Some(run.id);
+        if let Ok(Some(upstream_bot)) = db.get_bot(&bot_id) {
+            let paths_chain = state.paths.clone();
+            let ctrl_chain = state.scheduler.clone();
+            let run_chain = run.clone();
+            let app_prog = app.clone();
+            let app_chain = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let progress_cb = ProgressCallback::new(move |ev| {
+                    let _ = app_prog.emit("bot-run-progress", &ev);
+                });
+                let chain_cb = ChainCallback::new(move |ev| {
+                    let _ = app_chain.emit("bot-chain-event", &ev);
+                });
+                trigger_downstream_chains(
+                    &paths_chain,
+                    &ctrl_chain,
+                    upstream_bot,
+                    run_chain.clone(),
+                    run_chain.id,
+                    0,
+                    Some(progress_cb),
+                    Some(chain_cb),
+                )
+                .await;
+            });
+        }
+    }
     let bots = workspace_bots(&db)?;
     let status = db.status_summary().map_err(|e| e.to_string())?;
     let scheduler = current_scheduler_state(&db, state.scheduler.is_running())
@@ -292,6 +354,31 @@ async fn run_bot_now(
 }
 
 #[tauri::command]
+async fn get_bot_memory(
+    state: State<'_, AppState>,
+    bot_id: String,
+) -> Result<Option<BotMemoryRecord>, String> {
+    let db = Database::open(&state.paths.db_path).map_err(|e| e.to_string())?;
+    db.get_bot_memory(&bot_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn clear_bot_memory(
+    state: State<'_, AppState>,
+    bot_id: String,
+) -> Result<bool, String> {
+    let db = Database::open(&state.paths.db_path).map_err(|e| e.to_string())?;
+    let removed = db.clear_bot_memory(&bot_id).map_err(|e| e.to_string())?;
+    faro_core::memory::remove_memory_file(&state.paths.data_dir, &bot_id);
+    Ok(removed)
+}
+
+#[tauri::command]
+async fn stop_bot_run(state: State<'_, AppState>, bot_id: String) -> Result<bool, String> {
+    Ok(state.scheduler.cancel_bot(&bot_id))
+}
+
+#[tauri::command]
 async fn get_bot_runs(
     state: State<'_, AppState>,
     bot_id: String,
@@ -300,6 +387,129 @@ async fn get_bot_runs(
     let db = Database::open(&state.paths.db_path).map_err(|e| e.to_string())?;
     db.list_bot_runs(&bot_id, limit.unwrap_or(20))
         .map_err(|e| e.to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+async fn pty_spawn(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    session_id: String,
+    bot_id: String,
+    run_id: i64,
+    cli_id: String,
+    model: String,
+    cols: u16,
+    rows: u16,
+) -> Result<pty::PtySpawnPayload, String> {
+    if session_id.len() != 36
+        || !session_id.bytes().all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+    {
+        return Err("终端会话标识无效".to_string());
+    }
+    if !model.is_empty()
+        && (model.starts_with('-') || model.chars().any(|c| c.is_control() || c.is_whitespace()))
+    {
+        return Err("请选择有效的模型".to_string());
+    }
+    let db = Database::open(&state.paths.db_path).map_err(|e| e.to_string())?;
+    let run = db
+        .get_bot_run(&bot_id, run_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "这条运行记录已不存在".to_string())?;
+    let bot_name = db
+        .get_bot(&bot_id)
+        .map_err(|e| e.to_string())?
+        .map(|b| b.name)
+        .unwrap_or_else(|| bot_id.clone());
+
+    let (command, cli_name, full_path) =
+        faro_core::agent_cli::resolve_cli_command(&cli_id).map_err(|e| format!("{e:#}"))?;
+
+    let saved_session = faro_core::agent_cli::extract_run_session(&run);
+    let can_resume = saved_session.as_ref().and_then(|sess| {
+        if sess.cli_id != cli_id {
+            return None;
+        }
+        let cwd_path = std::path::PathBuf::from(&sess.cwd);
+        if !cwd_path.is_dir() {
+            return None;
+        }
+        if cli_id == "pi" && !std::path::Path::new(&sess.session_id).is_file() {
+            return None;
+        }
+        faro_core::agent_cli::resume_cli_args(&cli_id, &model, &sess.session_id)
+            .map(|args| (cwd_path, args))
+    });
+
+    let (work_dir, args, explored) = if let Some((cwd_path, resume_args)) = can_resume {
+        (cwd_path, resume_args, None)
+    } else {
+        let explore_dir = tempfile::Builder::new().prefix("faro-explore-").tempdir()
+            .map_err(|e| e.to_string())?;
+        let dir = faro_core::agent_cli::prepare_explore_dir(explore_dir.path(), &bot_name, &run)
+            .map_err(|e| format!("{e:#}"))?;
+        let mut fallback_args = faro_core::agent_cli::interactive_cli_args(&cli_id, &model, "");
+        if cli_id == "claude" || cli_id == "pi" {
+            fallback_args.push("--append-system-prompt".to_string());
+            fallback_args.push(
+                "当前目录的 run.md 和 run.json 是本次 Bot 运行的完整结果，AGENTS.md/CLAUDE.md 已附带上下文。不要主动总结，直接等待并回答用户追问。".to_string(),
+            );
+        }
+        (dir, fallback_args, Some(explore_dir))
+    };
+    let resumed = explored.is_none();
+
+    state
+        .pty
+        .spawn(
+            app,
+            session_id,
+            bot_id,
+            run_id,
+            explored,
+            &command,
+            &args,
+            &work_dir,
+            &full_path,
+            &cli_id,
+            &cli_name,
+            resumed,
+            cols,
+            rows,
+        )
+        .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+async fn pty_write(
+    state: State<'_, AppState>,
+    session_id: String,
+    data: String,
+) -> Result<(), String> {
+    state
+        .pty
+        .write(&session_id, &data)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn pty_resize(
+    state: State<'_, AppState>,
+    session_id: String,
+    cols: u16,
+    rows: u16,
+) -> Result<(), String> {
+    state
+        .pty
+        .resize(&session_id, cols, rows)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn pty_close(state: State<'_, AppState>, session_id: String) -> Result<(), String> {
+    state.pty.close(&session_id);
+    Ok(())
 }
 
 #[tauri::command]
@@ -311,6 +521,7 @@ async fn delete_bot_run(
     let db = Database::open(&state.paths.db_path).map_err(|e| e.to_string())?;
     db.delete_bot_run(&bot_id, run_id)
         .map_err(|e| e.to_string())?;
+    state.pty.close_missing(&db);
     let runs = db.list_bot_runs(&bot_id, 25).map_err(|e| e.to_string())?;
     let latest_run = runs.first().cloned();
     let bots = workspace_bots(&db)?;
@@ -328,6 +539,7 @@ async fn clear_bot_runs(
 ) -> Result<BotRunsMutatedPayload, String> {
     let db = Database::open(&state.paths.db_path).map_err(|e| e.to_string())?;
     db.clear_bot_runs(&bot_id).map_err(|e| e.to_string())?;
+    state.pty.close_missing(&db);
     let runs = Vec::new();
     let bots = workspace_bots(&db)?;
     Ok(BotRunsMutatedPayload {
@@ -412,17 +624,26 @@ async fn delete_schedule(
 
 #[tauri::command]
 async fn execute_schedule_now(
+    app: AppHandle,
     state: State<'_, AppState>,
     schedule_id: String,
 ) -> Result<RunSchedulePayload, String> {
     let db = Database::open(&state.paths.db_path).map_err(|e| e.to_string())?;
-    let runs = run_schedule_now(
+    let app_prog = app.clone();
+    let app_chain = app.clone();
+    let runs = run_schedule_now_with_callbacks(
         &db,
         &state.paths,
         &state.scheduler,
         &schedule_id,
         "manual",
         None,
+        Some(ProgressCallback::new(move |ev| {
+            let _ = app_prog.emit("bot-run-progress", &ev);
+        })),
+        Some(ChainCallback::new(move |ev| {
+            let _ = app_chain.emit("bot-chain-event", &ev);
+        })),
     )
     .await
     .map_err(|e| e.to_string())?;
@@ -537,77 +758,16 @@ async fn list_tools(state: State<'_, AppState>) -> Result<Vec<ToolRecord>, Strin
     db.list_tools().map_err(|e| e.to_string())
 }
 
-/// What the `agent` adapter would actually launch on this machine.
+/// 探测本机 Agent CLI，并通过各自的原生接口读取模型列表。
 ///
-/// The adapter shells out to a bridge script that prefers the Python
-/// `claude-agent-sdk` and falls back to the `claude` CLI. Which of those exist
-/// is machine-specific, so the editor asks rather than guessing — "Agent" is
-/// not a vendor picker, it is "whatever this box has".
-#[derive(serde::Serialize)]
-struct AgentRuntimeInfo {
-    python: Option<String>,
-    sdk: bool,
-    cli: Option<String>,
-    bridge_script: String,
-    /// Human-readable summary of what will be used, or what is missing.
-    summary: String,
-    available: bool,
-}
-
+/// 用补全过的 PATH：GUI 进程从 Finder 启动时只有 /usr/bin:/bin:/usr/sbin:/sbin，
+/// 用户装在 ~/.local/bin、Homebrew 里的 CLI 一概看不见。
 #[tauri::command]
-async fn detect_agent_runtime(state: State<'_, AppState>) -> Result<AgentRuntimeInfo, String> {
-    use std::process::Command;
-
-    let which = |bin: &str| -> Option<String> {
-        let out = Command::new("sh")
-            .arg("-c")
-            .arg(format!("command -v {bin}"))
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        (!path.is_empty()).then_some(path)
-    };
-
-    let python = which("python3");
-    // The SDK is imported by the bridge, so ask that same interpreter.
-    let sdk = python
-        .as_ref()
-        .map(|py| {
-            Command::new(py)
-                .args(["-c", "import claude_agent_sdk"])
-                .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false)
-        })
-        .unwrap_or(false);
-    let cli = which("claude");
-
-    let bridge = faro_core::bots::agent_task::resolve_bridge_script("", &state.paths);
-
-    let (summary, available) = if sdk {
-        ("通过 Python SDK（claude-agent-sdk）在进程内运行".to_string(), true)
-    } else if cli.is_some() {
-        ("通过本机 claude 命令行运行".to_string(), true)
-    } else if python.is_none() {
-        ("本机未找到 python3，Agent 数据源无法运行".to_string(), false)
-    } else {
-        (
-            "既无 claude-agent-sdk 也无 claude 命令，Agent 数据源无法运行".to_string(),
-            false,
-        )
-    };
-
-    Ok(AgentRuntimeInfo {
-        python,
-        sdk,
-        cli,
-        bridge_script: bridge.display().to_string(),
-        summary,
-        available,
-    })
+async fn detect_agent_clis() -> Result<Vec<faro_core::agent_cli::DetectedAgentCli>, String> {
+    let path = std::env::var("PATH").unwrap_or_default();
+    let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_default();
+    let full_path = faro_core::agent_cli::augmented_path(&path, &home);
+    Ok(faro_core::agent_cli::detect_agent_clis(&full_path).await)
 }
 
 #[tauri::command]
@@ -692,6 +852,39 @@ fn show_main_window(app: &AppHandle) {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn macos_tray_template_image() -> Image<'static> {
+    // A transparent 18×18 RGBA template glyph. macOS ignores the RGB values
+    // and recolors opaque pixels for the current menu-bar appearance.
+    const SIZE: usize = 18;
+    let mut rgba = vec![0u8; SIZE * SIZE * 4];
+    let set = |rgba: &mut [u8], x: usize, y: usize| {
+        let offset = (y * SIZE + x) * 4;
+        rgba[offset] = 0;
+        rgba[offset + 1] = 0;
+        rgba[offset + 2] = 0;
+        rgba[offset + 3] = 255;
+    };
+
+    for y in 3..16 {
+        for x in 4..7 {
+            set(&mut rgba, x, y);
+        }
+    }
+    for x in 4..15 {
+        set(&mut rgba, x, 3);
+    }
+    for x in 4..12 {
+        set(&mut rgba, x, 8);
+    }
+    set(&mut rgba, 14, 14);
+    set(&mut rgba, 15, 14);
+    set(&mut rgba, 14, 15);
+    set(&mut rgba, 15, 15);
+
+    Image::new_owned(rgba, SIZE as u32, SIZE as u32)
+}
+
 pub fn run() {
     let paths = RuntimePaths::discover(None, None);
     let controller = SchedulerController::new();
@@ -700,10 +893,14 @@ pub fn run() {
         .manage(AppState {
             paths: paths.clone(),
             scheduler: controller.clone(),
+            pty: pty::PtyManager::default(),
         })
         .setup(move |app| {
             let db = Database::open(&paths.db_path)?;
             ensure_initialized(&db, &paths)?;
+            if let Err(error) = faro_core::agent_cli::remove_legacy_explore_files(&paths.data_dir) {
+                eprintln!("Faro 无法清理旧探索文件：{error}");
+            }
 
             let show_i = MenuItem::with_id(app, "show", "打开 Faro", true, None::<&str>)?;
             let run_i = MenuItem::with_id(app, "run_now", "运行当前 Bot", true, None::<&str>)?;
@@ -713,6 +910,8 @@ pub fn run() {
             let mut tray_builder = TrayIconBuilder::new()
                 .menu(&menu)
                 .tooltip("Faro — 确定性优先的观察系统")
+                // macOS 菜单栏图标必须是无背景的 Template Image；系统会按
+                // 浅色/深色菜单栏自动着色，不能直接复用带深色方底的 App Icon。
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "show" => show_main_window(app),
                     "run_now" => {
@@ -720,6 +919,8 @@ pub fn run() {
                         let _ = app.emit("tray-run-now", ());
                     }
                     "quit" => {
+                        app.state::<AppState>().scheduler.power.shutdown();
+                        app.state::<AppState>().pty.close_all();
                         app.exit(0);
                     }
                     _ => {}
@@ -735,24 +936,57 @@ pub fn run() {
                     }
                 });
 
+            #[cfg(target_os = "macos")]
+            {
+                tray_builder = tray_builder.icon(macos_tray_template_image());
+            }
+            #[cfg(not(target_os = "macos"))]
             if let Some(icon) = app.default_window_icon() {
                 tray_builder = tray_builder.icon(icon.clone());
             }
             let _tray = tray_builder.build(app)?;
 
             let app_handle = app.handle().clone();
+            let app_prog = app.handle().clone();
+            let app_chain = app.handle().clone();
             let paths_bg = paths.clone();
+            let pty_app = app.handle().clone();
+            let pty_db_path = paths.db_path.clone();
+            tauri::async_runtime::spawn(async move {
+                let mut interval = tokio::time::interval(std::time::Duration::from_secs(15));
+                loop {
+                    interval.tick().await;
+                    let state = pty_app.state::<AppState>();
+                    if state.pty.has_sessions() {
+                        if let Ok(db) = Database::open(&pty_db_path) {
+                            state.pty.close_missing(&db);
+                        }
+                    }
+                }
+            });
             let ctrl_bg = controller.clone();
             tauri::async_runtime::spawn(async move {
-                run_scheduler_loop(paths_bg, ctrl_bg, move |tick| {
-                    let payload = serde_json::json!({
-                        "event": tick.event,
-                        "schedule_id": tick.schedule_id,
-                        "bot_ids": tick.runs.iter().map(|r| r.bot_id.clone()).collect::<Vec<_>>(),
-                        "error": tick.error,
-                    });
-                    let _ = app_handle.emit("scheduler-event", payload);
-                })
+                run_scheduler_loop_with_callbacks(
+                    paths_bg,
+                    ctrl_bg,
+                    Some(ProgressCallback::new(move |ev| {
+                        let _ = app_prog.emit("bot-run-progress", &ev);
+                    })),
+                    Some(ChainCallback::new(move |ev| {
+                        let _ = app_chain.emit("bot-chain-event", &ev);
+                    })),
+                    move |tick| {
+                        let payload = serde_json::json!({
+                            "event": tick.event,
+                            "schedule_id": tick.schedule_id,
+                            "bot_ids": tick.runs.iter().map(|r| r.bot_id.clone()).collect::<Vec<_>>(),
+                            "error": tick.error,
+                            "health_findings": tick.health,
+                            "status": tick.status,
+                        });
+                        let _ = app_handle.emit("scheduler-event", payload);
+                    },
+                )
                 .await;
             });
 
@@ -770,7 +1004,14 @@ pub fn run() {
             update_bot,
             delete_bot,
             run_bot_now,
+            stop_bot_run,
             get_bot_runs,
+            get_bot_memory,
+            clear_bot_memory,
+            pty_spawn,
+            pty_write,
+            pty_resize,
+            pty_close,
             delete_bot_run,
             clear_bot_runs,
             preview_bot_window,
@@ -786,9 +1027,14 @@ pub fn run() {
             upsert_tool,
             delete_tool,
             test_tool,
-            detect_agent_runtime,
+            detect_agent_clis,
             open_reports_folder
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                app.state::<AppState>().pty.close_all();
+            }
+        });
 }

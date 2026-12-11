@@ -1,4 +1,4 @@
-use crate::config::{format_beijing_sec, beijing_now, AppSettings};
+use crate::config::{beijing_now, format_beijing_sec, AppSettings};
 use crate::db::Database;
 use crate::http::HttpClient;
 use crate::models::{SummaryResult, Vulnerability};
@@ -36,23 +36,48 @@ pub async fn summarize_with_slot_with_prompt(
     vuln: &Vulnerability,
     prompt_override: Option<&str>,
 ) -> SummaryResult {
-    if !settings.llm_enabled || settings.llm_api_key.trim().is_empty() {
+    if settings.agent_runtime.is_none()
+        && (!settings.llm_enabled || settings.llm_api_key.trim().is_empty())
+    {
         return RuleSummarizer::summarize(vuln, "rule", None);
     }
 
     let (prompt_text, prompt_version) =
         load_prompt_and_version_with_override(prompts_dir, prompt_override);
-    let model = if settings.llm_model.trim().is_empty() {
+    let model = if let Some(runtime) = &settings.agent_runtime {
+        let model = if runtime.model.is_empty() {
+            "default"
+        } else {
+            &runtime.model
+        };
+        format!("{}/{model}", runtime.cli_id)
+    } else if settings.llm_model.trim().is_empty() {
         "gpt-4o-mini".to_string()
     } else {
         settings.llm_model.trim().to_string()
     };
+    let model_key = settings.agent_runtime.as_ref().map(|runtime| {
+        let config = serde_json::to_string(runtime).unwrap_or_default();
+        format!("cli:{}", crate::bots::sha256_hex(&config))
+    });
     let logical_key = format!(
         "summary:{}:{}:{}:{}",
-        vuln.canonical_key, vuln.content_hash, model, prompt_version
+        vuln.canonical_key,
+        vuln.content_hash,
+        model_key.as_deref().unwrap_or(&model),
+        prompt_version
     );
 
-    if let Ok(Some((receipt_id, resp_raw))) = db.get_completed_receipt(&logical_key) {
+    let fixed_model = settings
+        .agent_runtime
+        .as_ref()
+        .is_none_or(|rt| !rt.model.is_empty() && rt.model != "default");
+    let cached = if fixed_model {
+        db.get_completed_receipt(&logical_key).ok().flatten()
+    } else {
+        None
+    };
+    if let Some((receipt_id, resp_raw)) = cached {
         if let Some(parsed) = parse_and_verify(&resp_raw, vuln) {
             return SummaryResult {
                 vuln_key: vuln.canonical_key.clone(),
@@ -92,22 +117,9 @@ pub async fn summarize_with_slot_with_prompt(
         ]
     });
 
-    let endpoint = format!(
-        "{}/chat/completions",
-        settings.llm_base_url.trim_end_matches('/')
-    );
-    let auth_header = format!("Bearer {}", settings.llm_api_key.trim());
     let now_iso = format_beijing_sec(beijing_now());
 
-    match http
-        .post_json(
-            &endpoint,
-            &request_obj,
-            &[("Authorization", auth_header.as_str())],
-            Some(settings.llm_timeout_seconds),
-        )
-        .await
-    {
+    match crate::summarizer::chat_completion(settings, http, &request_obj).await {
         Ok(resp_json) => {
             let content = resp_json
                 .pointer("/choices/0/message/content")
@@ -204,6 +216,11 @@ fn parse_and_verify_with_reason(
     let clean = strip_code_fences(raw);
     let parsed: LlmSummaryPayload =
         serde_json::from_str(clean).map_err(|e| format!("invalid json response: {e}"))?;
-    verify_summary_grounded(&parsed.summary_zh, &parsed.impact, &parsed.action_advice, vuln)?;
+    verify_summary_grounded(
+        &parsed.summary_zh,
+        &parsed.impact,
+        &parsed.action_advice,
+        vuln,
+    )?;
     Ok(parsed)
 }

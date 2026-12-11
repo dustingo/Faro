@@ -6,6 +6,18 @@ use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_SOURCES_JSON: &str = include_str!("../../../config/sources.json");
 pub const DEFAULT_PROMPT_MD: &str = include_str!("../../../config/prompts/vuln_summary.md");
+pub const DEFAULT_AGENT_PROMPT_MD: &str = include_str!("../../../config/prompts/agent_system.md");
+
+/// Agent 档的系统提示词。它约束的是「怎么交付」，与 Bot 的任务指令（「查什么」）
+/// 分工不同，所以不挂在单个 Bot 上，而是随模板走：磁盘上的
+/// `prompts/agent_system.md` 优先，缺失时回落到编译进二进制的内置副本。
+pub fn load_agent_system_prompt(prompts_dir: Option<&Path>) -> String {
+    prompts_dir
+        .map(|d| d.join("agent_system.md"))
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_AGENT_PROMPT_MD.to_string())
+}
 
 pub fn beijing_tz() -> FixedOffset {
     FixedOffset::east_opt(8 * 3600).expect("valid +08:00 offset")
@@ -52,6 +64,116 @@ pub fn resolve_window(
     Ok((beijing_today_str(now), start, end))
 }
 
+/// 一条模型连接 = 一个可被 Bot 直接选用的凭据组合。
+///
+/// 它存在的理由：Base URL / Model / API Key 是**账号级**的东西，不属于任何一个
+/// Bot。放在全局设置里维护一份，Bot 只存 `model_connection_id`，换 key 只改一处，
+/// 也不会有把同一个 key 抄进十个 Bot 的情况。
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct ModelConnection {
+    pub id: String,
+    pub name: String,
+    /// `anthropic` 可以给 Agent 档用；`openai` 只走 OpenAI 兼容的 chat 接口。
+    pub provider: String,
+    pub base_url: String,
+    pub api_key: String,
+    pub model: String,
+}
+
+impl ModelConnection {
+    pub fn is_anthropic(&self) -> bool {
+        self.provider.trim().eq_ignore_ascii_case("anthropic")
+    }
+
+    /// 摘要链路只要求「OpenAI 兼容」，两种 provider 都能走。
+    pub fn is_chat_capable(&self) -> bool {
+        !self.base_url.trim().is_empty() || self.is_anthropic()
+    }
+}
+
+/// 提示词用途。Bot 只知道自己的类型，用途决定它能选哪些提示词。
+pub const PURPOSE_SUMMARY: &str = "summary";
+pub const PURPOSE_BRIEF: &str = "brief";
+pub const PURPOSE_AGENT: &str = "agent";
+
+pub fn purpose_of_bot_type(bot_type: &str) -> &'static str {    match bot_type {
+        "vuln_radar" | "radar" | "sentinel" => PURPOSE_SUMMARY,
+        "ai_brief" => PURPOSE_BRIEF,
+        "agent_task" | "custom" => PURPOSE_AGENT,
+        _ => PURPOSE_SUMMARY,
+    }
+}
+
+/// 一套可复用的提示词。和模型连接同理：它属于工作台，不属于某个 Bot。
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct PromptProfile {
+    pub id: String,
+    pub name: String,
+    /// `summary` / `brief` / `agent`，决定它出现在哪一类 Bot 的选择列表里。
+    pub purpose: String,
+    pub text: String,
+}
+
+/// ai_brief 的默认系统提示词。以前它是写死在 `ai_brief.rs` 里的一行字面量，
+/// 用户在界面上看不到也改不了。
+pub const DEFAULT_BRIEF_PROMPT_MD: &str =
+    "你是一个精准的自动化简报助手，请根据任务说明与参考材料输出条理清晰的中文 Markdown 报告。";
+
+/// 首次启动时预置的三套提示词。
+///
+/// 不预置的话，全局「提示词」列表是空的，Bot 那边只显示「还没有这类提示词」——
+/// 等于把"从零写一份提示词"这件事又丢回给用户。预置的内容就是程序内置的默认值，
+/// 摆出来让人可以直接改。
+pub fn default_prompt_profiles() -> Vec<PromptProfile> {
+    vec![
+        PromptProfile {
+            id: "builtin_summary".to_string(),
+            name: "内置 · 漏洞摘要".to_string(),
+            purpose: PURPOSE_SUMMARY.to_string(),
+            text: DEFAULT_PROMPT_MD.to_string(),
+        },
+        PromptProfile {
+            id: "builtin_brief".to_string(),
+            name: "内置 · 定时简报".to_string(),
+            purpose: PURPOSE_BRIEF.to_string(),
+            text: DEFAULT_BRIEF_PROMPT_MD.to_string(),
+        },
+        PromptProfile {
+            id: "builtin_agent".to_string(),
+            name: "内置 · Agent 交付规范".to_string(),
+            purpose: PURPOSE_AGENT.to_string(),
+            text: DEFAULT_AGENT_PROMPT_MD.to_string(),
+        },
+    ]
+}
+
+/// 一个可执行的 Agent 运行时：某台机器上的某个 CLI + 它要用的模型。
+///
+/// 和「模型连接」是两回事：模型连接是给摘要链路用的 HTTP 凭据，运行时是把整个
+/// 任务交给一个本机 CLI 去做。混在一个下拉里，用户根本不知道自己在选什么。
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct AgentRuntime {
+    pub id: String,
+    pub name: String,
+    /// 注册表里的 CLI id（`claude` / `codex` / …）。
+    pub cli_id: String,
+    /// 探测到的绝对路径。留空表示运行时按 PATH 找。
+    pub command: String,
+    /// `--model` 的取值；留空表示用该 CLI 的默认模型。
+    pub model: String,
+}
+
+/// 解析后真正拿去执行的那一份。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ResolvedAgentRuntime {
+    pub cli_id: String,
+    pub command: String,
+    pub model: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
@@ -67,6 +189,28 @@ pub struct AppSettings {
     pub llm_model: String,
     pub llm_timeout_seconds: u64,
 
+    /// 系统设置里维护的模型连接表。Bot 引用其中的 `id`，不复制凭据。
+    pub model_connections: Vec<ModelConnection>,
+    /// Bot 没指定连接时用哪一条。
+    pub default_connection_id: String,
+    /// 派生值：当前生效连接的 provider。由 `effective_settings_for_bot` 填，
+    /// 不落盘 —— 它永远可以从 `model_connections` + `default_connection_id` 重算。
+    #[serde(skip)]
+    pub model_provider: String,
+
+    /// 系统设置里维护的提示词。Bot 同样只引用 id。
+    pub prompt_profiles: Vec<PromptProfile>,
+    /// 兼容早期版本保存的共享 Agent 运行时。
+    pub agent_runtimes: Vec<AgentRuntime>,
+    /// 早期版本的共享默认运行时。
+    pub default_agent_runtime_id: String,
+    /// 派生值：当前 Bot 生效的运行时。不落盘。
+    #[serde(skip)]
+    pub agent_runtime: Option<ResolvedAgentRuntime>,
+    /// 派生值：当前 Bot 生效的 Agent 交付规范（为空则回落到磁盘/内置默认）。
+    #[serde(skip)]
+    pub agent_system_prompt: String,
+
     pub notify_enabled: bool,
     pub notify_channels: Vec<String>,
     pub webhook_feishu: String,
@@ -76,12 +220,30 @@ pub struct AppSettings {
     pub webhook_ops: String,
 
     pub egress_proxy_url: String,
+    pub proxy_filters_destinations: bool,
     pub http_timeout_seconds: u64,
     pub allow_private_network: bool,
     pub github_token: String,
     pub nvd_api_key: String,
     /// Maximum run history records kept per Bot (`0` = unlimited).
     pub max_runs_per_bot: usize,
+    /// Prevent idle system sleep while any Bot is actively running (allows screen lock & display off).
+    #[serde(default = "default_true")]
+    pub keep_awake_while_running: bool,
+    /// Prevent idle system sleep while plugged into AC power with active schedules.
+    #[serde(default)]
+    pub keep_awake_on_ac_watch: bool,
+    /// Catch-up window (hours) for missed schedules after system wake (`0` disables catch-up).
+    #[serde(default = "default_catch_up_hours")]
+    pub schedule_catch_up_hours: u32,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_catch_up_hours() -> u32 {
+    6
 }
 
 impl Default for AppSettings {
@@ -98,6 +260,14 @@ impl Default for AppSettings {
             llm_api_key: String::new(),
             llm_model: "deepseek-chat".to_string(),
             llm_timeout_seconds: 45,
+            model_connections: Vec::new(),
+            default_connection_id: String::new(),
+            model_provider: String::new(),
+            prompt_profiles: Vec::new(),
+            agent_runtimes: Vec::new(),
+            default_agent_runtime_id: String::new(),
+            agent_runtime: None,
+            agent_system_prompt: String::new(),
 
             notify_enabled: false,
             notify_channels: vec!["file".to_string()],
@@ -108,11 +278,15 @@ impl Default for AppSettings {
             webhook_ops: String::new(),
 
             egress_proxy_url: String::new(),
+            proxy_filters_destinations: false,
             http_timeout_seconds: 20,
             allow_private_network: false,
             github_token: String::new(),
             nvd_api_key: String::new(),
             max_runs_per_bot: 30,
+            keep_awake_while_running: true,
+            keep_awake_on_ac_watch: false,
+            schedule_catch_up_hours: 6,
         }
     }
 }
@@ -183,6 +357,9 @@ impl AppSettings {
             if !v.trim().is_empty() {
                 self.egress_proxy_url = v.trim().to_string();
             }
+        }
+        if let Ok(v) = std::env::var("FARO_PROXY_FILTERS_DESTINATIONS") {
+            self.proxy_filters_destinations = v.trim() == "true";
         }
         if let Ok(v) = std::env::var("ALLOW_PRIVATE_NETWORK_FETCH") {
             self.allow_private_network = v.trim() == "true";

@@ -8,10 +8,10 @@ use serde_json::Value;
 
 use crate::config::AppSettings;
 use crate::models::{
-    BotConfig, BotRecord, BotRunOutput, BotRunRecord, BotSpec, DailyDigest, DeliveryResult,
-    DeliveryRow, EscalationCacheEntry, Finding, Observation, Provenance, RawObservation,
-    ScheduleRecord, Severity, Sighting, SourceConfig, SourceRecord, SourceRunStat, StatusSummary,
-    ToolRecord, VulnScanParams, Vulnerability,
+    BotConfig, BotMemoryRecord, BotRecord, BotRunOutput, BotRunRecord, BotSpec, DailyDigest,
+    DeliveryResult, DeliveryRow, EscalationCacheEntry, Finding, Observation, Provenance,
+    RawObservation, ScheduleRecord, Severity, Sighting, SourceConfig, SourceRecord, SourceRunStat,
+    StatusSummary, ToolRecord, VulnScanParams, Vulnerability,
 };
 
 const SCHEMA_SQL: &str = r#"
@@ -249,6 +249,14 @@ CREATE TABLE IF NOT EXISTS schedules (
 
 -- Globally registered reusable capabilities (CLI / MCP / Skill).
 -- Defined once, referenced by many Bots via bots.config_json -> tool_ids.
+CREATE TABLE IF NOT EXISTS scheduled_bot_attempts (
+  schedule_id     TEXT NOT NULL REFERENCES schedules(id) ON DELETE CASCADE,
+  run_date        TEXT NOT NULL,
+  bot_id          TEXT NOT NULL,
+  status          TEXT NOT NULL,
+  PRIMARY KEY (schedule_id, run_date, bot_id)
+);
+
 CREATE TABLE IF NOT EXISTS tools (
   id              TEXT PRIMARY KEY,
   name            TEXT NOT NULL,
@@ -264,6 +272,15 @@ CREATE TABLE IF NOT EXISTS tools (
   exclusive       INTEGER NOT NULL DEFAULT 0,
   created_at      TEXT NOT NULL,
   updated_at      TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS bot_memory (
+  bot_id         TEXT PRIMARY KEY REFERENCES bots(id) ON DELETE CASCADE,
+  summary_md     TEXT NOT NULL DEFAULT '',
+  incidents_json TEXT NOT NULL DEFAULT '{}',
+  last_delta     TEXT NOT NULL DEFAULT '',
+  last_run_id    INTEGER,
+  updated_at     TEXT NOT NULL
 );
 "#;
 
@@ -306,6 +323,26 @@ impl Database {
         &self.db_path
     }
 
+    pub(crate) fn try_run_lock(&self, kind: &str, id: &str) -> Result<Option<std::fs::File>> {
+        let db_path = self.db_path.canonicalize()?;
+        let mut lock_dir = db_path.into_os_string();
+        lock_dir.push(".locks");
+        let lock_dir = PathBuf::from(lock_dir);
+        std::fs::create_dir_all(&lock_dir)?;
+        let id_hash = crate::bots::sha256_hex(id);
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(lock_dir.join(format!("{kind}-{id_hash}")))?;
+        match fs2::FileExt::try_lock_exclusive(&file) {
+            Ok(()) => Ok(Some(file)),
+            Err(err) if err.raw_os_error() == fs2::lock_contended_error().raw_os_error() => Ok(None),
+            Err(err) => Err(err.into()),
+        }
+    }
+
     fn connect(&self) -> Result<Connection> {
         let conn = Connection::open(&self.db_path)
             .with_context(|| format!("failed to open sqlite db {}", self.db_path.display()))?;
@@ -315,23 +352,29 @@ impl Database {
     }
 
     fn init_schema(&self) -> Result<()> {
-        let conn = self.connect()?;
-        conn.execute_batch(SCHEMA_SQL)?;
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute_batch(SCHEMA_SQL)?;
         // Additive migrations for databases created before a column existed.
         // `CREATE TABLE IF NOT EXISTS` will not add columns to an existing table.
         for (table, column, decl) in [
             ("tools", "exclusive", "INTEGER NOT NULL DEFAULT 0"),
             ("bots", "spec_json", "TEXT"),
+            ("bot_runs", "parent_run_id", "INTEGER"),
+            ("bot_runs", "parent_bot_id", "TEXT"),
+            ("bot_runs", "root_run_id", "INTEGER"),
+            ("bot_runs", "chain_depth", "INTEGER NOT NULL DEFAULT 0"),
         ] {
-            let has: i64 = conn.query_row(
+            let has: i64 = tx.query_row(
                 "SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?",
                 params![table, column],
                 |r| r.get(0),
             )?;
             if has == 0 {
-                conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl};"))?;
+                tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl};"))?;
             }
         }
+        tx.commit()?;
         Ok(())
     }
 
@@ -346,6 +389,40 @@ impl Database {
         };
         settings.apply_env_overrides();
         Ok(settings)
+    }
+
+    /// 首次启动时把内置提示词摆进全局「提示词」列表。
+    ///
+    /// 只在**第一次**执行 —— 用 `prompt_profiles_seeded` 这个标记位记住做过，
+    /// 而不是靠"列表为空"来判断：用户把三套都删掉是他自己的选择，不该下次启动
+    /// 又给他塞回来。
+    pub fn seed_prompt_profiles_if_empty(&self, now_iso: &str) -> Result<()> {
+        let conn = self.connect()?;
+        let seeded: Option<String> = conn
+            .query_row(
+                "SELECT value_json FROM settings WHERE key = 'prompt_profiles_seeded'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        drop(conn);
+        if seeded.as_deref() == Some("true") {
+            return Ok(());
+        }
+
+        let mut settings = self.get_settings()?;
+        if settings.prompt_profiles.is_empty() {
+            settings.prompt_profiles = crate::config::default_prompt_profiles();
+            self.save_settings(&settings, now_iso)?;
+        }
+
+        let conn = self.connect()?;
+        conn.execute(
+            "INSERT INTO settings (key, value_json, updated_at) VALUES ('prompt_profiles_seeded', 'true', ?)
+             ON CONFLICT(key) DO UPDATE SET value_json = 'true', updated_at = excluded.updated_at",
+            params![now_iso],
+        )?;
+        Ok(())
     }
 
     pub fn save_settings(&self, settings: &AppSettings, now_iso: &str) -> Result<()> {
@@ -1441,6 +1518,88 @@ impl Database {
         Ok(conn.last_insert_rowid())
     }
 
+    pub fn update_bot_run_chain_meta(
+        &self,
+        run_id: i64,
+        parent_run_id: Option<i64>,
+        parent_bot_id: Option<&str>,
+        root_run_id: Option<i64>,
+        chain_depth: u8,
+    ) -> Result<()> {
+        let conn = self.connect()?;
+        conn.execute(
+            "UPDATE bot_runs SET parent_run_id = ?, parent_bot_id = ?, root_run_id = ?, chain_depth = ? WHERE id = ?",
+            params![parent_run_id, parent_bot_id, root_run_id, chain_depth as i64, run_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_bot_memory(&self, bot_id: &str) -> Result<Option<BotMemoryRecord>> {
+        let conn = self.connect()?;
+        conn.query_row(
+            "SELECT bot_id, summary_md, incidents_json, last_delta, last_run_id, updated_at
+             FROM bot_memory WHERE bot_id = ?",
+            params![bot_id],
+            |r| {
+                Ok(BotMemoryRecord {
+                    bot_id: r.get("bot_id")?,
+                    summary_md: r.get("summary_md")?,
+                    incidents_json: r.get("incidents_json")?,
+                    last_delta: r.get("last_delta")?,
+                    last_run_id: r.get("last_run_id")?,
+                    updated_at: r.get("updated_at")?,
+                })
+            },
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn upsert_bot_memory(
+        &self,
+        bot_id: &str,
+        summary_md: &str,
+        incidents_json: &str,
+        last_delta: &str,
+        last_run_id: Option<i64>,
+        updated_at: &str,
+    ) -> Result<BotMemoryRecord> {
+        let conn = self.connect()?;
+        conn.execute(
+            "INSERT INTO bot_memory (bot_id, summary_md, incidents_json, last_delta, last_run_id, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?)
+             ON CONFLICT(bot_id) DO UPDATE SET
+               summary_md = excluded.summary_md,
+               incidents_json = excluded.incidents_json,
+               last_delta = excluded.last_delta,
+               last_run_id = excluded.last_run_id,
+               updated_at = excluded.updated_at",
+            params![bot_id, summary_md, incidents_json, last_delta, last_run_id, updated_at],
+        )?;
+        Ok(BotMemoryRecord {
+            bot_id: bot_id.to_string(),
+            summary_md: summary_md.to_string(),
+            incidents_json: incidents_json.to_string(),
+            last_delta: last_delta.to_string(),
+            last_run_id,
+            updated_at: updated_at.to_string(),
+        })
+    }
+
+    pub fn clear_bot_memory(&self, bot_id: &str) -> Result<bool> {
+        let conn = self.connect()?;
+        let changed = conn.execute("DELETE FROM bot_memory WHERE bot_id = ?", params![bot_id])?;
+        Ok(changed > 0)
+    }
+
+    pub fn get_bot_run(&self, bot_id: &str, run_id: i64) -> Result<Option<BotRunRecord>> {
+        Ok(self.connect()?.query_row(
+            "SELECT * FROM bot_runs WHERE bot_id = ? AND id = ?",
+            params![bot_id, run_id],
+            row_to_bot_run_record,
+        ).optional()?)
+    }
+
     pub fn list_bot_runs(&self, bot_id: &str, limit: usize) -> Result<Vec<BotRunRecord>> {
         let conn = self.connect()?;
         let mut stmt = conn.prepare(
@@ -1594,13 +1753,14 @@ impl Database {
         bot_ids: &[String],
         now_iso: &str,
     ) -> Result<ScheduleRecord> {
-        let conn = self.connect()?;
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let clamped_hour = hour.min(23) as i64;
         let clamped_minute = minute.min(59) as i64;
         let weekdays_json = serde_json::to_string(weekdays)?;
         let bot_ids_json = serde_json::to_string(bot_ids)?;
 
-        let prev: Option<(i64, i64, String)> = conn
+        let prev: Option<(i64, i64, String)> = tx
             .query_row(
                 "SELECT hour, minute, weekdays_json FROM schedules WHERE id = ?",
                 params![id],
@@ -1612,7 +1772,8 @@ impl Database {
             .is_some_and(|(h, m, w)| *h != clamped_hour || *m != clamped_minute || *w != weekdays_json);
 
         if timing_changed {
-            conn.execute(
+            tx.execute("DELETE FROM scheduled_bot_attempts WHERE schedule_id = ?", [id])?;
+            tx.execute(
                 "UPDATE schedules SET
                    name = ?,
                    enabled = ?,
@@ -1635,7 +1796,7 @@ impl Database {
                 ],
             )?;
         } else {
-            conn.execute(
+            tx.execute(
                 "INSERT INTO schedules (id, name, enabled, hour, minute, weekdays_json, bot_ids_json, created_at, updated_at)
                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                  ON CONFLICT(id) DO UPDATE SET
@@ -1659,7 +1820,7 @@ impl Database {
                 ],
             )?;
         }
-        drop(conn);
+        tx.commit()?;
         self.get_schedule(id)?
             .ok_or_else(|| anyhow::anyhow!("schedule '{id}' not found after upsert"))
     }
@@ -1677,6 +1838,59 @@ impl Database {
         let conn = self.connect()?;
         let changed = conn.execute("DELETE FROM schedules WHERE id = ?", params![schedule_id])?;
         Ok(changed > 0)
+    }
+
+    pub(crate) fn schedule_attempt_status(
+        &self, schedule_id: &str, date: &str, bot_id: &str,
+    ) -> Result<Option<String>> {
+        Ok(self.connect()?.query_row(
+            "SELECT status FROM scheduled_bot_attempts WHERE schedule_id = ? AND run_date = ? AND bot_id = ?",
+            params![schedule_id, date, bot_id],
+            |row| row.get(0),
+        ).optional()?)
+    }
+
+    pub(crate) fn start_schedule_attempt(
+        &self, schedule: &ScheduleRecord, date: &str, bot_id: &str,
+    ) -> Result<bool> {
+        Ok(self.connect()?.execute(
+            "INSERT INTO scheduled_bot_attempts (schedule_id, run_date, bot_id, status)
+             SELECT id, ?, ?, 'running' FROM schedules
+             WHERE id = ? AND enabled = 1 AND updated_at = ?
+             ON CONFLICT DO NOTHING",
+            params![date, bot_id, schedule.id, schedule.updated_at],
+        )? != 0)
+    }
+
+    pub(crate) fn finish_schedule_attempt(
+        &self, schedule_id: &str, date: &str, bot_id: &str, status: &str,
+    ) -> Result<()> {
+        self.connect()?.execute(
+            "UPDATE scheduled_bot_attempts SET status = ?
+             WHERE schedule_id = ? AND run_date = ? AND bot_id = ?",
+            params![status, schedule_id, date, bot_id],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn finish_scheduled_occurrence(
+        &self, schedule: &ScheduleRecord, date: &str, now: &str, status: &str,
+    ) -> Result<()> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction()?;
+        let changed = tx.execute(
+            "UPDATE schedules SET last_run_date = ?, last_run_at = ?, last_status = ?
+             WHERE id = ? AND updated_at = ? AND enabled = 1",
+            params![date, now, status, schedule.id, schedule.updated_at],
+        )?;
+        if changed != 0 {
+            tx.execute(
+                "DELETE FROM scheduled_bot_attempts WHERE schedule_id = ? AND run_date < ?",
+                params![schedule.id, date],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn mark_schedule_run(
@@ -2000,6 +2214,16 @@ impl Database {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    pub fn active_heartbeats(&self) -> Result<Vec<Finding>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT * FROM findings WHERE kind = 'health' AND subject LIKE 'heartbeat:%'
+             AND state != 'resolved' ORDER BY bot_id",
+        )?;
+        let rows = stmt.query_map([], row_to_finding)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     pub fn list_findings(&self, bot_id: &str, limit: usize) -> Result<Vec<Finding>> {
@@ -2418,6 +2642,10 @@ fn row_to_bot_run_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<BotRunRecord
         digest,
         deliveries: serde_json::from_str(&deliv_str).unwrap_or_default(),
         error: r.get("error")?,
+        parent_run_id: r.get("parent_run_id").ok().flatten(),
+        parent_bot_id: r.get("parent_bot_id").ok().flatten(),
+        root_run_id: r.get("root_run_id").ok().flatten(),
+        chain_depth: r.get::<_, Option<i64>>("chain_depth").ok().flatten().unwrap_or(0).max(0) as u8,
     })
 }
 
