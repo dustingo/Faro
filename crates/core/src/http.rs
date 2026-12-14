@@ -66,14 +66,18 @@ fn is_unicast_link_local_v6(v6: Ipv6Addr) -> bool {
 }
 
 pub fn assert_public_ip_literal(raw_url: &str, allow_private: bool) -> Result<Url> {
-    let parsed = Url::parse(raw_url).map_err(|_| HttpGuardError::InvalidUrl(raw_url.to_string()))?;
+    let parsed =
+        Url::parse(raw_url).map_err(|_| HttpGuardError::InvalidUrl(raw_url.to_string()))?;
     if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
         return Err(HttpGuardError::InvalidUrl(raw_url.to_string()).into());
     }
     if allow_private {
         return Ok(parsed);
     }
-    let host = parsed.host_str().unwrap_or_default().trim_matches(|c| c == '[' || c == ']');
+    let host = parsed
+        .host_str()
+        .unwrap_or_default()
+        .trim_matches(|c| c == '[' || c == ']');
     if let Ok(ip) = host.parse::<IpAddr>() {
         if is_restricted_ip(ip) {
             return Err(HttpGuardError::SsrfBlocked {
@@ -96,7 +100,8 @@ impl Resolve for PublicDns {
                 return Err(HttpGuardError::SsrfBlocked {
                     host: name.as_str().to_owned(),
                     ip: addr.ip(),
-                }.into());
+                }
+                .into());
             }
             Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
         })
@@ -165,7 +170,9 @@ impl HttpClient {
         if !url.username().is_empty() || url.password().is_some() {
             return Err(anyhow!("credentials in HTTP URLs are unsupported"));
         }
-        if self.uses_proxy && !self.allow_private && !self.proxy_filters_destinations
+        if self.uses_proxy
+            && !self.allow_private
+            && !self.proxy_filters_destinations
             && matches!(url.host(), Some(url::Host::Domain(_)))
         {
             return Err(anyhow!(
@@ -182,7 +189,12 @@ impl HttpClient {
             let url = resp.url().clone();
             let body = self.read_text(resp).await.unwrap_or_default();
             let preview: String = body.chars().take(240).collect();
-            return Err(anyhow!("HTTP {} from {}: {}", status.as_u16(), url, preview));
+            return Err(anyhow!(
+                "HTTP {} from {}: {}",
+                status.as_u16(),
+                url,
+                preview
+            ));
         }
         self.read_text(resp).await
     }
@@ -207,7 +219,9 @@ impl HttpClient {
                 .client
                 .get(current_url.clone())
                 .headers(headers.clone())
-                .timeout(timeout_seconds.map_or(self.timeout, |secs| Duration::from_secs(secs.max(1))))
+                .timeout(
+                    timeout_seconds.map_or(self.timeout, |secs| Duration::from_secs(secs.max(1))),
+                )
                 .send()
                 .await
                 .with_context(|| format!("request failed for {current_url}"))?;
@@ -240,7 +254,11 @@ impl HttpClient {
         Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 
-    pub async fn get_json<T: DeserializeOwned>(&self, raw_url: &str, extra_headers: &[(&str, &str)]) -> Result<T> {
+    pub async fn get_json<T: DeserializeOwned>(
+        &self,
+        raw_url: &str,
+        extra_headers: &[(&str, &str)],
+    ) -> Result<T> {
         let mut headers = vec![("accept", "application/json")];
         headers.extend_from_slice(extra_headers);
         let text = self.get_text(raw_url, &headers).await?;
@@ -262,12 +280,21 @@ impl HttpClient {
         Err(anyhow!("all URLs failed: {}", errs.join(" | ")))
     }
 
-    pub async fn post_json(&self, raw_url: &str, payload: &Value, extra_headers: &[(&str, &str)], timeout_override_secs: Option<u64>) -> Result<Value> {
+    pub async fn post_json(
+        &self,
+        raw_url: &str,
+        payload: &Value,
+        extra_headers: &[(&str, &str)],
+        timeout_override_secs: Option<u64>,
+    ) -> Result<Value> {
         let url = self.checked_url(raw_url)?;
         let mut headers = HeaderMap::new();
         headers.insert(USER_AGENT, HeaderValue::from_static(DEFAULT_USER_AGENT));
         headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
-        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json; charset=utf-8"));
+        headers.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/json; charset=utf-8"),
+        );
         for (k, v) in extra_headers {
             let name = HeaderName::from_bytes(k.as_bytes())?;
             let val = HeaderValue::from_str(v)?;
@@ -278,7 +305,9 @@ impl HttpClient {
             .post(url)
             .headers(headers)
             .json(payload)
-            .timeout(Duration::from_secs(timeout_override_secs.unwrap_or(self.timeout.as_secs())))
+            .timeout(Duration::from_secs(
+                timeout_override_secs.unwrap_or(self.timeout.as_secs()),
+            ))
             .send()
             .await
             .with_context(|| format!("POST failed for {raw_url}"))?;
@@ -286,12 +315,16 @@ impl HttpClient {
         let text = self.read_text(resp).await?;
         if !status.is_success() {
             let preview: String = text.chars().take(240).collect();
-            return Err(anyhow!("HTTP {} from {}: {}", status.as_u16(), raw_url, preview));
+            return Err(anyhow!(
+                "HTTP {} from {}: {}",
+                status.as_u16(),
+                raw_url,
+                preview
+            ));
         }
         serde_json::from_str(&text).with_context(|| format!("invalid JSON response from {raw_url}"))
     }
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -304,7 +337,11 @@ mod tests {
         headers.insert("authorization", HeaderValue::from_static("fixture"));
         headers.insert("x-api-key", HeaderValue::from_static("fixture"));
         let source = Url::parse("https://example.test/a").unwrap();
-        for target in ["https://other.test/a", "http://example.test/a", "https://example.test:8080/a"] {
+        for target in [
+            "https://other.test/a",
+            "http://example.test/a",
+            "https://example.test:8080/a",
+        ] {
             let mut redirected = headers.clone();
             strip_redirect_credentials(&mut redirected, &source, &Url::parse(target).unwrap());
             assert_eq!(redirected.get(ACCEPT), headers.get(ACCEPT));

@@ -5,7 +5,14 @@ use serde_json::{json, Value};
 use std::time::Instant;
 
 use super::{Adapter, AdapterCtx, BoxFuture};
-use crate::models::{HttpMonitorTarget, RawObservation, SourceSpec};
+use crate::models::{RawObservation, SourceSpec};
+
+struct ProbeTarget {
+    name: String,
+    url: String,
+    expect_status: u16,
+    keyword: String,
+}
 
 pub struct HttpProbeAdapter;
 
@@ -26,7 +33,7 @@ impl Adapter for HttpProbeAdapter {
         Box::pin(async move {
             let params = &source.params;
             let targets = params.get("targets").and_then(Value::as_array);
-            let mut targets: Vec<HttpMonitorTarget> = targets
+            let mut targets: Vec<ProbeTarget> = targets
                 .into_iter()
                 .flatten()
                 .filter_map(|target| {
@@ -92,14 +99,14 @@ impl Adapter for HttpProbeAdapter {
     }
 }
 
-fn target_from_params(url: &str, params: &Value) -> HttpMonitorTarget {
+fn target_from_params(url: &str, params: &Value) -> ProbeTarget {
     let url = url.trim().to_string();
     let name = params
         .get("name")
         .and_then(Value::as_str)
         .unwrap_or("")
         .trim();
-    HttpMonitorTarget {
+    ProbeTarget {
         name: if name.is_empty() {
             url.clone()
         } else {

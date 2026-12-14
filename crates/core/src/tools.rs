@@ -36,6 +36,9 @@ pub struct ToolInvocation {
     pub error: Option<String>,
     /// Present when the Tool's stdout parsed as JSON.
     pub parsed_json: Option<Value>,
+    /// Parsed `FARO_METRIC key=value` pairs extracted before stdout truncation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_metrics: Vec<(String, f64)>,
 }
 
 impl ToolInvocation {
@@ -52,6 +55,7 @@ impl ToolInvocation {
             truncated: false,
             error: Some(err),
             parsed_json: None,
+            custom_metrics: Vec::new(),
         }
     }
 
@@ -126,6 +130,62 @@ fn truncate_chars(raw: &str, max_chars: usize) -> (String, bool) {
     (out, true)
 }
 
+// Drain both pipes concurrently, keeping at most four UTF-8 bytes per
+// requested character plus bounded scratch space for a metric line.
+#[derive(Default)]
+struct Capture {
+    data: Vec<u8>,
+    overflow: bool,
+    metrics: std::collections::BTreeMap<String, f64>,
+}
+impl Capture {
+    async fn drain(
+        &mut self,
+        mut pipe: impl tokio::io::AsyncRead + Unpin,
+        cap: usize,
+        metrics: bool,
+    ) -> std::io::Result<()> {
+        use tokio::io::AsyncReadExt;
+        let mut buf = [0; 8192];
+        let mut line = Vec::new();
+        loop {
+            let n = pipe.read(&mut buf).await?;
+            let take = (4 * cap).saturating_sub(self.data.len()).min(n);
+            self.data.extend_from_slice(&buf[..take]);
+            self.overflow |= take < n;
+            if metrics {
+                for segment in buf[..n].split_inclusive(|&b| b == b'\n') {
+                    if line.len() <= 65536 {
+                        line.extend_from_slice(segment);
+                    }
+                    if segment.ends_with(b"\n") {
+                        self.add_metrics(&line);
+                        line.clear();
+                    }
+                }
+            }
+            if n == 0 {
+                if !line.is_empty() {
+                    self.add_metrics(&line)
+                }
+                break;
+            }
+        }
+        Ok(())
+    }
+    fn add_metrics(&mut self, line: &[u8]) {
+        if line.len() > 65536 {
+            return;
+        }
+        for (key, value) in crate::adapters::cli::parse_faro_metrics(&String::from_utf8_lossy(line))
+        {
+            if self.metrics.len() < 512 || self.metrics.contains_key(&key) {
+                self.metrics.insert(key, value);
+            }
+        }
+    }
+}
+
 /// Run one Tool with extra args appended to its `args_template`.
 ///
 /// `run_dir` is used as the working directory when the Tool does not declare one.
@@ -183,7 +243,7 @@ pub async fn invoke_tool(
     cmd.stdin(Stdio::null());
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
-    let (child, mut process) = match ChildProcess::spawn(&mut cmd) {
+    let (mut child, mut process) = match ChildProcess::spawn(&mut cmd) {
         Ok(c) => c,
         Err(e) => {
             return ToolInvocation::failed(
@@ -195,46 +255,76 @@ pub async fn invoke_tool(
         }
     };
 
-    let output = match tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait_with_output()).await {
-        Ok(Ok(o)) => o,
+    let mut out = Capture::default();
+    let mut err = Capture::default();
+    let stdout_pipe = child.stdout.take().expect("piped stdout");
+    let stderr_pipe = child.stderr.take().expect("piped stderr");
+    let wait = async {
+        let (status, _, _) = tokio::try_join!(
+            child.wait(),
+            out.drain(stdout_pipe, cap, true),
+            err.drain(stderr_pipe, cap, false)
+        )?;
+        Ok::<_, std::io::Error>(status)
+    };
+    let status = match tokio::time::timeout(Duration::from_secs(timeout_secs), wait).await {
+        Ok(Ok(status)) => {
+            process.disarm();
+            Some(status)
+        }
         Ok(Err(e)) => {
             return ToolInvocation::failed(
                 tool,
                 "failed",
-                format!("等待进程失败: {e}"),
+                format!("读取进程输出失败: {e}"),
                 started.elapsed().as_millis() as i64,
             )
         }
         Err(_) => {
-            return ToolInvocation::failed(
-                tool,
-                "timeout",
-                format!("执行超过 {timeout_secs} 秒被终止"),
-                started.elapsed().as_millis() as i64,
-            )
+            drop(process);
+            let _ = child.kill().await;
+            None
         }
     };
-
-    process.disarm();
     let duration_ms = started.elapsed().as_millis() as i64;
-    let (stdout, t1) = truncate_chars(&String::from_utf8_lossy(&output.stdout), cap);
-    let (stderr, t2) = truncate_chars(&String::from_utf8_lossy(&output.stderr), cap);
-    let exit_code = output.status.code();
+    let clean = |s: &[u8]| {
+        crate::privacy::output(
+            &String::from_utf8_lossy(s),
+            tool.env
+                .iter()
+                .filter(|(k, _)| crate::privacy::sensitive(k))
+                .map(|(_, v)| v.as_str()),
+        )
+    };
+    let raw_stdout = clean(&out.data);
+    let custom_metrics = out.metrics.into_iter().collect();
+    let (stdout, t1) = truncate_chars(&raw_stdout, cap);
+    let (stderr, t2) = truncate_chars(&clean(&err.data), cap);
+    let exit_code = status.and_then(|s| s.code());
 
-    let success = output.status.success() || (accept_nonzero && exit_code.is_some());
+    let success = status.is_some_and(|s| s.success()) || (accept_nonzero && exit_code.is_some());
     let parsed_json = serde_json::from_str::<Value>(stdout.trim()).ok();
 
     ToolInvocation {
         tool_id: tool.id.clone(),
         tool_name: tool.name.clone(),
         kind: tool.kind.clone(),
-        status: if success { "ok" } else { "failed" }.to_string(),
+        status: if status.is_none() {
+            "timeout"
+        } else if success {
+            "ok"
+        } else {
+            "failed"
+        }
+        .to_string(),
         exit_code,
         duration_ms,
         stdout,
         stderr,
-        truncated: t1 || t2,
-        error: if success {
+        truncated: t1 || t2 || out.overflow || err.overflow,
+        error: if status.is_none() {
+            Some(format!("执行超过 {timeout_secs} 秒被终止"))
+        } else if success {
             None
         } else {
             Some(match exit_code {
@@ -243,6 +333,7 @@ pub async fn invoke_tool(
             })
         },
         parsed_json,
+        custom_metrics,
     }
 }
 

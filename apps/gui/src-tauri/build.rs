@@ -38,7 +38,8 @@ fn main() {
 /// pixels supplied by the `rgba` argument".
 fn check_icons() -> Result<(), String> {
     let dir = Path::new("icons");
-    let entries = std::fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+    let entries =
+        std::fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
 
     let mut checked = 0usize;
     for entry in entries.flatten() {
@@ -47,7 +48,8 @@ fn check_icons() -> Result<(), String> {
             continue;
         }
         let data = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let info = png_header(&data).ok_or_else(|| format!("{}: not a valid PNG", path.display()))?;
+        let info =
+            png_header(&data).ok_or_else(|| format!("{}: not a valid PNG", path.display()))?;
 
         if info.bit_depth != 8 || info.color_type != 6 {
             return Err(format!(
@@ -64,7 +66,9 @@ fn check_icons() -> Result<(), String> {
     }
 
     if checked == 0 {
-        return Err("no PNG icons found in icons/ — the app would launch without a window icon".into());
+        return Err(
+            "no PNG icons found in icons/ — the app would launch without a window icon".into(),
+        );
     }
     Ok(())
 }
@@ -82,7 +86,10 @@ fn png_header(data: &[u8]) -> Option<PngInfo> {
         return None;
     }
     let be32 = |i: usize| {
-        u32::from(data[i]) << 24 | u32::from(data[i + 1]) << 16 | u32::from(data[i + 2]) << 8 | u32::from(data[i + 3])
+        u32::from(data[i]) << 24
+            | u32::from(data[i + 1]) << 16
+            | u32::from(data[i + 2]) << 8
+            | u32::from(data[i + 3])
     };
     Some(PngInfo {
         width: be32(16),

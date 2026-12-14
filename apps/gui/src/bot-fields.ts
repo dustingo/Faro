@@ -1,5 +1,5 @@
-import type { CliTaskStep, SourceRecord, ToolRecord } from "./api";
-import { t } from "./i18n";
+import type { CliTaskStep, ToolRecord } from "./api.ts";
+import { t } from "./i18n.ts";
 
 export function esc(raw: string | null | undefined): string {
   return (raw ?? "")
@@ -19,24 +19,6 @@ type Field = {
 };
 
 const fieldsBySource: Record<string, Field[]> = {
-  vuln_radar: [
-    { key: "lookback_hours", label: "回溯小时数", type: "number", min: 1, max: 720, fallback: 24 },
-    { key: "all_high", label: "包含未交叉印证的高危漏洞", type: "checkbox" },
-    { key: "include_backfill", label: "包含首次回填", type: "checkbox" },
-    { key: "github_token", label: "GitHub Token", type: "password" },
-    { key: "nvd_api_key", label: "NVD API Key", type: "password" },
-  ],
-  rss_digest: [
-    { key: "feed_urls", label: "订阅地址（每行一个）", type: "lines" },
-    { key: "lookback_hours", label: "回溯小时数", type: "number", min: 1, max: 720, fallback: 24 },
-    { key: "keywords", label: "过滤关键词（每行一个）", type: "lines" },
-    { key: "max_items", label: "最多条目", type: "number", min: 1, max: 200, fallback: 25 },
-  ],
-  ai_brief: [
-    { key: "instruction", label: "简报任务指令", type: "textarea" },
-    { key: "reference_urls", label: "参考网页（每行一个）", type: "lines" },
-    { key: "max_context_chars", label: "单页最大字符数", type: "number", min: 1, fallback: 4000 },
-  ],
   "http-probe": [
     { key: "name", label: "目标名称" },
     { key: "expect_status", label: "预期 HTTP 状态码", type: "number", min: 100, max: 599, fallback: 200 },
@@ -49,7 +31,6 @@ const fieldsBySource: Record<string, Field[]> = {
   ],
   agent: [
     { key: "instruction", label: "Agent 任务指令", type: "textarea" },
-    { key: "allowed_tool_ids", label: "允许使用的已绑定工具 ID（每行一个）", type: "lines" },
   ],
 };
 
@@ -85,17 +66,41 @@ function clampNumber(field: Field, value: number): number {
   return n;
 }
 
+export function renderArgumentsTextarea(
+  id: string,
+  raw: unknown,
+  extraAttrs = "",
+  rows = 3,
+): string {
+  const value = esc(Array.isArray(raw) ? raw.join("\n") : String(raw ?? ""));
+  // Leading newline prevents HTML parser from stripping an intentional empty first argument (e.g. ["", "arg"]).
+  return `<textarea id="${id}" ${extraAttrs} rows="${rows}" spellcheck="false">\n${value}</textarea>`;
+}
+
+export function parseArgumentsText(
+  raw: string,
+  previous?: unknown,
+  initialText?: string,
+): string[] {
+  if (initialText !== undefined && raw === initialText && Array.isArray(previous)) {
+    return [...(previous as string[])];
+  }
+  return raw === "" ? [] : raw.split(/\r?\n/);
+}
+
 function fieldMarkup(field: Field, id: string, params: Record<string, unknown>): string {
   const raw = params[field.key] ?? field.fallback;
   const name = esc(t(field.label));
-  const attributes = `id="${id}" data-param="${field.key}" data-format="${field.type ?? "text"}"`;
+  const attributes = `data-param="${field.key}" data-format="${field.type ?? "text"}"`;
   if (field.type === "checkbox") {
-    return `<label class="check-inline"><input type="checkbox" ${attributes} ${raw ? "checked" : ""}><span>${name}</span></label>`;
+    return `<label class="check-inline"><input type="checkbox" id="${id}" ${attributes} ${raw ? "checked" : ""}><span>${name}</span></label>`;
   }
   const value = esc(Array.isArray(raw) ? raw.join("\n") : String(raw ?? ""));
-  const control = field.type === "lines" || field.type === "textarea"
-    ? `<textarea ${attributes} rows="3">${value}</textarea>`
-    : `<input ${attributes} type="${field.type ?? "text"}" value="${value}"
+  const control = field.type === "arguments"
+    ? renderArgumentsTextarea(id, raw, attributes, 3)
+    : field.type === "lines" || field.type === "textarea"
+      ? `<textarea id="${id}" ${attributes} rows="3">\n${value}</textarea>`
+      : `<input id="${id}" ${attributes} type="${field.type ?? "text"}" value="${value}"
         ${field.min === undefined ? "" : `min="${field.min}"`}
         ${field.max === undefined ? "" : `max="${field.max}"`}>`;
   return `<div class="field"><label for="${id}">${name}</label>${control}</div>`;
@@ -105,10 +110,9 @@ export function renderSourceFields(
   kind: string,
   index: number,
   params: Record<string, unknown>,
-  sources: SourceRecord[],
   tools: ToolRecord[],
 ): string | null {
-  if (kind === "cli" && typeof params.script_command === "string") {
+  if (kind === "cli" && (typeof params.script_command === "string" || !Array.isArray(params.steps) || params.steps.length === 0)) {
     const scriptFields: Field[] = [
       { key: "script_command", label: "命令或可执行脚本" },
       { key: "script_args", label: "参数（可选，每行一个）", type: "arguments" },
@@ -120,27 +124,6 @@ export function renderSourceFields(
   const controls = fields
     .map((field) => fieldMarkup(field, `param-${index}-${field.key}`, coerceParams(kind, params)))
     .join("");
-  if (kind === "vuln_radar") {
-    const selected = Array.isArray(params.source_ids) ? params.source_ids : [];
-    const choices = sources.map((source) => {
-      const checked = selected.length ? selected.includes(source.id) : source.enabled;
-      return `<div class="radar-source-option">
-        <label class="check-inline">
-          <input type="checkbox" data-radar-source value="${esc(source.id)}" ${checked ? "checked" : ""} ${source.enabled ? "" : "disabled"}>
-          <span>${esc(source.name)}</span>
-        </label>
-        ${source.enabled ? "" : `<button class="btn btn-ghost" data-enable-radar-source="${esc(source.id)}">全局启用此来源</button>`}
-      </div>`;
-    }).join("");
-    return `<div class="check-list">${choices}</div>${controls}`;
-  }
-  if (kind === "agent") {
-    const [instruction, ...advanced] = fields;
-    return fieldMarkup(instruction, `param-${index}-instruction`, params) +
-      `<details class="task-details"><summary>${t("执行选项")}</summary>${advanced.map((field) =>
-        fieldMarkup(field, `param-${index}-${field.key}`, coerceParams(kind, params))
-      ).join("")}</details>`;
-  }
   if (kind !== "cli") return controls;
 
   // 只有 CLI 类工具能作为执行步骤；MCP/Skill 是给 Agent 用的协议，不是可直接 fork 的命令。
@@ -148,7 +131,7 @@ export function renderSourceFields(
   const steps = Array.isArray(params.steps) ? params.steps as CliTaskStep[] : [];
   return `${controls}
     ${cliTools.length === 0
-      ? `<div class="source-note warn">没有已注册的 CLI 工具。先到「工具 · MCP · Skill」页注册，再回来添加步骤。</div>`
+      ? `<div class="source-note warn">没有已注册的 CLI 工具。请通过 CLI（<code>faro tools</code>）注册，或改用直接脚本命令。</div>`
       : `<button class="btn btn-ghost" data-add-step="${index}">添加执行步骤</button>`}
     ${steps.map((step, n) => `
       <div class="source-card" data-cli-step>
@@ -161,8 +144,8 @@ export function renderSourceFields(
           </select>
         </div>
         <div class="field">
-          <label for="step-args-${index}-${n}">追加参数（每行一个）</label>
-          <textarea id="step-args-${index}-${n}" data-step-args rows="2">${esc((step.args ?? []).join("\n"))}</textarea>
+          <label for="step-args-${index}-${n}">${esc(t("追加参数（每行一个）"))}</label>
+          ${renderArgumentsTextarea(`step-args-${index}-${n}`, step.args ?? [], "data-step-args", 2)}
         </div>
         <div class="field">
           <label for="step-timeout-${index}-${n}">超时秒数（留空用工具设置）</label>
@@ -214,7 +197,11 @@ export function collectSourceFields(
         break;
       }
       case "arguments":
-        params[key] = field.value ? field.value.split(/\r?\n/) : [];
+        params[key] = parseArgumentsText(
+          field.value,
+          previous[key],
+          field instanceof HTMLTextAreaElement ? field.defaultValue : undefined,
+        );
         break;
       case "lines":
         params[key] = field.value.split(/\r?\n/).map((value) => value.trim()).filter(Boolean);
@@ -223,19 +210,15 @@ export function collectSourceFields(
         params[key] = field.value.trim();
     }
   }
-  const sources = [...card.querySelectorAll<HTMLInputElement>("[data-radar-source]")];
-  if (sources.length) {
-    const selected = sources.filter((source) => source.checked).map((source) => source.value);
-    params.source_ids = selected.length ? selected : ["__none__"];
-  }
   if (card.querySelector("[data-add-step]")) {
+    const prevSteps = Array.isArray(previous.steps) ? (previous.steps as CliTaskStep[]) : [];
     params.steps = [...card.querySelectorAll<HTMLElement>("[data-cli-step]")].map((step, index) => {
       const timeout = step.querySelector<HTMLInputElement>("[data-step-timeout]")!;
-      const rawArgs = step.querySelector<HTMLTextAreaElement>("[data-step-args]")!.value;
+      const argsEl = step.querySelector<HTMLTextAreaElement>("[data-step-args]")!;
       const parsedTimeout = timeout.value === "" ? null : Number(timeout.value);
       return {
         tool_id: step.querySelector<HTMLSelectElement>("[data-step-tool]")!.value,
-        args: rawArgs === "" ? [] : rawArgs.split(/\r?\n/),
+        args: parseArgumentsText(argsEl.value, prevSteps[index]?.args, argsEl.defaultValue),
         // 同样夹取：越界只修正数值，不打断保存。
         timeout_seconds:
           parsedTimeout === null || !Number.isFinite(parsedTimeout)

@@ -23,6 +23,7 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Everything an adapter is allowed to touch.
 pub struct AdapterCtx<'a> {
+    pub execution: &'a crate::execution::Execution,
     pub bot_id: &'a str,
     pub tool_ids: &'a [String],
     pub run_dir: &'a std::path::Path,

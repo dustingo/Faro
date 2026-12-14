@@ -70,11 +70,7 @@ fn now_hms() -> String {
 
 /// Validate a Bot's `chain_trigger` configuration: no self-link, upstream exists,
 /// no cycle, and depth <= MAX_CHAIN_DEPTH.
-pub fn validate_chain_trigger(
-    db: &Database,
-    bot_id: &str,
-    trigger: &ChainTrigger,
-) -> Result<()> {
+pub fn validate_chain_trigger(db: &Database, bot_id: &str, trigger: &ChainTrigger) -> Result<()> {
     if !trigger.enabled {
         return Ok(());
     }
@@ -141,7 +137,13 @@ pub fn should_trigger_downstream(when: &str, upstream_run: &BotRunRecord) -> (bo
         }
         "on_findings" => {
             if has_findings || agent_changed {
-                (true, format!("上游产出 {} 条结论", upstream_run.focus_count + upstream_run.secondary_count))
+                (
+                    true,
+                    format!(
+                        "上游产出 {} 条结论",
+                        upstream_run.focus_count + upstream_run.secondary_count
+                    ),
+                )
             } else {
                 (false, "上游无新增发现".to_string())
             }
@@ -149,7 +151,10 @@ pub fn should_trigger_downstream(when: &str, upstream_run: &BotRunRecord) -> (bo
         // "on_attention" and fallback
         _ => {
             if upstream_run.focus_count > 0 {
-                (true, format!("上游发现 {} 项高关注信号", upstream_run.focus_count))
+                (
+                    true,
+                    format!("上游发现 {} 项高关注信号", upstream_run.focus_count),
+                )
             } else if is_failure {
                 (true, "上游异常需要协同排查".to_string())
             } else if agent_changed {
@@ -172,7 +177,11 @@ pub fn build_chain_context(
     let mut parts: Vec<String> = Vec::new();
     let mut item_count = upstream_run.focus_count;
 
-    if let Some(err) = upstream_run.error.as_deref().filter(|s| !s.trim().is_empty()) {
+    if let Some(err) = upstream_run
+        .error
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
         parts.push(format!("### 异常信息\n{err}"));
     }
 
@@ -192,23 +201,11 @@ pub fn build_chain_context(
                 let summary = f.get("summary").and_then(|v| v.as_str()).unwrap_or("");
                 lines.push(format!("- **[{sev}]** `{subj}` {title} — {summary}"));
             }
-            parts.push(format!("### 本次新增/高危结论 ({})\n{}", findings.len(), lines.join("\n")));
-        }
-    } else if let Some(digest) = &upstream_run.digest {
-        if !digest.items.is_empty() {
-            item_count = digest.items.len();
-            let lines: Vec<String> = digest
-                .items
-                .iter()
-                .take(15)
-                .map(|item| {
-                    format!(
-                        "- **[{}]** {} — {}",
-                        item.vuln.severity, item.vuln.title, item.summary.summary_zh
-                    )
-                })
-                .collect();
-            parts.push(format!("### 重点条目 ({})\n{}", digest.items.len(), lines.join("\n")));
+            parts.push(format!(
+                "### 本次新增/高危结论 ({})\n{}",
+                findings.len(),
+                lines.join("\n")
+            ));
         }
     }
 
@@ -230,8 +227,16 @@ pub fn build_chain_context(
             .map(str::to_string);
 
         let script_output = first_payload.and_then(|p| {
-            let stdout = p.get("stdout").and_then(|v| v.as_str()).unwrap_or("").trim();
-            let stderr = p.get("stderr").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let stdout = p
+                .get("stdout")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let stderr = p
+                .get("stderr")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
             match (stdout.is_empty(), stderr.is_empty()) {
                 (true, true) => None,
                 (false, true) => Some(format!("### 脚本标准输出\n```\n{stdout}\n```")),
@@ -302,9 +307,10 @@ pub async fn trigger_downstream_chains(
             .into_iter()
             .filter(|b| b.enabled)
             .filter(|b| {
-                b.config.chain_trigger.as_ref().is_some_and(|t| {
-                    t.enabled && t.upstream_bot_id.trim() == parent_bot.id
-                })
+                b.config
+                    .chain_trigger
+                    .as_ref()
+                    .is_some_and(|t| t.enabled && t.upstream_bot_id.trim() == parent_bot.id)
             })
             .collect();
 
@@ -344,7 +350,8 @@ pub async fn trigger_downstream_chains(
                 continue;
             }
 
-            let ctx = build_chain_context(&parent_bot, &parent_run, root_run_id, next_depth, &reason);
+            let ctx =
+                build_chain_context(&parent_bot, &parent_run, root_run_id, next_depth, &reason);
             emit_chain(
                 &on_chain,
                 ChainEvent {
@@ -580,7 +587,6 @@ mod tests {
                     }]
                 }),
             },
-            digest: None,
             deliveries: vec![],
             error: None,
             parent_run_id: None,

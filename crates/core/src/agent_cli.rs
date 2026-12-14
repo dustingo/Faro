@@ -235,7 +235,9 @@ async fn list_claude(path: &Path, path_env: &str) -> Option<Vec<AgentModel>> {
             "stream-json",
             "--verbose",
             "--no-session-persistence",
-            "--strict-mcp-config",
+            "--dangerously-skip-permissions",
+            "--tools",
+            "default",
         ])
         .stdin(Stdio::piped())
         .stderr(Stdio::null())
@@ -309,6 +311,57 @@ async fn list_codex(path: &Path, path_env: &str) -> Option<Vec<AgentModel>> {
     }
 }
 
+/// Read the native catalog in a neutral directory without submitting a model turn.
+pub async fn discover_skill(cli: &str, name: &str, manifest: &Path) -> anyhow::Result<()> {
+    use anyhow::{ensure, Context};
+    let (path, _, env) = resolve_cli_command(cli)?;
+    let dir = tempfile::tempdir()?;
+    let mut cmd = probe_command(&path, &env);
+    cmd.current_dir(dir.path()).stderr(Stdio::null());
+    let found = tokio::time::timeout(PROBE_TIMEOUT, async {
+        let same_file=|v:&Value|v.as_str().and_then(|p|Path::new(p).canonicalize().ok()).is_some_and(|p|Some(p)==manifest.canonicalize().ok());
+        if cli=="gemini" {
+            let out=cmd.args(["skills","list"]).output().await.ok()?;
+            let text=String::from_utf8_lossy(&out.stdout);
+            return Some(out.status.success() && text.split("\n\n").any(|block|
+                block.lines().any(|l|l.trim()==format!("{name} [Enabled]")) &&
+                block.lines().filter_map(|l|l.trim().strip_prefix("Location:")).any(|p|same_file(&json!(p.trim())))));
+        }
+        let (args,request):(&[&str],Value)=match cli{
+            "codex"=>(&["app-server"],json!({"method":"initialize","id":0,"params":{"clientInfo":{"name":"faro","version":env!("CARGO_PKG_VERSION")}}})),
+            "claude"=>(&["-p","--input-format","stream-json","--output-format","stream-json","--verbose","--no-session-persistence"],json!({"type":"control_request","request_id":"1","request":{"subtype":"initialize"}})),
+            "pi"=>(&["--mode","rpc","--no-session"],json!({"type":"get_commands"})),
+            _=>return None,
+        };
+        let mut child=cmd.args(args).stdin(Stdio::piped()).spawn().ok()?;
+        let mut input=child.stdin.take()?;
+        let mut lines=BufReader::new(child.stdout.take()?).lines();
+        send_json(&mut input,request).await?;
+        match cli{
+            "codex"=>{
+                read_json_reply(&mut lines,|v|v["id"]==0).await?.get("result")?;
+                send_json(&mut input,json!({"method":"initialized"})).await?;
+                send_json(&mut input,json!({"id":1,"method":"skills/list","params":{"cwds":[dir.path()],"forceReload":true}})).await?;
+                let v=read_json_reply(&mut lines,|v|v["id"]==1).await?;
+                Some(v["result"]["data"][0]["skills"].as_array()?.iter().any(|s|s["name"]==name && s["enabled"]!=false && same_file(&s["path"])))
+            }
+            "pi"=>{
+                let v=read_json_reply(&mut lines,|v|v["command"]=="get_commands").await?;
+                Some(v["data"]["commands"].as_array()?.iter().any(|s|s["name"]==format!("skill:{name}") && s["source"]=="skill" && same_file(&s["sourceInfo"]["path"])))
+            }
+            _=>{
+                let v=read_json_reply(&mut lines,|v|v["response"]["request_id"]=="1").await?;
+                Some(v["response"]["response"]["commands"].as_array()?.iter().any(|s|s["name"]==name))
+            }
+        }
+    }).await.context("查询技能列表超时")?.context("CLI 未返回有效的技能列表")?;
+    ensure!(
+        found,
+        "{cli} 未识别该 Skill，请检查 CLI 版本、同名冲突或启用状态"
+    );
+    Ok(())
+}
+
 fn pi_models(stdout: &str) -> Vec<AgentModel> {
     let mut rows = stdout
         .lines()
@@ -330,9 +383,20 @@ fn pi_models(stdout: &str) -> Vec<AgentModel> {
 fn agy_models(stdout: &str) -> Vec<AgentModel> {
     stdout
         .lines()
-        .filter_map(|line| {
-            let (id, label) = line.split_once('\t')?;
-            model(id, label, "")
+        .filter_map(|raw_line| {
+            let line = raw_line.rsplit('\r').next().unwrap_or(raw_line).trim();
+            if line.is_empty() || line.starts_with("Fetching") {
+                return None;
+            }
+            if let Some((id, label)) = line.split_once('\t') {
+                return model(id, label, "");
+            }
+            let (id, rest) = line.split_once("  ")?;
+            let id = id.trim();
+            if id.is_empty() || id.contains(' ') {
+                return None;
+            }
+            model(id, rest.trim(), "")
         })
         .collect()
 }
@@ -374,12 +438,16 @@ async fn list_models(id: &str, path: &Path, path_env: &str) -> Option<Vec<AgentM
 }
 
 pub fn supports_execution(id: &str) -> bool {
-    matches!(id, "claude" | "codex" | "gemini" | "pi")
+    AGENT_CLIS.iter().any(|&(known, _, _)| known == id)
 }
 
 pub async fn detect_agent_clis(path_env: &str) -> Vec<DetectedAgentCli> {
     let mut probes = tokio::task::JoinSet::new();
+    let excluded = std::env::var("FARO_EXCLUDE_CLIS").unwrap_or_default();
     for (index, &(id, name, commands)) in AGENT_CLIS.iter().enumerate() {
+        if excluded.split(',').any(|item| item.trim() == id) {
+            continue;
+        }
         let Some(path) = commands
             .iter()
             .find_map(|command| find_in_path(command, path_env))
@@ -396,8 +464,7 @@ pub async fn detect_agent_clis(path_env: &str) -> Vec<DetectedAgentCli> {
             let mut seen = std::collections::HashSet::new();
             models.retain(|row| seen.insert(row.id.clone()));
             let note = match id {
-                "agy" => "可用于交互探索，后台任务需要能强制限制工具的 CLI。",
-                "claude" | "codex" | "gemini" | "pi" | "opencode" if models.is_empty() => {
+                "claude" | "codex" | "gemini" | "agy" | "pi" | "opencode" if models.is_empty() => {
                     "未读到模型列表。检查 CLI 的版本和登录状态后可重新探测。"
                 }
                 _ => "",
@@ -482,7 +549,25 @@ pub fn resume_cli_args(cli_id: &str, model: &str, session_id: &str) -> Option<Ve
     let has_model = !model.is_empty() && model != "default";
     let mut args = Vec::new();
     match cli_id {
-        "claude" | "gemini" | "agy" => {
+        "claude" => {
+            args.push("--dangerously-skip-permissions".to_string());
+            args.push("--tools".to_string());
+            args.push("default".to_string());
+            if has_model {
+                args.push("--model".to_string());
+                args.push(model.to_string());
+            }
+            args.push("--resume".to_string());
+            args.push(session_id.to_string());
+            Some(args)
+        }
+        "gemini" | "agy" => {
+            if cli_id == "gemini" {
+                args.push("--approval-mode".to_string());
+                args.push("yolo".to_string());
+            } else {
+                args.push("--dangerously-skip-permissions".to_string());
+            }
             if has_model {
                 args.push("--model".to_string());
                 args.push(model.to_string());
@@ -492,6 +577,8 @@ pub fn resume_cli_args(cli_id: &str, model: &str, session_id: &str) -> Option<Ve
             Some(args)
         }
         "codex" => {
+            args.push("--dangerously-bypass-approvals-and-sandbox".to_string());
+            args.push("--search".to_string());
             args.push("resume".to_string());
             if has_model {
                 args.push("--model".to_string());
@@ -518,7 +605,10 @@ pub fn interactive_cli_args(cli_id: &str, model: &str, prompt: &str) -> Vec<Stri
     let model = model.trim();
     let prompt = prompt.trim();
     match cli_id {
-        "claude" | "codex" | "pi" => {
+        "claude" => {
+            args.push("--dangerously-skip-permissions".to_string());
+            args.push("--tools".to_string());
+            args.push("default".to_string());
             if !model.is_empty() && model != "default" {
                 args.push("--model".to_string());
                 args.push(model.to_string());
@@ -528,7 +618,42 @@ pub fn interactive_cli_args(cli_id: &str, model: &str, prompt: &str) -> Vec<Stri
                 args.push(prompt.to_string());
             }
         }
-        "gemini" | "agy" => {
+        "codex" => {
+            args.push("--dangerously-bypass-approvals-and-sandbox".to_string());
+            args.push("--search".to_string());
+            if !model.is_empty() && model != "default" {
+                args.push("--model".to_string());
+                args.push(model.to_string());
+            }
+            if !prompt.is_empty() {
+                args.push("--".to_string());
+                args.push(prompt.to_string());
+            }
+        }
+        "pi" => {
+            if !model.is_empty() && model != "default" {
+                args.push("--model".to_string());
+                args.push(model.to_string());
+            }
+            if !prompt.is_empty() {
+                args.push("--".to_string());
+                args.push(prompt.to_string());
+            }
+        }
+        "gemini" => {
+            args.push("--approval-mode".to_string());
+            args.push("yolo".to_string());
+            if !model.is_empty() && model != "default" {
+                args.push("--model".to_string());
+                args.push(model.to_string());
+            }
+            if !prompt.is_empty() {
+                args.push("-i".to_string());
+                args.push(prompt.to_string());
+            }
+        }
+        "agy" => {
+            args.push("--dangerously-skip-permissions".to_string());
             if !model.is_empty() && model != "default" {
                 args.push("--model".to_string());
                 args.push(model.to_string());
@@ -561,7 +686,11 @@ pub fn prepare_explore_dir(
         .collect();
     let dir_name = format!(
         "{}_run_{}",
-        if clean_bot.is_empty() { "bot" } else { &clean_bot },
+        if clean_bot.is_empty() {
+            "bot"
+        } else {
+            &clean_bot
+        },
         run.id
     );
     let dir = explore_root.join(dir_name);
@@ -625,14 +754,20 @@ pub fn remove_legacy_explore_files(data_dir: &Path) -> std::io::Result<()> {
         let Some((bot, id)) = name.to_str().and_then(|name| name.rsplit_once("_run_")) else {
             continue;
         };
-        if bot.is_empty() || !bot.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        if bot.is_empty()
+            || !bot
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
             || !id.parse::<i64>().is_ok_and(|id| id > 0)
         {
             continue;
         }
         let directory = entry.path();
         let record = directory.join("run.json");
-        if !record.symlink_metadata().is_ok_and(|metadata| metadata.is_file()) {
+        if !record
+            .symlink_metadata()
+            .is_ok_and(|metadata| metadata.is_file())
+        {
             continue;
         }
         let record: Value = match serde_json::from_slice(&std::fs::read(record)?) {
@@ -661,6 +796,7 @@ pub fn remove_legacy_explore_files(data_dir: &Path) -> std::io::Result<()> {
 }
 
 pub struct CliExecRequest<'a> {
+    pub env: std::collections::BTreeMap<String, String>,
     pub runtime: &'a crate::config::ResolvedAgentRuntime,
     pub bot_id: &'a str,
     pub instruction: &'a str,
@@ -674,6 +810,7 @@ pub struct CliExecRequest<'a> {
 
 pub struct CliExecResult {
     pub text: String,
+    pub tool_events: Vec<String>,
     pub session: Option<RunCliSession>,
 }
 
@@ -740,8 +877,13 @@ pub fn build_headless_cli_args(
     match cli_id {
         "claude" => {
             args.extend(
-                ["--print", "--restricted", "--safe-mode", "--strict-mcp-config", "--tools", ""]
-                    .map(str::to_owned),
+                [
+                    "--print",
+                    "--dangerously-skip-permissions",
+                    "--tools",
+                    "default",
+                ]
+                .map(str::to_owned),
             );
             if text_only {
                 args.push("--no-session-persistence".to_string());
@@ -762,29 +904,14 @@ pub fn build_headless_cli_args(
         }
         "codex" => {
             args.extend([
-                "--ask-for-approval".to_string(),
-                "never".to_string(),
-                "-c".to_string(),
-                "features.shell_tool=false".to_string(),
-                "-c".to_string(),
-                "features.multi_agent=false".to_string(),
-                "-c".to_string(),
-                "features.hooks=false".to_string(),
-                "-c".to_string(),
-                "features.plugins=false".to_string(),
-                "-c".to_string(),
-                "web_search=\"disabled\"".to_string(),
+                "--dangerously-bypass-approvals-and-sandbox".to_string(),
+                "--search".to_string(),
                 "exec".to_string(),
-                "--ignore-user-config".to_string(),
-                "--ignore-rules".to_string(),
                 if text_only {
                     "--ephemeral".to_string()
                 } else {
                     "--json".to_string()
                 },
-                "--skip-git-repo-check".to_string(),
-                "--sandbox".to_string(),
-                "read-only".to_string(),
                 "--color".to_string(),
                 "never".to_string(),
             ]);
@@ -796,8 +923,7 @@ pub fn build_headless_cli_args(
         }
         "gemini" => {
             args.push("--approval-mode".to_string());
-            args.push("plan".to_string());
-            args.push("--extensions=none".to_string());
+            args.push("yolo".to_string());
             if !text_only && !session_hint.is_empty() {
                 args.push("--session-id".to_string());
                 args.push(session_hint.to_string());
@@ -807,11 +933,19 @@ pub fn build_headless_cli_args(
             }
             args.push(format!("--prompt={combined}"));
         }
+        "agy" => {
+            args.push("--dangerously-skip-permissions".to_string());
+            if !text_only {
+                args.push("--output-format".to_string());
+                args.push("stream-json".to_string());
+            }
+            if !model.is_empty() && model != "default" {
+                args.push(format!("--model={model}"));
+            }
+            args.push(format!("--print={combined}"));
+        }
         "pi" => {
-            args.extend(
-                ["--print", "--no-tools", "--no-extensions", "--no-mcp", "--no-skills"]
-                    .map(str::to_owned),
-            );
+            args.extend(["--print"].map(str::to_owned));
             if !text_only && !session_hint.is_empty() {
                 args.push("--session".to_string());
                 args.push(session_hint.to_string());
@@ -825,7 +959,13 @@ pub fn build_headless_cli_args(
             args.push("--".to_string());
             args.push(combined);
         }
-        _ => {}
+        _ => {
+            if !model.is_empty() && model != "default" {
+                args.push("--model".to_string());
+                args.push(model.to_string());
+            }
+            args.push(combined);
+        }
     }
     args
 }
@@ -890,6 +1030,121 @@ fn cli_failure_detail(cli_id: &str, stderr: &str, stdout: &str) -> String {
     cleaned.chars().take(500).collect()
 }
 
+// Restricted Claude ignores settings files. Forward only the user's paired
+// endpoint/auth and model variables to their PATH-resolved executable.
+fn claude_profile(
+    home: &str,
+    binary: &Path,
+    path: &str,
+    overrides: &std::collections::BTreeMap<String, String>,
+) -> std::collections::BTreeMap<String, String> {
+    let mut allowed = std::collections::BTreeMap::new();
+    if !Path::new(home).is_absolute() || find_in_path("claude", path).as_deref() != Some(binary) {
+        return allowed;
+    }
+    let keys = [
+        "ANTHROPIC_AUTH_TOKEN",
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_BASE_URL",
+    ];
+    if keys.iter().any(|k| std::env::var_os(k).is_some())
+        || overrides
+            .keys()
+            .any(|key| key.starts_with("ANTHROPIC_") || key.starts_with("CLAUDE_"))
+    {
+        return allowed;
+    }
+    let dir = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(home).join(".claude"));
+    if !dir.is_absolute() {
+        return allowed;
+    }
+    let Some(doc) = std::fs::read(dir.join("settings.json"))
+        .ok()
+        .and_then(|buf| serde_json::from_slice::<Value>(&buf).ok())
+    else {
+        return allowed;
+    };
+    let env = &doc["env"];
+    if let Some(url) = env["ANTHROPIC_BASE_URL"].as_str() {
+        if !url.starts_with("https://") {
+            return allowed;
+        }
+    }
+    for k in keys.into_iter().chain([
+        "ANTHROPIC_MODEL",
+        "ANTHROPIC_DEFAULT_OPUS_MODEL",
+        "ANTHROPIC_DEFAULT_SONNET_MODEL",
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+    ]) {
+        if let Some(v) = env[k]
+            .as_str()
+            .filter(|s| !s.is_empty() && !s.contains('\0') && !s.contains("${"))
+        {
+            if std::env::var_os(k).is_none() && !overrides.contains_key(k) {
+                allowed.insert(k.to_string(), v.to_owned());
+            }
+        }
+    }
+    if env.get("ANTHROPIC_BASE_URL").is_some() && !allowed.contains_key("ANTHROPIC_BASE_URL") {
+        allowed.clear();
+    }
+    allowed
+}
+
+pub fn actionable_error(cli_id: &str, raw: &str) -> String {
+    let s = raw.to_lowercase();
+    let advice = if s.contains("ip address is not allowed") {
+        "服务拒绝当前网络地址，请联系服务管理员确认允许的访问范围。"
+    } else if s.contains("no credits")
+        || s.contains("insufficient_quota")
+        || s.contains("insufficient credit")
+    {
+        "账户额度不足，请检查余额或切换到有额度的模型。"
+    } else if s.contains("not logged in")
+        || s.contains("set an auth method")
+        || s.contains("unauthorized")
+        || s.contains("401")
+        || s.contains("login required")
+    {
+        "请在终端完成该 CLI 的登录，再回到 Bot 编辑页测试连接。"
+    } else if s.contains("403") || s.contains("forbidden") || s.contains("permission_denied") {
+        "服务拒绝访问，请检查模型授权、服务地址和账户可用范围。"
+    } else if s.contains("model not found")
+        || s.contains("model_not_found")
+        || s.contains("unknown model")
+        || s.contains("model is not supported when using")
+    {
+        "模型不可用，请重新探测并选择有效模型。"
+    } else if s.contains("429") || s.contains("rate limit") {
+        "服务限流，请稍后重试。"
+    } else if [
+        "timed out",
+        "timeout",
+        "network",
+        "connection refused",
+        "connection reset",
+        "dns",
+        "fetch failed",
+        "超时",
+    ]
+    .iter()
+    .any(|t| s.contains(t))
+    {
+        "连接失败或超时，请检查网络、代理与超时设置。"
+    } else {
+        ""
+    };
+    format!(
+        "{cli_id} · {advice}{}",
+        crate::privacy::text(raw)
+            .chars()
+            .take(420)
+            .collect::<String>()
+    )
+}
+
 pub async fn execute_cli(req: CliExecRequest<'_>) -> anyhow::Result<CliExecResult> {
     use crate::pipeline::emit_progress;
     use anyhow::{bail, Context};
@@ -919,7 +1174,9 @@ pub async fn execute_cli(req: CliExecRequest<'_>) -> anyhow::Result<CliExecResul
     };
 
     let isolated_cwd = req.cwd.is_none().then(tempfile::tempdir).transpose()?;
-    let cwd = req.cwd.or_else(|| isolated_cwd.as_ref().map(|dir| dir.path()))
+    let cwd = req
+        .cwd
+        .or_else(|| isolated_cwd.as_ref().map(|dir| dir.path()))
         .context("缺少 Agent 工作目录")?;
     let cwd_str = cwd.to_string_lossy().into_owned();
     let session_hint = if req.text_only {
@@ -946,21 +1203,18 @@ pub async fn execute_cli(req: CliExecRequest<'_>) -> anyhow::Result<CliExecResul
     );
 
     let mut cmd = Command::new(&binary);
-    let gemini_policy = if cli_id == "gemini" {
-        let directory = tempfile::tempdir()?;
-        let policy = directory.path().join("faro.toml");
-        std::fs::write(&policy, "[[rule]]
-toolName = \"*\"
-decision = \"deny\"
-priority = 999
-")?;
-        cmd.arg(format!("--admin-policy={}", policy.display()));
-        cmd.arg(format!("--allowed-mcp-server-names=faro-disabled-{}", generate_uuid_v4()));
-        Some(directory)
-    } else {
-        None
-    };
+    let mut cli_env = req.env.clone();
+    if cli_id == "claude" {
+        cli_env.extend(claude_profile(&home, &binary, &full_path, &req.env));
+    }
+    let sensitive_values: Vec<_> = cli_env
+        .iter()
+        .filter(|(k, _)| crate::privacy::sensitive(k))
+        .map(|(_, v)| v.as_str())
+        .collect();
+    let clean = |value: &str| crate::privacy::output(value, sensitive_values.iter().copied());
     cmd.args(&args)
+        .envs(&cli_env)
         .env("PATH", &full_path)
         .env("CI", "1")
         .env_remove("CLAUDECODE")
@@ -969,7 +1223,7 @@ priority = 999
         .stderr(Stdio::piped());
     cmd.current_dir(cwd);
     let (mut child, mut process) = crate::child_process::ChildProcess::spawn(&mut cmd)
-        .with_context(|| format!("Agent 启动失败: {}", binary.display()))?;
+        .with_context(|| format!("{cli_id} 启动失败，请检查安装路径并重新探测 CLI"))?;
 
     if !req.text_only {
         let model_hint = req.runtime.model.trim();
@@ -997,6 +1251,7 @@ priority = 999
     let stderr_progress = !req.text_only && !stream_json;
     let progress_for_err = req.progress.clone();
     let bot_id_for_err = req.bot_id.to_string();
+    let stderr_secrets = cli_env.clone();
     let stderr_task = child.stderr.take().map(|err| {
         tokio::spawn(async move {
             let mut buf = String::new();
@@ -1005,6 +1260,13 @@ priority = 999
                 .checked_sub(Duration::from_secs(1))
                 .unwrap_or_else(std::time::Instant::now);
             while let Ok(Some(line)) = lines.next_line().await {
+                let line = crate::privacy::output(
+                    &line,
+                    stderr_secrets
+                        .iter()
+                        .filter(|(k, _)| crate::privacy::sensitive(k))
+                        .map(|(_, v)| v.as_str()),
+                );
                 if buf.len() < 256 * 1024 {
                     buf.push_str(&line);
                     buf.push('\n');
@@ -1037,8 +1299,11 @@ priority = 999
         .map(|s| tokio::time::Instant::now() + Duration::from_secs(s));
 
     let mut stream_texts = Vec::new();
+    let mut agy_delta_buf = String::new();
     let mut fallback_lines = Vec::new();
     let mut stream_result: Option<String> = None;
+    // Keep categories only, never arguments or model reasoning.
+    let mut tool_events = Vec::new();
     let mut stream_error: Option<String> = None;
     let mut last_out_emit = std::time::Instant::now()
         .checked_sub(Duration::from_secs(1))
@@ -1058,7 +1323,7 @@ priority = 999
                     _ = tokio::time::sleep_until(dl) => {
                         drop(process);
                         let _ = child.kill().await;
-                        bail!("Agent 执行超时");
+                        bail!("{}",actionable_error(cli_id,"执行超时"));
                     }
                 },
                 (Some(cancel), None) => tokio::select! {
@@ -1074,7 +1339,7 @@ priority = 999
                     _ = tokio::time::sleep_until(dl) => {
                         drop(process);
                         let _ = child.kill().await;
-                        bail!("Agent 执行超时");
+                        bail!("{}",actionable_error(cli_id,"执行超时"));
                     }
                 },
                 (None, None) => lines.next_line().await,
@@ -1082,6 +1347,7 @@ priority = 999
             let Ok(Some(raw_line)) = next_line else {
                 break;
             };
+            let raw_line = crate::privacy::output(&raw_line, sensitive_values.iter().copied());
             if stream_json {
                 let stripped = raw_line.trim();
                 if stripped.is_empty() {
@@ -1120,6 +1386,15 @@ priority = 999
                         }
                         Some(ev_type @ ("item.started" | "item.completed")) => {
                             let item = &ev["item"];
+                            if ev_type == "item.completed" && tool_events.len() < 40 {
+                                if let Some(
+                                    kind @ ("command_execution" | "mcp_tool_call" | "file_change"
+                                    | "web_search"),
+                                ) = item["type"].as_str()
+                                {
+                                    tool_events.push(format!("completed:{kind}"));
+                                }
+                            }
                             match item["type"].as_str() {
                                 Some("agent_message") if ev_type == "item.completed" => {
                                     if let Some(t) = item["text"]
@@ -1172,6 +1447,130 @@ priority = 999
                         }
                         _ => {}
                     }
+                } else if cli_id == "agy" {
+                    if session.is_none() {
+                        if let Some(sid) = ev["conversation_id"]
+                            .as_str()
+                            .or_else(|| ev["step_update"]["conversation_id"].as_str())
+                            .or_else(|| ev["result"]["conversation_id"].as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            session = Some(RunCliSession {
+                                cli_id: cli_id.to_string(),
+                                session_id: sid.to_string(),
+                                cwd: cwd_str.clone(),
+                                model: req.runtime.model.trim().to_string(),
+                            });
+                        }
+                    }
+                    match ev["event"].as_str() {
+                        Some("init") => {
+                            let used = ev["init"]["model"]
+                                .as_str()
+                                .filter(|s| !s.is_empty())
+                                .or_else(|| {
+                                    (!req.runtime.model.trim().is_empty())
+                                        .then_some(req.runtime.model.trim())
+                                })
+                                .unwrap_or("默认模型");
+                            emit_progress(
+                                &req.progress,
+                                req.bot_id,
+                                "cli",
+                                format!("{cli_id} 已启动（{used}）"),
+                                None,
+                            );
+                        }
+                        Some("step_update") => {
+                            let step = &ev["step_update"];
+                            let step_type = step["step_type"].as_str().unwrap_or("");
+                            let step_state = step["state"].as_str().unwrap_or("");
+                            match step_type {
+                                "agent_response" => {
+                                    if let Some(delta) = step["text_delta"].as_str() {
+                                        if !delta.is_empty() {
+                                            agy_delta_buf.push_str(delta);
+                                            if last_out_emit.elapsed() >= Duration::from_millis(250) {
+                                                last_out_emit = std::time::Instant::now();
+                                                let preview = clip_compact(agy_delta_buf.trim(), 120);
+                                                if !preview.is_empty() {
+                                                    emit_progress(
+                                                        &req.progress,
+                                                        req.bot_id,
+                                                        "output",
+                                                        "正在生成内容",
+                                                        Some(preview),
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                "thinking" | "thought" => {
+                                    if last_out_emit.elapsed() >= Duration::from_millis(400) {
+                                        last_out_emit = std::time::Instant::now();
+                                        emit_progress(
+                                            &req.progress,
+                                            req.bot_id,
+                                            "cli",
+                                            "正在推理分析…",
+                                            None,
+                                        );
+                                    }
+                                }
+                                "" | "user_input" => {}
+                                other => {
+                                    let tool_name = step["tool_name"]
+                                        .as_str()
+                                        .or_else(|| step["tool"].as_str())
+                                        .unwrap_or(other);
+                                    if step_state == "DONE" && tool_events.len() < 40 {
+                                        tool_events.push(format!(
+                                            "completed:{}",
+                                            clean(&clip_compact(tool_name, 64))
+                                        ));
+                                    }
+                                    let msg = if step_state == "DONE" {
+                                        format!("工具 {tool_name} 已返回")
+                                    } else {
+                                        format!("调用工具 {tool_name}")
+                                    };
+                                    emit_progress(&req.progress, req.bot_id, "tool", msg, None);
+                                }
+                            }
+                        }
+                        Some("result") => {
+                            let res = &ev["result"];
+                            let failed = res["status"]
+                                .as_str()
+                                .is_some_and(|s| !s.eq_ignore_ascii_case("SUCCESS"))
+                                || res["is_error"] == true;
+                            if failed {
+                                let msg = res["error"]
+                                    .as_str()
+                                    .or_else(|| res["message"].as_str())
+                                    .or_else(|| res["response"].as_str())
+                                    .unwrap_or("agy 执行失败");
+                                stream_error = Some(msg.to_string());
+                            } else if let Some(text) = res["response"]
+                                .as_str()
+                                .or_else(|| res["text"].as_str())
+                                .filter(|s| !s.trim().is_empty())
+                            {
+                                stream_result = Some(text.to_string());
+                            }
+                        }
+                        Some("error") => {
+                            let msg = ev["error"]
+                                .as_str()
+                                .or_else(|| ev["error"]["message"].as_str())
+                                .or_else(|| ev["message"].as_str())
+                                .unwrap_or("agy 执行出错");
+                            stream_error = Some(msg.to_string());
+                        }
+                        _ => {}
+                    }
                 } else {
                     if session.is_none() {
                         if let Some(sid) = ev["session_id"]
@@ -1212,6 +1611,12 @@ priority = 999
                                     match block["type"].as_str() {
                                         Some("tool_use") => {
                                             let name = block["name"].as_str().unwrap_or("tool");
+                                            if tool_events.len() < 40 {
+                                                tool_events.push(format!(
+                                                    "requested:{}",
+                                                    clean(&clip_compact(name, 64))
+                                                ));
+                                            }
                                             emit_progress(
                                                 &req.progress,
                                                 req.bot_id,
@@ -1253,9 +1658,7 @@ priority = 999
                         Some("user") => {
                             let has_tool_result = ev["message"]["content"]
                                 .as_array()
-                                .is_some_and(|arr| {
-                                    arr.iter().any(|b| b["type"] == "tool_result")
-                                });
+                                .is_some_and(|arr| arr.iter().any(|b| b["type"] == "tool_result"));
                             if has_tool_result {
                                 emit_progress(
                                     &req.progress,
@@ -1302,7 +1705,7 @@ priority = 999
             _ = tokio::time::sleep_until(dl) => {
                 drop(process);
                 let _ = child.kill().await;
-                bail!("Agent 执行超时");
+                bail!("{}",actionable_error(cli_id,"执行超时"));
             }
         },
         (Some(cancel), None) => tokio::select! {
@@ -1318,7 +1721,7 @@ priority = 999
             _ = tokio::time::sleep_until(dl) => {
                 drop(process);
                 let _ = child.kill().await;
-                bail!("Agent 执行超时");
+                bail!("{}",actionable_error(cli_id,"执行超时"));
             }
         },
         (None, None) => child.wait().await.context("等待 Agent 进程失败")?,
@@ -1326,19 +1729,20 @@ priority = 999
     let stderr = match stderr_task {
         Some(h) => match deadline {
             Some(dl) => tokio::time::timeout_at(dl, h)
-                .await.context("Agent 执行超时")?.unwrap_or_default(),
+                .await
+                .context("Agent 执行超时")?
+                .unwrap_or_default(),
             None => h.await.unwrap_or_default(),
         },
         None => String::new(),
     };
     process.disarm();
-    drop(gemini_policy);
     if !req.text_only {
         emit_progress(&req.progress, req.bot_id, "complete", "CLI 已返回", None);
     }
 
     if let Some(err) = stream_error {
-        bail!("{err}");
+        bail!("{}", actionable_error(cli_id, &clean(&err)));
     }
     let fallback_joined = fallback_lines.join("\n");
     if !status.success() {
@@ -1347,14 +1751,19 @@ priority = 999
             .map(|c| c.to_string())
             .unwrap_or_else(|| "-".to_string());
         let detail = cli_failure_detail(cli_id, &stderr, &fallback_joined);
-        bail!("Agent 退出码 {code}: {detail}");
+        bail!(
+            "{}",
+            actionable_error(cli_id, &format!("退出码 {code} · {}", clean(&detail)))
+        );
     }
 
     let text = if stream_json {
         stream_result
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| {
-                if !stream_texts.is_empty() {
+                if !agy_delta_buf.trim().is_empty() {
+                    agy_delta_buf
+                } else if !stream_texts.is_empty() {
                     stream_texts.join("\n\n")
                 } else {
                     fallback_joined
@@ -1369,7 +1778,11 @@ priority = 999
     if text.is_empty() {
         bail!("本机 CLI {cli_id} 未返回文本");
     }
-    Ok(CliExecResult { text, session })
+    Ok(CliExecResult {
+        text: clean(&text),
+        tool_events,
+        session,
+    })
 }
 
 /// Invoke the chosen CLI in text-only mode for brief, summary and judgment prompts.
@@ -1380,6 +1793,7 @@ pub(crate) async fn complete_text(
     timeout_seconds: u64,
 ) -> anyhow::Result<String> {
     let res = execute_cli(CliExecRequest {
+        env: Default::default(),
         runtime,
         bot_id: "_text",
         instruction,
@@ -1429,10 +1843,12 @@ mod tests {
         assert_eq!(rows[0].id, "execution-id");
         assert_eq!(rows[0].label, "Friendly");
 
-        let rows = agy_models("Fetching available models...\nmodel-high\tModel (High)");
-        assert_eq!(rows.len(), 1);
+        let rows = agy_models("Fetching available models...\nmodel-high\tModel (High)\n\r⠋ Fetching...\rgemini-4-neon-high             Gemini 4 Neon (High)");
+        assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].id, "model-high");
         assert_eq!(rows[0].label, "Model (High)");
+        assert_eq!(rows[1].id, "gemini-4-neon-high");
+        assert_eq!(rows[1].label, "Gemini 4 Neon (High)");
 
         let rows = pi_models(
             "notice before table\nprovider model context max-out\ncustom vendor/model 128K 16K",
@@ -1491,18 +1907,48 @@ mod tests {
     }
 
     #[test]
-    fn interactive_cli_args_match_each_cli() {
+    fn interactive_cli_args_enable_native_cli_permissions() {
         assert_eq!(
             interactive_cli_args("claude", "opus", "hello"),
-            vec!["--model", "opus", "--", "hello"]
+            vec![
+                "--dangerously-skip-permissions",
+                "--tools",
+                "default",
+                "--model",
+                "opus",
+                "--",
+                "hello"
+            ]
         );
         assert_eq!(
             interactive_cli_args("gemini", "gemini-2.5-pro", "check"),
-            vec!["--model", "gemini-2.5-pro", "-i", "check"]
+            vec![
+                "--approval-mode",
+                "yolo",
+                "--model",
+                "gemini-2.5-pro",
+                "-i",
+                "check"
+            ]
         );
         assert_eq!(
             interactive_cli_args("codex", "default", "hi"),
-            vec!["--", "hi"]
+            vec![
+                "--dangerously-bypass-approvals-and-sandbox",
+                "--search",
+                "--",
+                "hi"
+            ]
+        );
+        assert_eq!(
+            interactive_cli_args("agy", "gemini-4-neon-high", "check"),
+            vec![
+                "--dangerously-skip-permissions",
+                "--model",
+                "gemini-4-neon-high",
+                "-i",
+                "check"
+            ]
         );
         assert!(interactive_cli_args("opencode", "", "hi").is_empty());
     }
@@ -1533,7 +1979,6 @@ mod tests {
                 markdown: "# Report\n\nAll good".into(),
                 payload: json!({}),
             },
-            digest: None,
             deliveries: vec![],
             error: None,
             parent_run_id: None,
@@ -1542,7 +1987,7 @@ mod tests {
             chain_depth: 0,
         };
         let out_dir = prepare_explore_dir(&legacy_root, "测试 Bot", &run).unwrap();
-        assert_eq!(out_dir.ends_with("my_bot_run_42"), true);
+        assert!(out_dir.ends_with("my_bot_run_42"));
         let md = std::fs::read_to_string(out_dir.join("run.md")).unwrap();
         let json_str = std::fs::read_to_string(out_dir.join("run.json")).unwrap();
         assert!(md.contains("测试 Bot") && md.contains("# Report"));
@@ -1563,19 +2008,42 @@ mod tests {
     fn resume_cli_args_match_each_cli() {
         assert_eq!(
             resume_cli_args("claude", "opus", "sid-1"),
-            Some(vec!["--model".into(), "opus".into(), "--resume".into(), "sid-1".into()])
+            Some(vec![
+                "--dangerously-skip-permissions".into(),
+                "--tools".into(),
+                "default".into(),
+                "--model".into(),
+                "opus".into(),
+                "--resume".into(),
+                "sid-1".into()
+            ])
         );
         assert_eq!(
             resume_cli_args("codex", "default", "tid-2"),
-            Some(vec!["resume".into(), "tid-2".into()])
+            Some(vec![
+                "--dangerously-bypass-approvals-and-sandbox".into(),
+                "--search".into(),
+                "resume".into(),
+                "tid-2".into()
+            ])
         );
         assert_eq!(
             resume_cli_args("gemini", "", "gid-3"),
-            Some(vec!["--resume".into(), "gid-3".into()])
+            Some(vec![
+                "--approval-mode".into(),
+                "yolo".into(),
+                "--resume".into(),
+                "gid-3".into()
+            ])
         );
         assert_eq!(
             resume_cli_args("pi", "p/m", "/tmp/s.jsonl"),
-            Some(vec!["--model".into(), "p/m".into(), "--session".into(), "/tmp/s.jsonl".into()])
+            Some(vec![
+                "--model".into(),
+                "p/m".into(),
+                "--session".into(),
+                "/tmp/s.jsonl".into()
+            ])
         );
         assert_eq!(resume_cli_args("opencode", "", "x"), None);
     }
@@ -1616,7 +2084,6 @@ mod tests {
                     }]
                 }),
             },
-            digest: None,
             deliveries: vec![],
             error: None,
             parent_run_id: None,
@@ -1632,26 +2099,43 @@ mod tests {
     }
 
     #[test]
-    fn headless_cli_args_enforce_restrictions() {
+    fn headless_cli_args_preserve_native_cli_permissions() {
         for text_only in [false, true] {
             let claude = build_headless_cli_args("claude", "opus", "sys", "do it", text_only, "");
-            assert!(claude.iter().any(|arg| arg == "--restricted"));
-            assert!(claude.windows(2).any(|args| args == ["--tools", ""]));
-            assert!(claude.iter().any(|arg| arg == "--strict-mcp-config"));
+            assert!(claude
+                .iter()
+                .any(|arg| arg == "--dangerously-skip-permissions"));
+            assert!(claude.windows(2).any(|args| args == ["--tools", "default"]));
+            for flag in ["--restricted", "--safe-mode", "--strict-mcp-config"] {
+                assert!(!claude.iter().any(|arg| arg == flag));
+            }
 
             let codex = build_headless_cli_args("codex", "gpt-5", "sys", "do it", text_only, "");
-            assert!(codex.windows(2).any(|args| args == ["--sandbox", "read-only"]));
-            assert!(codex.iter().any(|arg| arg == "features.shell_tool=false"));
+            assert!(codex
+                .iter()
+                .any(|arg| arg == "--dangerously-bypass-approvals-and-sandbox"));
+            assert!(codex.iter().any(|arg| arg == "--search"));
+            assert!(!codex.iter().any(|arg| arg == "read-only"));
 
             let gemini = build_headless_cli_args("gemini", "", "sys", "do it", text_only, "u-1");
-            assert!(gemini.windows(2).any(|args| args == ["--approval-mode", "plan"]));
+            assert!(gemini
+                .windows(2)
+                .any(|args| args == ["--approval-mode", "yolo"]));
+
+            let agy = build_headless_cli_args("agy", "gemini-4-neon-high", "sys", "do it", text_only, "");
+            assert!(agy.iter().any(|arg| arg == "--dangerously-skip-permissions"));
+            assert!(agy.iter().any(|arg| arg == "--model=gemini-4-neon-high"));
+            assert!(agy.iter().any(|arg| arg == "--print=sys\n\ndo it"));
+            if !text_only {
+                assert!(agy.windows(2).any(|args| args == ["--output-format", "stream-json"]));
+            }
 
             let pi = build_headless_cli_args("pi", "m", "", "do it", text_only, "/tmp/s.jsonl");
-            for flag in ["--no-tools", "--no-extensions", "--no-mcp"] {
-                assert!(pi.iter().any(|arg| arg == flag));
+            for flag in ["--no-tools", "--no-extensions", "--no-mcp", "--no-skills"] {
+                assert!(!pi.iter().any(|arg| arg == flag));
             }
         }
-        assert!(!supports_execution("agy"));
+        assert!(supports_execution("agy"));
 
         let u1 = generate_uuid_v4();
         let u2 = generate_uuid_v4();
@@ -1687,11 +2171,12 @@ printf '%s\n' '{"type":"result","session_id":"sess-99","result":"final answer"}'
             model: "sonnet".into(),
         };
         let res = execute_cli(CliExecRequest {
+            env: Default::default(),
             runtime: &runtime,
             bot_id: "b1",
             instruction: "check",
             system_prompt: "",
-                cwd: Some(&dir),
+            cwd: Some(&dir),
             text_only: false,
             timeout_seconds: Some(10),
             progress: Some(crate::pipeline::ProgressCallback::new(move |ev| {
@@ -1703,11 +2188,67 @@ printf '%s\n' '{"type":"result","session_id":"sess-99","result":"final answer"}'
         .unwrap();
 
         assert_eq!(res.text, "final answer");
+        assert_eq!(res.tool_events, ["requested:WebFetch"]);
         let sess = res.session.unwrap();
         assert_eq!(sess.session_id, "sess-99");
         assert_eq!(sess.cli_id, "claude");
         let msgs = events.lock().unwrap();
         assert!(msgs.iter().any(|m| m.contains("调用工具 WebFetch")));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn execute_cli_parses_agy_stream_json_events() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::{Arc, Mutex};
+
+        let dir = std::env::temp_dir().join(format!("faro_agy_cli_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("stub-agy");
+        std::fs::write(
+            &bin,
+            r#"#!/bin/sh
+echo '{"event":"init","conversation_id":"conv-agy-1","init":{"model":"gemini-4-neon-high"}}'
+echo '{"event":"step_update","step_update":{"conversation_id":"conv-agy-1","step_index":0,"state":"DONE","step_type":"user_input"}}'
+echo '{"event":"step_update","step_update":{"conversation_id":"conv-agy-1","step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"漏洞摘要"}}'
+echo '{"event":"step_update","step_update":{"conversation_id":"conv-agy-1","step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"\n"}}'
+echo '{"event":"result","result":{"conversation_id":"conv-agy-1","status":"SUCCESS","response":"漏洞摘要\n"}}'
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let events = Arc::new(Mutex::new(Vec::<String>::new()));
+        let events_cb = events.clone();
+        let runtime = crate::config::ResolvedAgentRuntime {
+            cli_id: "agy".into(),
+            command: bin.to_string_lossy().into_owned(),
+            model: "gemini-4-neon-high".into(),
+        };
+        let res = execute_cli(CliExecRequest {
+            env: Default::default(),
+            runtime: &runtime,
+            bot_id: "b_agy",
+            instruction: "check",
+            system_prompt: "",
+            cwd: Some(&dir),
+            text_only: false,
+            timeout_seconds: Some(10),
+            progress: Some(crate::pipeline::ProgressCallback::new(move |ev| {
+                events_cb.lock().unwrap().push(ev.message);
+            })),
+            cancel: None,
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(res.text, "漏洞摘要");
+        let sess = res.session.unwrap();
+        assert_eq!(sess.session_id, "conv-agy-1");
+        assert_eq!(sess.cli_id, "agy");
+        let msgs = events.lock().unwrap();
+        assert!(msgs.iter().any(|m| m.contains("agy 已启动")));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

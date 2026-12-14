@@ -1,153 +1,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SourceConfig {
-    pub id: String,
-    pub name: String,
-    pub kind: String,
-    #[serde(default = "default_tier")]
-    pub tier: String,
-    #[serde(default = "default_true")]
-    pub enabled: bool,
-    #[serde(default)]
-    pub config: Value,
-}
-
-fn default_tier() -> String {
-    "T1".to_string()
-}
-
 fn default_true() -> bool {
     true
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SourceRecord {
-    pub id: String,
-    pub name: String,
-    pub kind: String,
-    pub tier: String,
-    pub enabled: bool,
-    pub config: Value,
-    pub cursor: Option<String>,
-    pub initialized_at: Option<String>,
-    pub last_fetch_at: Option<String>,
-    pub last_ok_at: Option<String>,
-    pub last_error: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RawVulnItem {
-    pub source_id: String,
-    pub source_item_id: String,
-    pub title: String,
-    pub url: String,
-    #[serde(default)]
-    pub cve_ids: Vec<String>,
-    #[serde(default)]
-    pub aliases: Vec<String>,
-    #[serde(default = "default_unknown")]
-    pub severity: String,
-    pub cvss_score: Option<f64>,
-    #[serde(default)]
-    pub is_kev: bool,
-    #[serde(default)]
-    pub affected_products: Vec<String>,
-    pub disclosed_at: Option<String>,
-    #[serde(default)]
-    pub summary: String,
-    #[serde(default)]
-    pub raw: Value,
-}
-
-fn default_unknown() -> String {
-    "UNKNOWN".to_string()
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Sighting {
-    pub vuln_key: String,
-    pub source_id: String,
-    pub source_name: String,
-    pub source_tier: String,
-    pub source_item_id: String,
-    pub url: String,
-    pub title: String,
-    pub severity: String,
-    pub cvss_score: Option<f64>,
-    pub disclosed_at: Option<String>,
-    pub discovered_at: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Vulnerability {
-    pub canonical_key: String,
-    pub cve_id: Option<String>,
-    pub aliases: Vec<String>,
-    pub title: String,
-    pub severity: String,
-    pub cvss_score: Option<f64>,
-    pub is_kev: bool,
-    pub affected_products: Vec<String>,
-    pub disclosed_at: Option<String>,
-    pub disclosed_date_only: bool,
-    pub discovered_at: String,
-    pub is_backfill: bool,
-    pub primary_source_id: String,
-    pub primary_url: String,
-    pub raw_summary: String,
-    pub content_hash: String,
-    pub sightings: Vec<Sighting>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SummaryResult {
-    pub vuln_key: String,
-    pub summary_zh: String,
-    pub impact: String,
-    pub action_advice: String,
-    pub origin: String, // "rule" | "llm" | "llm_reused" | "fallback_rule"
-    pub model: Option<String>,
-    pub prompt_version: Option<String>,
-    pub receipt_id: Option<i64>,
-    pub fallback_reason: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DigestEntry {
-    pub vuln: Vulnerability,
-    pub summary: SummaryResult,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SourceRunStat {
-    pub source_id: String,
-    pub source_name: String,
-    pub kind: String,
-    pub tier: String,
-    pub status: String, // "ok" | "failed" | "skipped"
-    pub latency_ms: i64,
-    pub found_count: usize,
-    pub high_risk_count: usize,
-    pub new_count: usize,
-    pub window_count: usize,
-    pub exclusive_count: usize,
-    pub corroborated_count: usize,
-    pub error: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DailyDigest {
-    pub digest_date: String,
-    pub window_start: String,
-    pub window_end: String,
-    pub items: Vec<DigestEntry>,
-    pub secondary_items: Vec<Vulnerability>,
-    pub source_stats: Vec<SourceRunStat>,
-    pub markdown: String,
-    pub all_sources_failed: bool,
-    pub content_hash: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -160,10 +15,8 @@ pub struct DeliveryResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StatusSummary {
     pub db_path: String,
-    pub sources: Vec<SourceRecord>,
-    pub vulnerabilities_total: i64,
-    pub high_risk_total: i64,
-    pub completed_llm_receipts: i64,
+    pub bots_total: i64,
+    pub runs_total: i64,
     pub last_scheduled_run_date: Option<String>,
     pub recent_deliveries: Vec<DeliveryRow>,
 }
@@ -187,117 +40,12 @@ pub struct SchedulerState {
     pub running_now: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
-pub struct VulnScanParams {
-    pub source_ids: Vec<String>,
-    pub lookback_hours: i64,
-    pub all_high: bool,
-    pub include_backfill: bool,
-    pub github_token: String,
-    pub nvd_api_key: String,
-}
-
-impl Default for VulnScanParams {
-    fn default() -> Self {
-        Self {
-            source_ids: vec![
-                "cisa_kev".into(),
-                "ghsa".into(),
-                "redhat_cve".into(),
-                "nvd_cve".into(),
-            ],
-            lookback_hours: 24,
-            all_high: false,
-            include_backfill: false,
-            github_token: String::new(),
-            nvd_api_key: String::new(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
-pub struct RssDigestParams {
-    pub feed_urls: Vec<String>,
-    pub lookback_hours: i64,
-    pub keywords: Vec<String>,
-    pub max_items: usize,
-}
-
-impl Default for RssDigestParams {
-    fn default() -> Self {
-        Self {
-            feed_urls: Vec::new(),
-            lookback_hours: 24,
-            keywords: Vec::new(),
-            max_items: 25,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
-pub struct HttpMonitorTarget {
-    pub name: String,
-    pub url: String,
-    pub expect_status: u16,
-    pub keyword: String,
-}
-
-impl Default for HttpMonitorTarget {
-    fn default() -> Self {
-        Self {
-            name: String::new(),
-            url: String::new(),
-            expect_status: 200,
-            keyword: String::new(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
-pub struct HttpMonitorParams {
-    pub targets: Vec<HttpMonitorTarget>,
-    pub timeout_seconds: u64,
-    pub notify_on_failure_only: bool,
-}
-
-impl Default for HttpMonitorParams {
-    fn default() -> Self {
-        Self {
-            targets: Vec::new(),
-            timeout_seconds: 15,
-            notify_on_failure_only: true,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
-pub struct AiBriefParams {
-    pub instruction: String,
-    pub reference_urls: Vec<String>,
-    pub max_context_chars: usize,
-}
-
-impl Default for AiBriefParams {
-    fn default() -> Self {
-        Self {
-            instruction: String::new(),
-            reference_urls: Vec::new(),
-            max_context_chars: 4000,
-        }
-    }
-}
-
 // ============================================================================
 // Tool registry (CLI / MCP / Skill) — shared, defined once, referenced by many Bots
 // ============================================================================
 
 /// A single step inside a `cli_task` Bot: run one registered Tool with its own args.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CliTaskStep {
     /// Which registered Tool to invoke (`tools.id`).
@@ -308,17 +56,6 @@ pub struct CliTaskStep {
     pub timeout_seconds: Option<u64>,
     /// Treat a non-zero exit code as success (e.g. `grep` returning 1 for "no match").
     pub accept_nonzero: bool,
-}
-
-impl Default for CliTaskStep {
-    fn default() -> Self {
-        Self {
-            tool_id: String::new(),
-            args: Vec::new(),
-            timeout_seconds: None,
-            accept_nonzero: false,
-        }
-    }
 }
 
 /// `cli_task`: deterministic execution of registered CLI Tools. No agent, no LLM.
@@ -343,7 +80,7 @@ impl Default for CliTaskParams {
 }
 
 /// `agent_task`: the only Bot kind that actually runs an agent runtime.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AgentTaskParams {
     pub instruction: String,
@@ -351,21 +88,6 @@ pub struct AgentTaskParams {
     pub bridge_script: String,
     pub timeout_seconds: u64,
     pub max_turns: u32,
-    /// Tools the agent is allowed to call. Empty = all Tools bound to this Bot.
-    pub allowed_tool_ids: Vec<String>,
-}
-
-impl Default for AgentTaskParams {
-    fn default() -> Self {
-        Self {
-            instruction: String::new(),
-            bridge_command: String::new(),
-            bridge_script: String::new(),
-            timeout_seconds: 0,
-            max_turns: 0,
-            allowed_tool_ids: Vec::new(),
-        }
-    }
 }
 
 /// A globally registered, reusable capability a Bot can invoke.
@@ -420,7 +142,8 @@ impl Default for ToolRecord {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BotConfig {
-    /// Type-specific configuration owned by each Bot capability (`VulnScanParams`, `RssDigestParams`, `HttpMonitorParams`, `AiBriefParams`).
+    pub execution: crate::execution::Execution,
+    /// Type-specific configuration owned by each Bot capability (`CliTaskParams`, `AgentTaskParams`).
     pub params: Value,
 
     /// Optional legacy fields kept for seamless backward deserialization.
@@ -450,8 +173,6 @@ pub struct BotConfig {
     /// `llm_base_url` / `llm_model` / `llm_api_key` 保留只为兼容旧数据，
     /// 新界面不再写入它们。
     pub model_connection_id: String,
-    /// 引用系统设置里的一套提示词；留空跟随该类型的默认提示词。
-    pub prompt_profile_id: String,
     /// 兼容之前保存的全局运行时引用。
     pub agent_runtime_id: String,
     /// Bot 直接保存的本机 CLI 和模型。缺省时沿用全局运行时。
@@ -459,8 +180,6 @@ pub struct BotConfig {
     pub agent_runtime: Option<crate::config::ResolvedAgentRuntime>,
     /// Older Agent Bots can still read their pre-existing shared runtime.
     pub inherit_agent_runtime: bool,
-    /// 旧字段：仅用于读取老数据。新界面不再写入，改由 `prompt_profile_id` 决定。
-    pub prompt_override: String,
 
     pub notify_enabled: bool,
     pub notify_channels: Vec<String>,
@@ -512,6 +231,7 @@ pub struct BotMemoryRecord {
 impl Default for BotConfig {
     fn default() -> Self {
         Self {
+            execution: Default::default(),
             params: Value::Object(Default::default()),
             source_ids: Vec::new(),
             lookback_hours: 24,
@@ -526,11 +246,9 @@ impl Default for BotConfig {
             llm_model: "deepseek-chat".to_string(),
             llm_timeout_seconds: 45,
             model_connection_id: String::new(),
-            prompt_profile_id: String::new(),
             agent_runtime_id: String::new(),
             agent_runtime: None,
             inherit_agent_runtime: true,
-            prompt_override: String::new(),
 
             notify_enabled: false,
             notify_channels: vec!["file".to_string()],
@@ -546,37 +264,6 @@ impl Default for BotConfig {
 }
 
 impl BotConfig {
-    pub fn vuln_params(&self) -> VulnScanParams {
-        if self.params.is_object() && !self.params.as_object().is_none_or(|m| m.is_empty()) {
-            if let Ok(p) = serde_json::from_value::<VulnScanParams>(self.params.clone()) {
-                return p;
-            }
-        }
-        if !self.source_ids.is_empty() || self.lookback_hours != 24 || self.all_high || self.include_backfill {
-            return VulnScanParams {
-                source_ids: self.source_ids.clone(),
-                lookback_hours: self.lookback_hours.max(1),
-                all_high: self.all_high,
-                include_backfill: self.include_backfill,
-                github_token: String::new(),
-                nvd_api_key: String::new(),
-            };
-        }
-        VulnScanParams::default()
-    }
-
-    pub fn rss_params(&self) -> RssDigestParams {
-        serde_json::from_value(self.params.clone()).unwrap_or_default()
-    }
-
-    pub fn http_monitor_params(&self) -> HttpMonitorParams {
-        serde_json::from_value(self.params.clone()).unwrap_or_default()
-    }
-
-    pub fn ai_brief_params(&self) -> AiBriefParams {
-        serde_json::from_value(self.params.clone()).unwrap_or_default()
-    }
-
     pub fn cli_task_params(&self) -> CliTaskParams {
         serde_json::from_value(self.params.clone()).unwrap_or_default()
     }
@@ -622,17 +309,15 @@ impl BotRecord {
     /// The spec to execute. Falls back to a derived spec for un-migrated rows,
     /// so a half-migrated database still runs.
     pub fn effective_spec(&self) -> BotSpec {
-        self.spec
-            .clone()
-            .unwrap_or_else(|| {
-                let mut spec = BotSpec::from_legacy(&self.bot_type, &self.config.params);
-                for route in &mut spec.routes {
-                    if !self.config.notify_channels.is_empty() {
-                        route.channels = self.config.notify_channels.clone();
-                    }
+        self.spec.clone().unwrap_or_else(|| {
+            let mut spec = BotSpec::from_legacy(&self.bot_type, &self.config.params);
+            for route in &mut spec.routes {
+                if !self.config.notify_channels.is_empty() {
+                    route.channels = self.config.notify_channels.clone();
                 }
-                spec
-            })
+            }
+            spec
+        })
     }
 }
 
@@ -652,7 +337,6 @@ pub struct BotRunRecord {
     pub secondary_count: usize,
     pub all_sources_failed: bool,
     pub output: BotRunOutput,
-    pub digest: Option<DailyDigest>,
     pub deliveries: Vec<DeliveryResult>,
     pub error: Option<String>,
     #[serde(default)]
@@ -667,6 +351,8 @@ pub struct BotRunRecord {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScheduleRecord {
+    #[serde(default)]
+    pub recurrence: String,
     pub id: String,
     pub name: String,
     pub enabled: bool,
@@ -939,43 +625,26 @@ impl Default for Predicate {
 
 /// What to do when a source fails. `Unknown` is the only safe default:
 /// "the source is down" must never be reported as "nothing is wrong".
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SourceErrorPolicy {
+    #[default]
     Unknown,
     Skip,
-}
-
-impl Default for SourceErrorPolicy {
-    fn default() -> Self {
-        SourceErrorPolicy::Unknown
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct JudgeSpec {
-    /// last | avg | max | p95 | sum
-    pub aggregation: String,
-    /// none | previous_run | same_time_last_week
-    pub baseline: String,
     pub predicates: Vec<Predicate>,
-    /// any | all
-    pub corroboration: String,
     pub on_source_error: SourceErrorPolicy,
-    /// Confidence below this escalates to the agent (when one is configured).
-    pub escalate_below: f32,
 }
 
 impl Default for JudgeSpec {
     fn default() -> Self {
         Self {
-            aggregation: "last".to_string(),
-            baseline: "none".to_string(),
             predicates: Vec::new(),
-            corroboration: "any".to_string(),
             on_source_error: SourceErrorPolicy::Unknown,
-            escalate_below: 0.75,
         }
     }
 }
@@ -1003,26 +672,6 @@ impl Default for RouteSpec {
     }
 }
 
-// --------------------------------------------------------------- health spec
-
-/// A Bot that stops running is itself an incident. Nothing else in the system
-/// will notice, which is why this is part of the Bot rather than the scheduler.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
-pub struct HealthSpec {
-    pub expected_every_seconds: u64,
-    pub grace_seconds: u64,
-}
-
-impl Default for HealthSpec {
-    fn default() -> Self {
-        Self {
-            expected_every_seconds: 0,
-            grace_seconds: 900,
-        }
-    }
-}
-
 /// The whole Bot, in one shape, for every vertical.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
@@ -1030,7 +679,6 @@ pub struct BotSpec {
     pub sources: Vec<SourceSpec>,
     pub judge: JudgeSpec,
     pub routes: Vec<RouteSpec>,
-    pub health: HealthSpec,
 }
 
 impl BotSpec {
@@ -1051,52 +699,10 @@ impl BotSpec {
 }
 
 impl BotSpec {
-    /// Translate a pre-unification row into the unified shape.
-    ///
-    /// This is a **migration shim**, not a design. Types it can express
-    /// natively (`http_monitor`, `cli_task`, `agent_task`) become real specs;
-    /// the rest map onto the `legacy` adapter so they keep running while their
-    /// logic is ported to first-class adapters.
+    /// Build a `BotSpec` from `bot_type` + `params` for Bots saved without an explicit spec.
     pub fn from_legacy(bot_type: &str, params: &Value) -> BotSpec {
         let p = params.clone();
         match bot_type {
-            "http_monitor" => {
-                let params: HttpMonitorParams = serde_json::from_value(p).unwrap_or_default();
-                BotSpec {
-                    sources: params.targets
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, target)| !target.url.trim().is_empty())
-                        .map(|(i, target)| SourceSpec {
-                            id: format!("probe_{i}"),
-                            adapter: "http-probe".to_string(),
-                            target: target.url.clone(),
-                            params: serde_json::json!({
-                                "name": target.name,
-                                "expect_status": target.expect_status,
-                                "keyword": target.keyword,
-                                "timeout_seconds": params.timeout_seconds,
-                            }),
-                            ..SourceSpec::default()
-                        })
-                        .collect(),
-                    judge: JudgeSpec {
-                        predicates: vec![Predicate {
-                            // `failed` is 1.0 when the endpoint did not answer,
-                            // so "> 0" fires on failure and only on failure.
-                            metric: "failed".to_string(),
-                            op: CompareOp::Gt,
-                            value: 0.0,
-                            severity: Severity::High,
-                            require_windows: 1,
-                            title_template: "目标不可用".to_string(),
-                        }],
-                        ..JudgeSpec::default()
-                    },
-                    routes: vec![RouteSpec::default()],
-                    health: HealthSpec::default(),
-                }
-            }
             "cli_task" => BotSpec {
                 sources: vec![SourceSpec {
                     id: "cli".to_string(),
@@ -1106,7 +712,6 @@ impl BotSpec {
                 }],
                 judge: JudgeSpec::default(),
                 routes: vec![RouteSpec::default()],
-                health: HealthSpec::default(),
             },
             "agent_task" => BotSpec {
                 sources: vec![SourceSpec {
@@ -1115,81 +720,10 @@ impl BotSpec {
                     params: p,
                     ..SourceSpec::default()
                 }],
-                judge: JudgeSpec {
-                    escalate_below: 0.0, // agent output is already the verdict
-                    ..JudgeSpec::default()
-                },
-                routes: vec![RouteSpec::default()],
-                health: HealthSpec::default(),
-            },
-            "custom" => BotSpec::default(),
-            // vuln_radar / rss_digest / ai_brief still route through the
-            // pre-unification pipeline until their adapters are ported.
-            _ => BotSpec {
-                sources: vec![SourceSpec {
-                    id: "legacy".to_string(),
-                    adapter: "legacy".to_string(),
-                    target: bot_type.to_string(),
-                    params: p,
-                    ..SourceSpec::default()
-                }],
                 judge: JudgeSpec::default(),
                 routes: vec![RouteSpec::default()],
-                health: HealthSpec::default(),
             },
+            _ => BotSpec::default(),
         }
-    }
-}
-
-// ------------------------------------------------------- escalation cache
-
-/// A model verdict remembered across runs.
-///
-/// This is the mechanism behind "intelligence that gets cheaper": the first
-/// occurrence costs a model call, later occurrences are free, and after enough
-/// clean confirmations the verdict is *promoted* into a hard rule.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EscalationCacheEntry {
-    pub signature: String,
-    pub bot_id: String,
-    pub dimension: String,
-    pub input_sample: String,
-    pub verdict: String,
-    pub reason: String,
-    pub times_seen: i64,
-    pub times_confirmed: i64,
-    pub times_overridden: i64,
-    /// Non-null once the verdict has been promoted to a deterministic rule.
-    pub promoted_at: Option<String>,
-    pub created_at: String,
-    pub updated_at: String,
-}
-
-impl EscalationCacheEntry {
-    /// Confidence to report when a cached verdict is reused without a model call.
-    pub fn confidence_for_use(&self) -> f32 {
-        if self.promoted_at.is_some() {
-            0.99
-        } else {
-            // A soft rule is trusted, but not to the level of a real rule.
-            0.90
-        }
-    }
-
-    /// Whether this entry may be used at all. A verdict that keeps getting
-    /// overridden is worse than no verdict.
-    pub fn verdict_for_use(&self) -> Option<&str> {
-        if self.times_overridden >= 2 && self.promoted_at.is_none() {
-            return None; // demoted: stop trusting it
-        }
-        Some(&self.verdict)
-    }
-
-    /// Promotion requires enough evidence and a clean record.
-    pub fn should_promote(&self, min_seen: i64, min_age_days: i64, now_days: i64) -> bool {
-        self.promoted_at.is_none()
-            && self.times_seen >= min_seen
-            && self.times_overridden == 0
-            && now_days >= min_age_days
     }
 }

@@ -1,12 +1,12 @@
 {
   "name": "faro-gui",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.3.0-beta.1",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
-    "test": "node --test tests/markdown.test.ts",
+    "test": "node --test tests/terminal-help.test.ts tests/comparison.test.ts tests/markdown.test.ts tests/rail-sort.test.ts tests/studio-floors.test.ts tests/animal-sprites.test.ts tests/learning.test.ts tests/bot-fields.test.ts",
     "preview": "vite preview"
   },
   "dependencies": {

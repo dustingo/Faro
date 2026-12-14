@@ -4,8 +4,6 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Duration, FixedOffset, NaiveDate, NaiveTime, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 
-pub const DEFAULT_SOURCES_JSON: &str = include_str!("../../../config/sources.json");
-pub const DEFAULT_PROMPT_MD: &str = include_str!("../../../config/prompts/vuln_summary.md");
 pub const DEFAULT_AGENT_PROMPT_MD: &str = include_str!("../../../config/prompts/agent_system.md");
 
 /// Agent 档的系统提示词。它约束的是「怎么交付」，与 Bot 的任务指令（「查什么」）
@@ -92,61 +90,17 @@ impl ModelConnection {
     }
 }
 
-/// 提示词用途。Bot 只知道自己的类型，用途决定它能选哪些提示词。
-pub const PURPOSE_SUMMARY: &str = "summary";
-pub const PURPOSE_BRIEF: &str = "brief";
-pub const PURPOSE_AGENT: &str = "agent";
-
-pub fn purpose_of_bot_type(bot_type: &str) -> &'static str {    match bot_type {
-        "vuln_radar" | "radar" | "sentinel" => PURPOSE_SUMMARY,
-        "ai_brief" => PURPOSE_BRIEF,
-        "agent_task" | "custom" => PURPOSE_AGENT,
-        _ => PURPOSE_SUMMARY,
-    }
-}
-
-/// 一套可复用的提示词。和模型连接同理：它属于工作台，不属于某个 Bot。
+/// 一条可复用的投递目标：属于工作台全局设置，同一渠道可配置多个目标。
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(default)]
-pub struct PromptProfile {
+pub struct DeliveryTarget {
     pub id: String,
     pub name: String,
-    /// `summary` / `brief` / `agent`，决定它出现在哪一类 Bot 的选择列表里。
-    pub purpose: String,
-    pub text: String,
-}
-
-/// ai_brief 的默认系统提示词。以前它是写死在 `ai_brief.rs` 里的一行字面量，
-/// 用户在界面上看不到也改不了。
-pub const DEFAULT_BRIEF_PROMPT_MD: &str =
-    "你是一个精准的自动化简报助手，请根据任务说明与参考材料输出条理清晰的中文 Markdown 报告。";
-
-/// 首次启动时预置的三套提示词。
-///
-/// 不预置的话，全局「提示词」列表是空的，Bot 那边只显示「还没有这类提示词」——
-/// 等于把"从零写一份提示词"这件事又丢回给用户。预置的内容就是程序内置的默认值，
-/// 摆出来让人可以直接改。
-pub fn default_prompt_profiles() -> Vec<PromptProfile> {
-    vec![
-        PromptProfile {
-            id: "builtin_summary".to_string(),
-            name: "内置 · 漏洞摘要".to_string(),
-            purpose: PURPOSE_SUMMARY.to_string(),
-            text: DEFAULT_PROMPT_MD.to_string(),
-        },
-        PromptProfile {
-            id: "builtin_brief".to_string(),
-            name: "内置 · 定时简报".to_string(),
-            purpose: PURPOSE_BRIEF.to_string(),
-            text: DEFAULT_BRIEF_PROMPT_MD.to_string(),
-        },
-        PromptProfile {
-            id: "builtin_agent".to_string(),
-            name: "内置 · Agent 交付规范".to_string(),
-            purpose: PURPOSE_AGENT.to_string(),
-            text: DEFAULT_AGENT_PROMPT_MD.to_string(),
-        },
-    ]
+    /// "feishu" | "dingtalk" | "wecom" | "generic"
+    pub channel: String,
+    pub url: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
 }
 
 /// 一个可执行的 Agent 运行时：某台机器上的某个 CLI + 它要用的模型。
@@ -198,8 +152,9 @@ pub struct AppSettings {
     #[serde(skip)]
     pub model_provider: String,
 
-    /// 系统设置里维护的提示词。Bot 同样只引用 id。
-    pub prompt_profiles: Vec<PromptProfile>,
+    /// 全局共享的多目标投递渠道配置。Bot 通过目标 id 引用。
+    #[serde(default)]
+    pub delivery_targets: Vec<DeliveryTarget>,
     /// 兼容早期版本保存的共享 Agent 运行时。
     pub agent_runtimes: Vec<AgentRuntime>,
     /// 早期版本的共享默认运行时。
@@ -207,9 +162,6 @@ pub struct AppSettings {
     /// 派生值：当前 Bot 生效的运行时。不落盘。
     #[serde(skip)]
     pub agent_runtime: Option<ResolvedAgentRuntime>,
-    /// 派生值：当前 Bot 生效的 Agent 交付规范（为空则回落到磁盘/内置默认）。
-    #[serde(skip)]
-    pub agent_system_prompt: String,
 
     pub notify_enabled: bool,
     pub notify_channels: Vec<String>,
@@ -263,11 +215,10 @@ impl Default for AppSettings {
             model_connections: Vec::new(),
             default_connection_id: String::new(),
             model_provider: String::new(),
-            prompt_profiles: Vec::new(),
+            delivery_targets: Vec::new(),
             agent_runtimes: Vec::new(),
             default_agent_runtime_id: String::new(),
             agent_runtime: None,
-            agent_system_prompt: String::new(),
 
             notify_enabled: false,
             notify_channels: vec!["file".to_string()],
@@ -294,7 +245,7 @@ impl Default for AppSettings {
 impl AppSettings {
     /// 允许环境变量覆盖持久化设置（方便 Linux CI / 容器场景；安全阀仅 `'true'` 生效）。
     pub fn apply_env_overrides(&mut self) {
-        if let Some(v) = env_var_any(&["FARO_SCHEDULE_ENABLED", "VULN_RADAR_SCHEDULE_ENABLED"]) {
+        if let Ok(v) = std::env::var("FARO_SCHEDULE_ENABLED") {
             self.schedule_enabled = v.trim() == "true";
         }
         if let Ok(v) = std::env::var("LLM_ENABLED") {
@@ -382,7 +333,6 @@ pub struct RuntimePaths {
     pub data_dir: PathBuf,
     pub db_path: PathBuf,
     pub reports_dir: PathBuf,
-    pub sources_path: Option<PathBuf>,
     pub prompts_dir: Option<PathBuf>,
 }
 
@@ -390,29 +340,26 @@ impl RuntimePaths {
     pub fn discover(custom_data_dir: Option<PathBuf>, custom_root: Option<PathBuf>) -> Self {
         let data_dir = if let Some(d) = custom_data_dir {
             d
-        } else if let Some(env_dir) = env_var_any(&["FARO_DATA_DIR", "VULN_RADAR_DATA_DIR"]) {
-            PathBuf::from(env_dir)
+        } else if let Ok(env_dir) = std::env::var("FARO_DATA_DIR") {
+            if !env_dir.trim().is_empty() {
+                PathBuf::from(env_dir)
+            } else {
+                default_user_data_dir()
+            }
         } else if let Some(root) = &custom_root {
             root.join("data")
         } else {
             default_user_data_dir()
         };
 
-        // Inside the user's data dir the file is `faro.db`; migrate it from the
-        // pre-rename `vuln_radar.db` on first launch so nothing is lost.
-        let db_path = env_var_any(&["FARO_DB", "VULN_RADAR_DB"])
+        let db_path = std::env::var("FARO_DB")
+            .ok()
             .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                let target = data_dir.join("faro.db");
-                let legacy = data_dir.join("vuln_radar.db");
-                if !target.exists() && legacy.exists() {
-                    let _ = std::fs::copy(&legacy, &target);
-                }
-                target
-            });
+            .unwrap_or_else(|| data_dir.join("faro.db"));
 
-        let reports_dir = env_var_any(&["FARO_REPORTS_DIR", "VULN_RADAR_REPORTS_DIR"])
+        let reports_dir = std::env::var("FARO_REPORTS_DIR")
+            .ok()
             .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| data_dir.join("reports"));
@@ -426,17 +373,6 @@ impl RuntimePaths {
         .flatten()
         .collect();
 
-        let sources_path = env_var_any(&["FARO_SOURCES", "VULN_RADAR_SOURCES"])
-            .filter(|s| !s.trim().is_empty())
-            .map(PathBuf::from)
-            .filter(|p| p.is_file())
-            .or_else(|| {
-                probe_roots
-                    .iter()
-                    .map(|r| r.join("config").join("sources.json"))
-                    .find(|p| p.is_file())
-            });
-
         let prompts_dir = probe_roots
             .iter()
             .map(|r| r.join("config").join("prompts"))
@@ -446,99 +382,43 @@ impl RuntimePaths {
             data_dir,
             db_path,
             reports_dir,
-            sources_path,
             prompts_dir,
         }
     }
 
     /// Explicit data dir, used by tests and by callers that already resolved one.
-    /// Kept consistent with `discover()`: the database is `faro.db`, not the
-    /// pre-rename `vuln_radar.db`.
     pub fn from_data_dir(data_dir: impl AsRef<Path>) -> Self {
         let dir = data_dir.as_ref().to_path_buf();
         Self {
             db_path: dir.join("faro.db"),
             reports_dir: dir.join("reports"),
-            sources_path: None,
             prompts_dir: None,
             data_dir: dir,
         }
     }
 }
 
-/// First non-empty value among `names`, checked in order.
-/// Used to read `FARO_*` while still honouring pre-rename `VULN_RADAR_*`.
-fn env_var_any(names: &[&str]) -> Option<String> {
-    for n in names {
-        if let Ok(v) = std::env::var(n) {
-            if !v.trim().is_empty() {
-                return Some(v);
-            }
-        }
-    }
-    None
-}
-
 pub fn default_user_data_dir() -> PathBuf {
     #[cfg(target_os = "macos")]
     {
         if let Some(home) = std::env::var_os("HOME") {
-            let base = PathBuf::from(home).join("Library").join("Application Support");
-            return migrate_data_dir(base.join("VulnRadar"), base.join("Faro"));
+            return PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("Faro");
         }
     }
     #[cfg(target_os = "windows")]
     {
         if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-            let base = PathBuf::from(local);
-            return migrate_data_dir(base.join("VulnRadar"), base.join("Faro"));
+            return PathBuf::from(local).join("Faro");
         }
     }
     if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
-        let base = PathBuf::from(xdg);
-        return migrate_data_dir(base.join("vuln-radar"), base.join("faro"));
+        return PathBuf::from(xdg).join("faro");
     }
     if let Some(home) = std::env::var_os("HOME") {
-        let base = PathBuf::from(home).join(".local").join("share");
-        return migrate_data_dir(base.join("vuln-radar"), base.join("faro"));
+        return PathBuf::from(home).join(".local").join("share").join("faro");
     }
     PathBuf::from("data")
-}
-
-/// Prefer the new directory, seeding it from the old one on first launch.
-/// Copy rather than move: if the user rolls back a version, their old data is
-/// still intact.
-fn migrate_data_dir(legacy: PathBuf, current: PathBuf) -> PathBuf {
-    if current.exists() || !legacy.exists() {
-        return current;
-    }
-    if std::fs::create_dir_all(&current).is_err() {
-        return legacy; // fall back rather than lose access to the data
-    }
-    if let Ok(entries) = std::fs::read_dir(&legacy) {
-        for e in entries.flatten() {
-            let src = e.path();
-            let dst = current.join(e.file_name());
-            if src.is_file() {
-                let _ = std::fs::copy(&src, &dst);
-            } else if src.is_dir() {
-                let _ = copy_dir(&src, &dst);
-            }
-        }
-    }
-    current
-}
-
-fn copy_dir(src: &Path, dst: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dst)?;
-    for e in std::fs::read_dir(src)?.flatten() {
-        let p = e.path();
-        let t = dst.join(e.file_name());
-        if p.is_dir() {
-            copy_dir(&p, &t)?;
-        } else {
-            std::fs::copy(&p, &t)?;
-        }
-    }
-    Ok(())
 }

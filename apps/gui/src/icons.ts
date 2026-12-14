@@ -1,17 +1,11 @@
-import inkBlue from "./avatars/01-ink-blue.webp";
-import warmTerracotta from "./avatars/02-warm-terracotta.webp";
-import silverLilac from "./avatars/03-silver-lilac.webp";
-import tealNight from "./avatars/04-teal-night.webp";
-import roseNoon from "./avatars/05-rose-noon.webp";
-import goldenHour from "./avatars/06-golden-hour.webp";
-import softSage from "./avatars/07-soft-sage.webp";
-import plumDusk from "./avatars/08-plum-dusk.webp";
+import { ANIMAL_SPECIES, renderAnimalAvatarSvg, resolveAnimalSpecies } from "./studio/animal-sprites";
+import { t } from "./i18n";
 
 export function icon(name: IconName, size = 16): string {
   const s = String(size);
   const paths: Record<IconName, string> = {
+    inbox: `<path d="M3 13 6 5h12l3 8v6H3z"/><path d="M3 13h5l2 3h4l2-3h5"/>`,
     radar: `<circle cx="12" cy="12" r="9"/><path d="M12 12 17.5 6.5"/><circle cx="12" cy="12" r="4.5"/><circle cx="12" cy="12" r="1.2" fill="currentColor" stroke="none"/>`,
-    faro: `<path d="M6 3v18" stroke-width="2.6"/><path d="M6 3h9" stroke-width="2.6"/><path d="M6 11h5.5" stroke-width="2.6"/><circle cx="15.5" cy="13.5" r="2.6" fill="currentColor" stroke="none"/>`,
     shield: `<path d="M12 3 4.5 6.2v5.4c0 4.6 3.2 8.7 7.5 9.9 4.3-1.2 7.5-5.3 7.5-9.9V6.2L12 3z"/><path d="M12 8.5v4"/><circle cx="12" cy="15.5" r="0.8" fill="currentColor" stroke="none"/>`,
     rss: `<path d="M5 19a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3z" fill="currentColor" stroke="none"/><path d="M4 11a9 9 0 0 1 9 9"/><path d="M4 5a15 15 0 0 1 15 15"/>`,
     activity: `<path d="M3 12h4l3-7 4 14 3-7h4"/>`,
@@ -40,13 +34,14 @@ export function icon(name: IconName, size = 16): string {
     sliders: `<path d="M4 7h4"/><path d="M12 7h8"/><circle cx="10" cy="7" r="2"/><path d="M4 17h10"/><path d="M18 17h2"/><circle cx="16" cy="17" r="2"/>`,
     history: `<path d="M3.5 12a8.5 8.5 0 1 0 2.5-6"/><path d="M3.5 3.5v4h4"/><path d="M12 7.5V12l3 2"/>`,
     plug: `<path d="M9 7V3"/><path d="M15 7V3"/><path d="M7 7h10v4a5 5 0 0 1-10 0V7z"/><path d="M12 16v5"/>`,
+    refresh: `<path d="M20 11a8 8 0 0 0-14.7-3L4 10"/><path d="M4 5v5h5"/><path d="M4 13a8 8 0 0 0 14.7 3L20 14"/><path d="M20 19v-5h-5"/>`,
   };
   return `<svg width="${s}" height="${s}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths[name]}</svg>`;
 }
 
 export type IconName =
+  | "inbox"
   | "radar"
-  | "faro"
   | "shield"
   | "rss"
   | "activity"
@@ -74,48 +69,30 @@ export type IconName =
   | "fileText"
   | "sliders"
   | "history"
-  | "plug";
+  | "plug"
+  | "refresh";
 
 export function botTypeIconName(botType: string): IconName {
   switch (botType) {
-    case "faro":
-    case "radar":
-    case "sentinel":
-      return "shield";
-    case "rss_digest":
-    case "rss":
-      return "rss";
-    case "http_monitor":
-      return "activity";
-    case "ai_brief":
+    case "agent_task":
       return "spark";
+    case "cli_task":
+      return "activity";
     case "custom":
       return "sliders";
     default:
-      return "radar";
+      return "spark";
   }
 }
 
 export function botTypeLabel(botType: string): string {
   switch (botType) {
-    case "vuln_radar":
-    case "faro":
-    case "radar":
-    case "sentinel":
-      return "高危漏洞雷达";
-    case "rss_digest":
-    case "rss":
-      return "RSS 资讯订阅";
-    case "http_monitor":
-      return "接口站点巡检";
-    case "ai_brief":
-      return "AI 定时简报";
     case "cli_task":
-      return "CLI 工具编排";
+      return t("脚本任务");
     case "agent_task":
-      return "Agent 推理任务";
+      return t("AI 任务");
     case "custom":
-      return "自定义";
+      return t("自定义", "Custom");
     default:
       return botType;
   }
@@ -125,26 +102,21 @@ type BotAvatarDef = {
   id: string;
   legacyId: string;
   label: string;
-  image: string;
 };
 
-export const BOT_AVATARS: BotAvatarDef[] = [
-  { id: "ink-blue", legacyId: "owl", label: "靛蓝", image: inkBlue },
-  { id: "warm-terracotta", legacyId: "fox", label: "赭橙", image: warmTerracotta },
-  { id: "silver-lilac", legacyId: "bot", label: "银紫", image: silverLilac },
-  { id: "teal-night", legacyId: "cat", label: "墨绿", image: tealNight },
-  { id: "rose-noon", legacyId: "shiba", label: "珊瑚粉", image: roseNoon },
-  { id: "golden-hour", legacyId: "bunny", label: "琥珀金", image: goldenHour },
-  { id: "soft-sage", legacyId: "bear", label: "浅绿", image: softSage },
-  { id: "plum-dusk", legacyId: "panda", label: "暮紫", image: plumDusk },
-];
+export const BOT_AVATARS: BotAvatarDef[] = ANIMAL_SPECIES.map(({ id, legacyId, label }) => ({
+  id,
+  legacyId,
+  label,
+}));
 
 export function resolveAvatarDef(avatarId?: string): BotAvatarDef {
-  const id = avatarId?.trim();
-  return BOT_AVATARS.find((avatar) => avatar.id === id || avatar.legacyId === id) ?? BOT_AVATARS[0];
+  const species = resolveAnimalSpecies(avatarId);
+  return { id: species.id, legacyId: species.legacyId, label: species.label };
 }
 
-export function renderBotAvatar(avatarId: string | undefined, size = 28): string {
+export function renderBotAvatar(avatarId: string | undefined, size = 28, className = ""): string {
   const avatar = resolveAvatarDef(avatarId);
-  return `<span class="bot-avatar" style="width:${size}px;height:${size}px" title="${avatar.label}"><img src="${avatar.image}" alt=""></span>`;
+  const classes = ["bot-avatar", className].filter(Boolean).join(" ");
+  return `<span class="${classes}" style="width:${size}px;height:${size}px" title="${avatar.label}">${renderAnimalAvatarSvg(avatar.id)}</span>`;
 }

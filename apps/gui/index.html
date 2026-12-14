@@ -6,7 +6,21 @@
     <title>Faro</title>
   </head>
   <body>
-    <div id="app"></div>
+    <div id="app">
+      <div class="ide-shell">
+        <div class="region" id="sidebar"></div>
+        <div id="sidebar-dismiss"></div>
+        <section class="canvas">
+          <div class="region" id="toolbar"></div>
+          <div id="content"></div>
+          <div class="region" id="composer"></div>
+          <div class="region" id="dock"></div>
+        </section>
+        <div class="region" id="editor"></div>
+      </div>
+      <div id="sheets"></div>
+      <div id="menu"></div>
+    </div>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

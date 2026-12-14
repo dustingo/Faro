@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -86,6 +86,7 @@ impl PtyManager {
         args: &[String],
         cwd: &Path,
         full_path: &str,
+        extra_env: &BTreeMap<String, String>,
         cli_id: &str,
         cli_name: &str,
         resumed: bool,
@@ -107,6 +108,9 @@ impl PtyManager {
         let mut cmd = CommandBuilder::new(command);
         cmd.args(args);
         cmd.cwd(cwd);
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
         cmd.env("PATH", full_path);
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
@@ -173,7 +177,10 @@ impl PtyManager {
                     },
                 );
             }
-            let session = sessions_ref.lock().ok().and_then(|mut guard| guard.remove(&sid_thread));
+            let session = sessions_ref
+                .lock()
+                .ok()
+                .and_then(|mut guard| guard.remove(&sid_thread));
             if let Some(mut session) = session {
                 let _ = session.child.wait();
             }
@@ -225,7 +232,11 @@ impl PtyManager {
     }
 
     pub fn close(&self, session_id: &str) {
-        let session = self.sessions.lock().ok().and_then(|mut guard| guard.remove(session_id));
+        let session = self
+            .sessions
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.remove(session_id));
         if let Some(mut session) = session {
             let _ = session.child.kill();
             let _ = session.child.wait();
@@ -237,10 +248,16 @@ impl PtyManager {
     }
 
     pub fn close_missing(&self, db: &faro_core::Database) {
-        let candidates: Vec<_> = self.sessions.lock().map(|guard| {
-            guard.iter().map(|(id, session)| (id.clone(), session.bot_id.clone(), session.run_id))
-                .collect()
-        }).unwrap_or_default();
+        let candidates: Vec<_> = self
+            .sessions
+            .lock()
+            .map(|guard| {
+                guard
+                    .iter()
+                    .map(|(id, session)| (id.clone(), session.bot_id.clone(), session.run_id))
+                    .collect()
+            })
+            .unwrap_or_default();
         for (session_id, bot_id, run_id) in candidates {
             if matches!(db.get_bot_run(&bot_id, run_id), Ok(None)) {
                 self.close(&session_id);
@@ -249,14 +266,16 @@ impl PtyManager {
     }
 
     pub fn close_all(&self) {
-        let sessions = self.sessions.lock().map(|mut guard| std::mem::take(&mut *guard))
+        let sessions = self
+            .sessions
+            .lock()
+            .map(|mut guard| std::mem::take(&mut *guard))
             .unwrap_or_default();
         for (_, mut session) in sessions {
             let _ = session.child.kill();
             let _ = session.child.wait();
         }
     }
-
 }
 
 #[cfg(test)]

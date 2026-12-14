@@ -1,3 +1,4 @@
+import { terminalHintDetector } from "./terminal-help";
 import { Terminal, type ITheme } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
@@ -29,11 +30,16 @@ let terminalListeners: Promise<unknown> | null = null;
 let launchQueue = Promise.resolve();
 let launchGeneration = 0;
 let fitRaf = 0;
+let hint = terminalHintDetector();
+let onHint: ((message:string)=>void) | undefined;
 
 function ensureListeners(): Promise<unknown> {
   terminalListeners ??= Promise.all([
     api.onPtyOutput((ev) => {
-      if (ev.session_id === activeSessionId) term?.write(ev.data);
+      if (ev.session_id !== activeSessionId) return;
+      term?.write(ev.data);
+      const message = hint(ev.data);
+      if (message) onHint?.(message);
     }),
     api.onPtyExit((ev) => {
       if (ev.session_id === activeSessionId) {
@@ -112,12 +118,14 @@ export function attachTerminal(
 
 export async function startTerminalSession(params: {
   mountEl: HTMLElement;
+  question?: string;
   botId: string;
   runId: number;
   cliId: string;
   model: string;
   theme: "dark" | "light";
   onExit: () => void;
+  onHint: (message:string)=>void;
 }): Promise<PtySpawnPayload | null> {
   const generation = ++launchGeneration;
   const launch = launchQueue.then(async () => {
@@ -138,10 +146,13 @@ export async function startTerminalSession(params: {
     fitAddon?.fit();
 
     const sessionId = crypto.randomUUID();
+    hint = terminalHintDetector();
+    onHint = params.onHint;
     activeSessionId = sessionId;
     try {
       const payload = await api.ptySpawn({
         sessionId,
+        question: params.question,
         botId: params.botId,
         runId: params.runId,
         cliId: params.cliId,
@@ -178,6 +189,8 @@ export function disposeTerminal(): void {
     void api.ptyClose(prev);
   }
   onExitCallback = null;
+  onHint = undefined;
+  hint = terminalHintDetector();
   if (fitRaf) {
     cancelAnimationFrame(fitRaf);
     fitRaf = 0;

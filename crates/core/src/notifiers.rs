@@ -1,186 +1,9 @@
 use crate::config::{beijing_now, format_beijing_sec, AppSettings};
 use crate::db::Database;
 use crate::http::HttpClient;
-use crate::models::{DailyDigest, DeliveryResult};
+use crate::models::DeliveryResult;
 use serde_json::{json, Value};
 use std::path::Path;
-
-pub async fn deliver_digest(
-    digest: &DailyDigest,
-    settings: &AppSettings,
-    db: &Database,
-    http: &HttpClient,
-    reports_dir: &Path,
-    channels_override: Option<&[String]>,
-    dry_run: bool,
-) -> anyhow::Result<Vec<DeliveryResult>> {
-    deliver_digest_for_bot(
-        digest,
-        settings,
-        db,
-        http,
-        reports_dir,
-        None,
-        channels_override,
-        dry_run,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-pub async fn deliver_digest_for_bot(
-    digest: &DailyDigest,
-    settings: &AppSettings,
-    db: &Database,
-    http: &HttpClient,
-    reports_dir: &Path,
-    bot_id: Option<&str>,
-    channels_override: Option<&[String]>,
-    dry_run: bool,
-) -> anyhow::Result<Vec<DeliveryResult>> {
-    let channels: Vec<String> = match channels_override {
-        Some(list) if !list.is_empty() => list.to_vec(),
-        _ if !settings.notify_channels.is_empty() => settings.notify_channels.clone(),
-        _ => vec!["file".to_string()],
-    };
-
-    let mut results = Vec::new();
-    let now_iso = format_beijing_sec(beijing_now());
-    let scope_key = |ch: &str| match bot_id {
-        Some(bid) if !bid.is_empty() => format!("{bid}:{ch}"),
-        _ => ch.to_string(),
-    };
-
-    for raw_ch in channels {
-        let ch = raw_ch.trim().to_ascii_lowercase();
-        if ch.is_empty() {
-            continue;
-        }
-        let delivery_channel_key = scope_key(&ch);
-
-        if ch == "file" {
-            let target_dir = match bot_id {
-                Some(bid) if !bid.is_empty() => reports_dir.join(bid),
-                _ => reports_dir.to_path_buf(),
-            };
-            let file_path = target_dir.join(format!("{}.md", digest.digest_date));
-            if dry_run {
-                results.push(DeliveryResult {
-                    channel_id: "file".to_string(),
-                    status: "preview".to_string(),
-                    detail: format!("would write {}", file_path.display()),
-                });
-                continue;
-            }
-            if let Some(parent) = file_path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::write(&file_path, &digest.markdown)?;
-            let detail = format!("saved {}", file_path.display());
-            db.record_delivery(
-                &digest.digest_date,
-                &delivery_channel_key,
-                "sent",
-                &digest.content_hash,
-                &detail,
-                None,
-                &now_iso,
-            )?;
-            results.push(DeliveryResult {
-                channel_id: "file".to_string(),
-                status: "sent".to_string(),
-                detail,
-            });
-            continue;
-        }
-
-        if !settings.notify_enabled && !dry_run {
-            results.push(DeliveryResult {
-                channel_id: ch,
-                status: "disabled".to_string(),
-                detail: "notify_enabled is false (set notify_enabled=true to send webhooks)"
-                    .to_string(),
-            });
-            continue;
-        }
-
-        if !dry_run && db.has_sent_delivery(&digest.digest_date, &delivery_channel_key)? {
-            results.push(DeliveryResult {
-                channel_id: ch,
-                status: "skipped_duplicate".to_string(),
-                detail: format!("already sent for {}", digest.digest_date),
-            });
-            continue;
-        }
-
-        let webhook_url = match ch.as_str() {
-            "feishu" => settings.webhook_feishu.trim(),
-            "dingtalk" => settings.webhook_dingtalk.trim(),
-            "wecom" => settings.webhook_wecom.trim(),
-            "generic" => settings.webhook_generic.trim(),
-            _ => "",
-        };
-
-        if webhook_url.is_empty() {
-            results.push(DeliveryResult {
-                channel_id: ch.clone(),
-                status: "disabled".to_string(),
-                detail: format!("webhook URL for '{ch}' is not configured"),
-            });
-            continue;
-        }
-
-        let payload = build_webhook_payload(&ch, digest);
-        let preview = serde_json::to_string(&payload).unwrap_or_default();
-
-        if dry_run {
-            results.push(DeliveryResult {
-                channel_id: ch,
-                status: "preview".to_string(),
-                detail: preview.chars().take(240).collect(),
-            });
-            continue;
-        }
-
-        match http.post_json(webhook_url, &payload, &[], None).await {
-            Ok(_) => {
-                db.record_delivery(
-                    &digest.digest_date,
-                    &delivery_channel_key,
-                    "sent",
-                    &digest.content_hash,
-                    &preview,
-                    None,
-                    &now_iso,
-                )?;
-                results.push(DeliveryResult {
-                    channel_id: ch,
-                    status: "sent".to_string(),
-                    detail: "delivered".to_string(),
-                });
-            }
-            Err(err) => {
-                let err_str = err.to_string();
-                let _ = db.record_delivery(
-                    &digest.digest_date,
-                    &delivery_channel_key,
-                    "failed",
-                    &digest.content_hash,
-                    &preview,
-                    Some(&err_str),
-                    &now_iso,
-                );
-                results.push(DeliveryResult {
-                    channel_id: ch,
-                    status: "failed".to_string(),
-                    detail: err_str,
-                });
-            }
-        }
-    }
-
-    Ok(results)
-}
 
 #[allow(clippy::too_many_arguments)]
 pub async fn deliver_markdown_for_bot(
@@ -197,8 +20,18 @@ pub async fn deliver_markdown_for_bot(
     dry_run: bool,
 ) -> anyhow::Result<Vec<DeliveryResult>> {
     deliver_markdown(
-        title, digest_date, summary_line, markdown, content_hash, settings, db, http,
-        reports_dir, bot_id, dry_run, true,
+        title,
+        digest_date,
+        summary_line,
+        markdown,
+        content_hash,
+        settings,
+        db,
+        http,
+        reports_dir,
+        bot_id,
+        dry_run,
+        true,
     )
     .await
 }
@@ -228,7 +61,7 @@ pub(crate) async fn deliver_markdown(
     let now_iso = format_beijing_sec(beijing_now());
 
     for raw_ch in channels {
-        let ch = raw_ch.trim().to_ascii_lowercase();
+        let ch = normalize_channel_id(&raw_ch);
         if ch.is_empty() {
             continue;
         }
@@ -266,157 +99,237 @@ pub(crate) async fn deliver_markdown(
             continue;
         }
 
-        if !settings.notify_enabled && !dry_run {
-            results.push(DeliveryResult {
-                channel_id: ch,
-                status: "disabled".to_string(),
-                detail: "notify_enabled is false".to_string(),
-            });
-            continue;
-        }
-
-        if daily_webhook_dedupe && !dry_run && db.has_sent_delivery(digest_date, &delivery_channel_key)? {
-            results.push(DeliveryResult {
-                channel_id: ch,
-                status: "skipped_duplicate".to_string(),
-                detail: format!("already sent for {digest_date}"),
-            });
-            continue;
-        }
-
-        let webhook_url = match ch.as_str() {
-            "feishu" => settings.webhook_feishu.trim(),
-            "dingtalk" => settings.webhook_dingtalk.trim(),
-            "wecom" => settings.webhook_wecom.trim(),
-            "generic" => settings.webhook_generic.trim(),
-            _ => "",
+        let (kind, webhook_url) = match resolve_webhook_ready(
+            &ch,
+            settings,
+            db,
+            digest_date,
+            &delivery_channel_key,
+            dry_run,
+            daily_webhook_dedupe,
+        )? {
+            Ok(v) => v,
+            Err(res) => {
+                results.push(res);
+                continue;
+            }
         };
-
-        if webhook_url.is_empty() {
-            results.push(DeliveryResult {
-                channel_id: ch.clone(),
-                status: "disabled".to_string(),
-                detail: format!("webhook URL for '{ch}' is not configured"),
-            });
-            continue;
-        }
 
         let compact = format!("{title} ({digest_date})\n{summary_line}");
-        let payload = match ch.as_str() {
+        let payload = match kind.as_str() {
             "feishu" => json!({ "msg_type": "text", "content": { "text": compact } }),
-            "dingtalk" => json!({ "msgtype": "markdown", "markdown": { "title": title, "text": markdown } }),
+            "dingtalk" => {
+                json!({ "msgtype": "markdown", "markdown": { "title": title, "text": markdown } })
+            }
             "wecom" => json!({ "msgtype": "markdown", "markdown": { "content": compact } }),
-            _ => json!({ "bot_id": bot_id, "digest_date": digest_date, "title": title, "summary": summary_line, "markdown": markdown }),
+            _ => {
+                json!({ "bot_id": bot_id, "digest_date": digest_date, "title": title, "summary": summary_line, "markdown": markdown })
+            }
         };
-        let preview = serde_json::to_string(&payload).unwrap_or_default();
-
-        if dry_run {
-            results.push(DeliveryResult {
-                channel_id: ch,
-                status: "preview".to_string(),
-                detail: preview.chars().take(240).collect(),
-            });
-            continue;
-        }
-
-        match http.post_json(webhook_url, &payload, &[], None).await {
-            Ok(_) => {
-                db.record_delivery(
-                    digest_date,
-                    &delivery_channel_key,
-                    "sent",
-                    content_hash,
-                    &preview,
-                    None,
-                    &now_iso,
-                )?;
-                results.push(DeliveryResult {
-                    channel_id: ch,
-                    status: "sent".to_string(),
-                    detail: "delivered".to_string(),
-                });
-            }
-            Err(err) => {
-                let err_str = err.to_string();
-                let _ = db.record_delivery(
-                    digest_date,
-                    &delivery_channel_key,
-                    "failed",
-                    content_hash,
-                    &preview,
-                    Some(&err_str),
-                    &now_iso,
-                );
-                results.push(DeliveryResult {
-                    channel_id: ch,
-                    status: "failed".to_string(),
-                    detail: err_str,
-                });
-            }
-        }
+        results.push(
+            post_and_record_webhook(
+                http,
+                db,
+                &ch,
+                &delivery_channel_key,
+                digest_date,
+                content_hash,
+                &webhook_url,
+                &payload,
+                &now_iso,
+                dry_run,
+            )
+            .await,
+        );
     }
 
     Ok(results)
 }
 
-pub fn build_webhook_payload(channel: &str, digest: &DailyDigest) -> Value {
-    let brief_body = build_compact_message(digest);
-    match channel {
-        "feishu" => json!({
-            "msg_type": "text",
-            "content": { "text": brief_body }
-        }),
-        "dingtalk" => json!({
-            "msgtype": "markdown",
-            "markdown": {
-                "title": format!("Vuln Radar 高危漏洞日报 ({})", digest.digest_date),
-                "text": brief_body
-            }
-        }),
-        "wecom" => json!({
-            "msgtype": "markdown",
-            "markdown": { "content": brief_body }
-        }),
-        _ => json!({
-            "digest_date": digest.digest_date,
-            "window_start": digest.window_start,
-            "window_end": digest.window_end,
-            "focus_count": digest.items.len(),
-            "secondary_count": digest.secondary_items.len(),
-            "all_sources_failed": digest.all_sources_failed,
-            "markdown": digest.markdown,
-        }),
+enum ResolvedWebhook<'a> {
+    Target {
+        name: &'a str,
+        kind: &'a str,
+        url: &'a str,
+        enabled: bool,
+    },
+    Legacy {
+        kind: &'a str,
+        url: &'a str,
+    },
+}
+
+fn normalize_channel_id(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    match lower.as_str() {
+        "file" | "feishu" | "dingtalk" | "wecom" | "generic" => lower,
+        _ => trimmed.to_string(),
     }
 }
 
-fn build_compact_message(digest: &DailyDigest) -> String {
-    let mut lines = vec![
-        format!("Vuln Radar 高危漏洞日报 ({})", digest.digest_date),
-        format!("窗口: {} ~ {}", digest.window_start, digest.window_end),
-        format!(
-            "重点高危: {} 条 | 次要高危: {} 条",
-            digest.items.len(),
-            digest.secondary_items.len()
+fn resolve_webhook_channel<'a>(ch: &str, settings: &'a AppSettings) -> Option<ResolvedWebhook<'a>> {
+    if let Some(target) = settings
+        .delivery_targets
+        .iter()
+        .find(|t| !t.id.trim().is_empty() && t.id.trim().eq_ignore_ascii_case(ch))
+    {
+        return Some(ResolvedWebhook::Target {
+            name: target.name.trim(),
+            kind: target.channel.trim(),
+            url: target.url.trim(),
+            enabled: target.enabled,
+        });
+    }
+    match ch.to_ascii_lowercase().as_str() {
+        "feishu" => Some(ResolvedWebhook::Legacy {
+            kind: "feishu",
+            url: settings.webhook_feishu.trim(),
+        }),
+        "dingtalk" => Some(ResolvedWebhook::Legacy {
+            kind: "dingtalk",
+            url: settings.webhook_dingtalk.trim(),
+        }),
+        "wecom" => Some(ResolvedWebhook::Legacy {
+            kind: "wecom",
+            url: settings.webhook_wecom.trim(),
+        }),
+        "generic" => Some(ResolvedWebhook::Legacy {
+            kind: "generic",
+            url: settings.webhook_generic.trim(),
+        }),
+        _ => None,
+    }
+}
+
+fn resolve_webhook_ready(
+    ch: &str,
+    settings: &AppSettings,
+    db: &Database,
+    digest_date: &str,
+    delivery_channel_key: &str,
+    dry_run: bool,
+    daily_dedupe: bool,
+) -> anyhow::Result<Result<(String, String), DeliveryResult>> {
+    let resolved = match resolve_webhook_channel(ch, settings) {
+        Some(r) => r,
+        None => {
+            return Ok(Err(DeliveryResult {
+                channel_id: ch.to_string(),
+                status: "disabled".to_string(),
+                detail: format!("投递目标 '{ch}' 不存在或已删除"),
+            }));
+        }
+    };
+
+    match resolved {
+        ResolvedWebhook::Target { name, enabled, .. } if !enabled && !dry_run => {
+            let label = if name.is_empty() { ch } else { name };
+            return Ok(Err(DeliveryResult {
+                channel_id: ch.to_string(),
+                status: "disabled".to_string(),
+                detail: format!("投递目标「{label}」已暂停"),
+            }));
+        }
+        ResolvedWebhook::Legacy { .. } if !settings.notify_enabled && !dry_run => {
+            return Ok(Err(DeliveryResult {
+                channel_id: ch.to_string(),
+                status: "disabled".to_string(),
+                detail: "notify_enabled is false".to_string(),
+            }));
+        }
+        _ => {}
+    }
+
+    if daily_dedupe && !dry_run && db.has_sent_delivery(digest_date, delivery_channel_key)? {
+        return Ok(Err(DeliveryResult {
+            channel_id: ch.to_string(),
+            status: "skipped_duplicate".to_string(),
+            detail: format!("already sent for {digest_date}"),
+        }));
+    }
+
+    let (kind, url, target_label) = match resolved {
+        ResolvedWebhook::Target {
+            name, kind, url, ..
+        } => (
+            kind.to_ascii_lowercase(),
+            url.to_string(),
+            Some(if name.is_empty() { ch } else { name }),
         ),
-    ];
-    if digest.all_sources_failed {
-        lines.push("警告: 本次所有已启用信源均抓取失败，请排查网络或信源。".to_string());
+        ResolvedWebhook::Legacy { kind, url } => (kind.to_string(), url.to_string(), None),
+    };
+
+    if url.is_empty() {
+        let detail = match target_label {
+            Some(label) => format!("投递目标「{label}」未配置 Webhook URL"),
+            None => format!("webhook URL for '{ch}' is not configured"),
+        };
+        return Ok(Err(DeliveryResult {
+            channel_id: ch.to_string(),
+            status: "disabled".to_string(),
+            detail,
+        }));
     }
-    for (idx, entry) in digest.items.iter().take(10).enumerate() {
-        let v = &entry.vuln;
-        let id = v.cve_id.as_deref().unwrap_or(v.canonical_key.as_str());
-        let cvss = v
-            .cvss_score
-            .map(|c| format!(" CVSS {c:.1}"))
-            .unwrap_or_default();
-        lines.push(format!(
-            "{}. [{}] {}{} - {}",
-            idx + 1,
-            v.severity,
-            id,
-            cvss,
-            entry.summary.summary_zh
-        ));
+
+    Ok(Ok((kind, url)))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn post_and_record_webhook(
+    http: &HttpClient,
+    db: &Database,
+    channel_id: &str,
+    delivery_channel_key: &str,
+    digest_date: &str,
+    content_hash: &str,
+    webhook_url: &str,
+    payload: &Value,
+    now_iso: &str,
+    dry_run: bool,
+) -> DeliveryResult {
+    let preview = serde_json::to_string(payload).unwrap_or_default();
+    if dry_run {
+        return DeliveryResult {
+            channel_id: channel_id.to_string(),
+            status: "preview".to_string(),
+            detail: preview.chars().take(240).collect(),
+        };
     }
-    lines.join("\n")
+
+    match http.post_json(webhook_url, payload, &[], None).await {
+        Ok(_) => {
+            let _ = db.record_delivery(
+                digest_date,
+                delivery_channel_key,
+                "sent",
+                content_hash,
+                &preview,
+                None,
+                now_iso,
+            );
+            DeliveryResult {
+                channel_id: channel_id.to_string(),
+                status: "sent".to_string(),
+                detail: "delivered".to_string(),
+            }
+        }
+        Err(err) => {
+            let err_str = err.to_string();
+            let _ = db.record_delivery(
+                digest_date,
+                delivery_channel_key,
+                "failed",
+                content_hash,
+                &preview,
+                Some(&err_str),
+                now_iso,
+            );
+            DeliveryResult {
+                channel_id: channel_id.to_string(),
+                status: "failed".to_string(),
+                detail: err_str,
+            }
+        }
+    }
 }

@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { renderMarkdown } from "../src/markdown.ts";
+import { renderMarkdown, stripMarkdownExcerpt } from "../src/markdown.ts";
 
 describe("renderMarkdown", () => {
   it("returns empty string for empty or whitespace input", () => {
@@ -116,5 +116,15 @@ describe("renderMarkdown", () => {
     assert.ok(!unsafe.includes("<b>bad</b>"));
     assert.ok(unsafe.includes("&lt;img"));
     assert.ok(unsafe.includes('<pre><code class="lang-chart">not a number</code></pre>'));
+  });
+});
+
+describe("stripMarkdownExcerpt", () => {
+  it("strips headings, inline markdown, links, and fenced delimiters to a clean first line", () => {
+    assert.equal(stripMarkdownExcerpt("## 研发动态\n- 第二行"), "研发动态");
+    assert.equal(stripMarkdownExcerpt("> **高危告警** 查看 [详情](https://example.com) `err`"), "高危告警 查看 详情 err");
+    assert.equal(stripMarkdownExcerpt("```sh\n# ignored heading\nactual line\n```"), "ignored heading");
+    assert.equal(stripMarkdownExcerpt("---\n\n- [x] 已完成备份"), "已完成备份");
+    assert.equal(stripMarkdownExcerpt("   "), "");
   });
 });

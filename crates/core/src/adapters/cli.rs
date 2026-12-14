@@ -61,10 +61,13 @@ impl Adapter for CliAdapter {
                     .unwrap_or_default();
                 let tool = ToolRecord {
                     id: source.id.clone(),
-                    env: vec![(
+                    env: std::iter::once((
                         "PATH".into(),
                         crate::agent_cli::augmented_path(&path, &home),
-                    )],
+                    ))
+                    .chain(ctx.execution.environment())
+                    .collect(),
+                    working_dir: ctx.execution.cwd.clone(),
                     name: command.to_owned(),
                     kind: "cli".into(),
                     command: command.to_owned(),
@@ -79,8 +82,15 @@ impl Adapter for CliAdapter {
                     format!("执行脚本 {command}"),
                     None,
                 );
-                let invocation =
-                    invoke_tool(&tool, &args, ctx.run_dir, None, false, cp.max_output_chars).await;
+                let invocation = invoke_tool(
+                    &tool,
+                    &args,
+                    ctx.run_dir,
+                    (ctx.execution.timeout > 0).then_some(ctx.execution.timeout),
+                    false,
+                    cp.max_output_chars,
+                )
+                .await;
                 emit_progress(
                     &ctx.progress,
                     ctx.bot_id,
@@ -179,23 +189,121 @@ impl Adapter for CliAdapter {
     }
 }
 
+const RESERVED_METRIC_KEYS: &[&str] = &[
+    "step",
+    "tool_id",
+    "tool_name",
+    "status",
+    "exit_code",
+    "duration_ms",
+    "stdout",
+    "stderr",
+    "truncated",
+    "error",
+    "failed",
+    "custom_metrics",
+];
+
+fn valid_metric_key(key: &str) -> bool {
+    if key.is_empty() || key.len() > 64 || RESERVED_METRIC_KEYS.contains(&key) {
+        return false;
+    }
+    let mut chars = key.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return false;
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+}
+
+/// Parse structured metrics reported by CLI scripts via `FARO_METRIC key=value` lines on stdout.
+pub fn parse_faro_metrics(stdout: &str) -> Vec<(String, f64)> {
+    let mut map = std::collections::BTreeMap::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim_start();
+        let Some(rest) = trimmed.strip_prefix("FARO_METRIC ") else {
+            continue;
+        };
+        for token in rest.split_whitespace() {
+            let Some((raw_key, raw_val)) = token.split_once('=') else {
+                continue;
+            };
+            let key = raw_key.trim();
+            if !valid_metric_key(key) {
+                continue;
+            }
+            if let Ok(num) = raw_val.trim().parse::<f64>() {
+                if num.is_finite() {
+                    map.insert(key.to_string(), num);
+                }
+            }
+        }
+    }
+    map.into_iter().collect()
+}
+
 fn cli_observation(inv: ToolInvocation, step: usize) -> RawObservation {
     let failed = if inv.ok() { 0.0 } else { 1.0 };
+    let custom = if inv.custom_metrics.is_empty() {
+        parse_faro_metrics(&inv.stdout)
+    } else {
+        inv.custom_metrics.clone()
+    };
+    let mut payload = match json!({
+        "step": step,
+        "tool_id": inv.tool_id,
+        "tool_name": inv.tool_name,
+        "status": inv.status,
+        "exit_code": inv.exit_code,
+        "duration_ms": inv.duration_ms,
+        "stdout": inv.stdout,
+        "stderr": inv.stderr,
+        "truncated": inv.truncated,
+        "error": inv.error,
+        "failed": failed,
+    }) {
+        serde_json::Value::Object(m) => m,
+        _ => unreachable!(),
+    };
+    if !custom.is_empty() {
+        let keys: Vec<serde_json::Value> = custom
+            .iter()
+            .map(|(k, _)| serde_json::Value::String(k.clone()))
+            .collect();
+        for (k, v) in custom {
+            payload.insert(k, json!(v));
+        }
+        payload.insert("custom_metrics".to_string(), serde_json::Value::Array(keys));
+    }
     RawObservation::new(
-        format!("{}#{step}", inv.tool_id),
+        format!("{}#{step}", payload["tool_id"].as_str().unwrap_or("")),
         "cli",
-        json!({
-            "step": step,
-            "tool_id": inv.tool_id,
-            "tool_name": inv.tool_name,
-            "status": inv.status,
-            "exit_code": inv.exit_code,
-            "duration_ms": inv.duration_ms,
-            "stdout": inv.stdout,
-            "stderr": inv.stderr,
-            "truncated": inv.truncated,
-            "error": inv.error,
-            "failed": failed,
-        }),
+        serde_json::Value::Object(payload),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_faro_metrics;
+
+    #[test]
+    fn parse_faro_metrics_extracts_valid_tokens_and_ignores_invalid() {
+        let stdout = "\
+normal log line
+FARO_METRIC disk_pct=86.5 queue_len=12
+  FARO_METRIC disk_pct=91 failed=99 1bad=5 ok_bad=NaN inf_v=inf api.p99=123.4
+FARO_METRIC only_key
+";
+        let got = parse_faro_metrics(stdout);
+        assert_eq!(
+            got,
+            vec![
+                ("api.p99".to_string(), 123.4),
+                ("disk_pct".to_string(), 91.0),
+                ("queue_len".to_string(), 12.0),
+            ]
+        );
+    }
 }

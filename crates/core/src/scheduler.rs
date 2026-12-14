@@ -1,9 +1,7 @@
 use crate::config::{beijing_now, beijing_today_str, beijing_tz, format_beijing_sec, RuntimePaths};
 use crate::db::Database;
-use crate::models::{BotRunRecord, Finding, ScheduleRecord, SchedulerState};
-use crate::pipeline::{
-    ensure_initialized, run_locked_bot, run_pipeline, BotRunOptions, PipelineRunResult, RunOptions,
-};
+use crate::models::{BotRunRecord, ScheduleRecord, SchedulerState};
+use crate::pipeline::{ensure_initialized, run_locked_bot, BotRunOptions};
 use chrono::{DateTime, Datelike, Duration, FixedOffset, NaiveTime, TimeZone};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -95,6 +93,9 @@ pub fn next_schedule_run_for_record(
     if !schedule.enabled || schedule.bot_ids.is_empty() {
         return None;
     }
+    if !schedule.recurrence.is_empty() {
+        return crate::recurrence::next(now, schedule);
+    }
     let tz = *now.offset();
     let target_time =
         NaiveTime::from_hms_opt(schedule.hour.min(23), schedule.minute.min(59), 0).unwrap();
@@ -155,6 +156,9 @@ pub fn is_schedule_record_due_with_catchup(
 ) -> Option<String> {
     if !schedule.enabled || schedule.bot_ids.is_empty() {
         return None;
+    }
+    if !schedule.recurrence.is_empty() {
+        return crate::recurrence::due(now, schedule, catch_up_hours);
     }
     let tz = *now.offset();
     let today = now.date_naive();
@@ -224,10 +228,7 @@ pub fn list_schedules_with_next(db: &Database) -> anyhow::Result<Vec<ScheduleRec
     Ok(schedules)
 }
 
-pub fn current_scheduler_state(
-    db: &Database,
-    running_now: bool,
-) -> anyhow::Result<SchedulerState> {
+pub fn current_scheduler_state(db: &Database, running_now: bool) -> anyhow::Result<SchedulerState> {
     let schedules = list_schedules_with_next(db)?;
     let enabled_list: Vec<&ScheduleRecord> = schedules
         .iter()
@@ -378,8 +379,18 @@ pub async fn run_schedule_now_with_callbacks(
     progress: Option<crate::pipeline::ProgressCallback>,
     on_chain: Option<crate::chain::ChainCallback>,
 ) -> anyhow::Result<Vec<BotRunRecord>> {
-    execute_schedule(db, paths, controller, schedule_id, trigger_type, date_override, progress, on_chain)
-        .await.map(|(runs, _)| runs)
+    execute_schedule(
+        db,
+        paths,
+        controller,
+        schedule_id,
+        trigger_type,
+        date_override,
+        progress,
+        on_chain,
+    )
+    .await
+    .map(|(runs, _)| runs)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -413,8 +424,8 @@ async fn execute_schedule(
         }
         if let Some(expected_date) = date_override.as_deref() {
             let catch_up = db.get_settings()?.schedule_catch_up_hours;
-            if is_schedule_record_due_with_catchup(beijing_now(), &sched, catch_up)
-                .as_deref() != Some(expected_date)
+            if is_schedule_record_due_with_catchup(beijing_now(), &sched, catch_up).as_deref()
+                != Some(expected_date)
             {
                 return Ok((Vec::new(), None));
             }
@@ -474,7 +485,10 @@ async fn execute_schedule(
             r = run_locked_bot(db, paths, bot_id, &opts) => r,
             _ = cancel.cancelled() => Err(anyhow::anyhow!("任务已手动停止")),
         };
-        let status = res.as_ref().map(|rec| rec.status.as_str()).unwrap_or("failed");
+        let status = res
+            .as_ref()
+            .map(|rec| rec.status.as_str())
+            .unwrap_or("failed");
         let persisted = if automated {
             db.finish_schedule_attempt(&sched.id, &digest_date, bot_id, status)
         } else {
@@ -482,6 +496,17 @@ async fn execute_schedule(
         };
         controller.release_bot(bot_id);
         drop(lock);
+        crate::pipeline::emit_progress(
+            &progress,
+            bot_id,
+            "finished",
+            if status == "ok" {
+                "执行完成"
+            } else {
+                "执行结束"
+            },
+            None,
+        );
         persisted?;
         statuses.push(status.to_owned());
         if let Ok(mut rec) = res {
@@ -506,7 +531,10 @@ async fn execute_schedule(
         }
     }
 
-    let status = if !statuses.iter().any(|status| status == "ok" || status == "partial") {
+    let status = if !statuses
+        .iter()
+        .any(|status| status == "ok" || status == "partial")
+    {
         "failed"
     } else if pending || statuses.iter().any(|status| status != "ok") {
         "partial"
@@ -524,61 +552,11 @@ async fn execute_schedule(
     Ok((results, (!automated || !pending).then(|| status.to_owned())))
 }
 
-/// Legacy single-schedule check (kept for compatibility).
-pub async fn check_and_run_due<F>(
-    db: &Database,
-    paths: &RuntimePaths,
-    controller: &SchedulerController,
-    mut on_complete: F,
-) -> Option<anyhow::Result<PipelineRunResult>>
-where
-    F: FnMut(&PipelineRunResult),
-{
-    let settings = match db.get_settings() {
-        Ok(s) => s,
-        Err(e) => return Some(Err(e)),
-    };
-    if !settings.schedule_enabled {
-        return None;
-    }
-    let last_run = db.get_last_scheduled_run_date().ok().flatten();
-    let now = beijing_now();
-    let due_date = is_schedule_due(
-        now,
-        last_run.as_deref(),
-        settings.schedule_hour,
-        settings.schedule_minute,
-    )?;
-
-    if controller
-        .running_now
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        return None;
-    }
-
-    let opts = RunOptions {
-        date: Some(due_date.clone()),
-        deliver: true,
-        ..RunOptions::default()
-    };
-    let res = run_pipeline(db, paths, &opts).await;
-    if let Ok(ref run_res) = res {
-        let now_iso = format_beijing_sec(beijing_now());
-        let _ = db.set_last_scheduled_run_date(&due_date, &now_iso);
-        on_complete(run_res);
-    }
-    controller.running_now.store(false, Ordering::SeqCst);
-    Some(res)
-}
-
 #[derive(Debug, Clone)]
 pub struct ScheduleTickEvent {
     pub event: String,
     pub schedule_id: String,
     pub runs: Vec<BotRunRecord>,
-    pub health: Option<Vec<Finding>>,
     pub status: Option<String>,
     pub error: Option<String>,
 }
@@ -603,35 +581,11 @@ pub async fn run_scheduler_loop_with_callbacks<F>(
 ) where
     F: FnMut(ScheduleTickEvent) + Send,
 {
-    let mut active_health = None;
     loop {
         let mut next_wait_secs: u64 = 15;
         if let Ok(db) = Database::open(&paths.db_path) {
             let _ = ensure_initialized(&db, &paths);
             let settings = db.get_settings().unwrap_or_default();
-            let heartbeat_result = match db.try_run_lock("workspace", "health") {
-                Ok(Some(_lock)) => crate::runtime::check_heartbeats(&db, &format_beijing_sec(beijing_now())),
-                Ok(None) => db.active_heartbeats(),
-                Err(error) => Err(error),
-            };
-            match heartbeat_result {
-                Ok(findings) => {
-                    let current: std::collections::BTreeSet<_> = findings.iter()
-                        .map(|finding| finding.fingerprint.clone()).collect();
-                    if active_health.as_ref() != Some(&current) {
-                        active_health = Some(current);
-                        on_event(ScheduleTickEvent {
-                            event: "health_changed".into(),
-                            schedule_id: String::new(),
-                            runs: Vec::new(),
-                            health: Some(findings),
-                            status: None,
-                            error: None,
-                        });
-                    }
-                }
-                Err(error) => eprintln!("Faro 无法检查 Bot 健康状态：{error}"),
-            }
             if let Ok(schedules) = db.list_schedules() {
                 let has_enabled = schedules.iter().any(|s| s.enabled && !s.bot_ids.is_empty());
                 let watch_active = settings.keep_awake_on_ac_watch
@@ -675,7 +629,6 @@ pub async fn run_scheduler_loop_with_callbacks<F>(
                                 event: "schedule_run_update".to_string(),
                                 schedule_id: sched.id,
                                 runs,
-                                health: None,
                                 status,
                                 error: None,
                             });
@@ -686,7 +639,6 @@ pub async fn run_scheduler_loop_with_callbacks<F>(
                                 event: "schedule_run_err".to_string(),
                                 schedule_id: sched.id,
                                 runs: Vec::new(),
-                                health: None,
                                 status: None,
                                 error: Some(err.to_string()),
                             });
@@ -735,25 +687,54 @@ mod tests {
             ..BotSpec::default()
         };
         db.upsert_bot_with_spec(
-            "bot", "Bot", "", "custom", true, &BotConfig::default(), Some(&spec), created,
-        ).unwrap();
-        let schedule = db.upsert_schedule("test", "Test", true, 0, 0, &[], &["bot".into()], created)
+            "bot",
+            "Bot",
+            "",
+            "custom",
+            true,
+            &BotConfig::default(),
+            Some(&spec),
+            created,
+        )
+        .unwrap();
+        let schedule = db
+            .upsert_schedule("test", "Test", true, 0, 0, &[], &["bot".into()], created)
             .unwrap();
         let today = beijing_today_str(beijing_now());
         assert!(db.start_schedule_attempt(&schedule, &today, "bot").unwrap());
 
         // The previous owner exited between launching the bot and recording a result.
         let (runs, status) = execute_schedule(
-            &db, &paths, &SchedulerController::new(), "test", "schedule", None, None, None,
-        ).await.unwrap();
+            &db,
+            &paths,
+            &SchedulerController::new(),
+            "test",
+            "schedule",
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
         assert!(runs.is_empty());
         assert_eq!(status.as_deref(), Some("failed"));
-        assert_eq!(db.schedule_attempt_status("test", &today, "bot").unwrap().as_deref(), Some("interrupted"));
+        assert_eq!(
+            db.schedule_attempt_status("test", &today, "bot")
+                .unwrap()
+                .as_deref(),
+            Some("interrupted")
+        );
         assert!(db.list_bot_runs("bot", 1).unwrap().is_empty());
     }
 
-    fn sample_schedule(hour: u32, minute: u32, updated_at: &str, last_run_date: Option<&str>) -> ScheduleRecord {
+    fn sample_schedule(
+        hour: u32,
+        minute: u32,
+        updated_at: &str,
+        last_run_date: Option<&str>,
+    ) -> ScheduleRecord {
         ScheduleRecord {
+            recurrence: String::new(),
             id: "s1".into(),
             name: "Nightly".into(),
             enabled: true,
@@ -790,27 +771,49 @@ mod tests {
 
         // Next morning 04:30 -> 5.5h after 23:00 on 2026-04-09 -> inside 6h window.
         let wake_in_window = tz
-            .from_local_datetime(&chrono::NaiveDate::from_ymd_opt(2026, 4, 10).unwrap().and_hms_opt(4, 30, 0).unwrap())
+            .from_local_datetime(
+                &chrono::NaiveDate::from_ymd_opt(2026, 4, 10)
+                    .unwrap()
+                    .and_hms_opt(4, 30, 0)
+                    .unwrap(),
+            )
             .unwrap();
         assert_eq!(
             is_schedule_record_due_with_catchup(wake_in_window, &sched, 6).as_deref(),
             Some("2026-04-09")
         );
         // Zero catch-up hours skips missed run.
-        assert_eq!(is_schedule_record_due_with_catchup(wake_in_window, &sched, 0), None);
+        assert_eq!(
+            is_schedule_record_due_with_catchup(wake_in_window, &sched, 0),
+            None
+        );
 
         // Next morning 08:00 -> 9h after 23:00 -> outside 6h window.
         let wake_too_late = tz
-            .from_local_datetime(&chrono::NaiveDate::from_ymd_opt(2026, 4, 10).unwrap().and_hms_opt(8, 0, 0).unwrap())
+            .from_local_datetime(
+                &chrono::NaiveDate::from_ymd_opt(2026, 4, 10)
+                    .unwrap()
+                    .and_hms_opt(8, 0, 0)
+                    .unwrap(),
+            )
             .unwrap();
-        assert_eq!(is_schedule_record_due_with_catchup(wake_too_late, &sched, 6), None);
+        assert_eq!(
+            is_schedule_record_due_with_catchup(wake_too_late, &sched, 6),
+            None
+        );
 
         // Already ran on 2026-04-09 -> do not catch up again.
         let already_ran = sample_schedule(23, 0, "2026-04-01T10:00:00+08:00", Some("2026-04-09"));
-        assert_eq!(is_schedule_record_due_with_catchup(wake_in_window, &already_ran, 6), None);
+        assert_eq!(
+            is_schedule_record_due_with_catchup(wake_in_window, &already_ran, 6),
+            None
+        );
 
         // Updated after 2026-04-09 23:00 -> do not back-fire newly edited schedule.
         let edited_after = sample_schedule(23, 0, "2026-04-10T01:00:00+08:00", None);
-        assert_eq!(is_schedule_record_due_with_catchup(wake_in_window, &edited_after, 6), None);
+        assert_eq!(
+            is_schedule_record_due_with_catchup(wake_in_window, &edited_after, 6),
+            None
+        );
     }
 }

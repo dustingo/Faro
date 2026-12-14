@@ -14,9 +14,11 @@ if [ -f "config/agent_bridge.py" ]; then
   exit 1
 fi
 
-echo "==> Checking background Agent approval settings..."
-if sed -n '1,/^#\[cfg(test)\]/p' crates/core/src/agent_cli.rs | grep -nE -- '--dangerously-(bypass|skip)|"yolo"'; then
-  echo "FAIL: background Agent permission bypass found" >&2
+echo "==> Checking native Agent permission passthrough..."
+agent_cli_src=$(sed -n '1,/^#\[cfg(test)\]/p' crates/core/src/agent_cli.rs)
+if printf '%s\n' "$agent_cli_src" | grep -nE -- \
+  '--restricted|--safe-mode|--strict-mcp-config|--no-tools|--no-extensions|--no-mcp|--no-skills|--ask-for-approval|--ignore-user-config|--ignore-rules|sandbox[^[:space:]]*[[:space:]]+read-only|approval-mode[^[:space:]]*plan|features\.(shell|multi_agent|hooks|plugins)[^[:space:]]*=[[:space:]]*false|extensions=none|faro-disabled|admin-policy|claude_tool_allowlist|BASE_AGENT_TOOLS|claude_tools'; then
+  echo "FAIL: Faro-injected Agent permission restriction found" >&2
   exit 1
 fi
 

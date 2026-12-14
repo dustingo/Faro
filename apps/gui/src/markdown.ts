@@ -591,3 +591,29 @@ export function renderMarkdown(source: string): string {
 
   return blocks.join("");
 }
+
+/** Convert a Markdown summary/excerpt into a clean single-line plain-text preview. */
+export function stripMarkdownExcerpt(raw: string | null | undefined): string {
+  if (!raw) return "";
+  const lines = raw.replace(/\r\n?/g, "\n").split("\n");
+  for (const original of lines) {
+    let line = original.trim();
+    if (!line || /^```/.test(line) || /^(-{3,}|\*{3,}|_{3,})$/.test(line)) continue;
+    line = line
+      .replace(/^#{1,6}\s+/, "")
+      .replace(/^(?:>\s*)+/, "")
+      .replace(/^(?:[-*+]|\d+\.)\s+/, "")
+      .replace(/^\[[ xX]\]\s+/, "")
+      .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
+      .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+      .replace(/`([^`]+)`/g, "$1")
+      .replace(/(\*\*|__)(.*?)\1/g, "$2")
+      .replace(/(\*|_)(.*?)\1/g, "$2")
+      .replace(/~~(.*?)~~/g, "$1")
+      .replace(/\s+#+\s*$/, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (line) return line;
+  }
+  return "";
+}

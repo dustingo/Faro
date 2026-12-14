@@ -4,21 +4,26 @@
 //!
 //! 1. Its output is still an **Observation**, so it lands in the same table and
 //!    is judged by the same rules. An agent cannot bypass the pipeline.
-//! 2. Native CLI invocations enforce Faro’s background tool restrictions.
+//! 2. Native CLI invocations are delegated to the selected CLI with its full
+//!    native permissions; Faro does not add a second tool sandbox.
 
 use anyhow::Result;
 use serde_json::json;
 use std::process::Stdio;
 
 use super::{Adapter, AdapterCtx, BoxFuture};
-use crate::bots::agent_task::{build_tool_manifest, claude_tool_allowlist};
+use crate::bots::agent_task::build_tool_manifest;
 use crate::models::{AgentTaskParams, RawObservation, SourceSpec};
 use crate::pipeline::emit_progress;
 
 const DEFAULT_AGENT_TIMEOUT_SECONDS: u64 = 300;
 
 fn agent_timeout(seconds: u64) -> u64 {
-    if seconds == 0 { DEFAULT_AGENT_TIMEOUT_SECONDS } else { seconds.min(1800) }
+    if seconds == 0 {
+        DEFAULT_AGENT_TIMEOUT_SECONDS
+    } else {
+        seconds.min(1800)
+    }
 }
 
 pub struct AgentAdapter;
@@ -48,9 +53,13 @@ impl Adapter for AgentAdapter {
         source: &'a SourceSpec,
     ) -> BoxFuture<'a, Result<Vec<RawObservation>>> {
         Box::pin(async move {
-            let ap: AgentTaskParams =
+            let mut ap: AgentTaskParams =
                 serde_json::from_value(source.params.clone()).unwrap_or_default();
 
+            if ctx.execution.timeout > 0 {
+                ap.timeout_seconds = ctx.execution.timeout;
+            }
+            let cwd = ctx.execution.directory(ctx.run_dir);
             let instruction = ap.instruction.trim().to_string();
             if instruction.is_empty() {
                 anyhow::bail!("agent adapter 未配置任务指令");
@@ -60,8 +69,10 @@ impl Adapter for AgentAdapter {
             // 两条路的凭据要求完全不同，所以分开判断，不要混成一个 provider 检查。
             let runtime = ctx.settings.agent_runtime.clone();
             match &runtime {
-                Some(rt) if ap.bridge_script.trim().is_empty()
-                    && !crate::agent_cli::supports_execution(&rt.cli_id) => {
+                Some(rt)
+                    if ap.bridge_script.trim().is_empty()
+                        && !crate::agent_cli::supports_execution(&rt.cli_id) =>
+                {
                     anyhow::bail!("运行时「{}」尚未接入后台执行", rt.cli_id);
                 }
                 Some(_) => {}
@@ -80,13 +91,10 @@ impl Adapter for AgentAdapter {
             if let Some(ids) = source.params.get("tool_ids").and_then(|v| v.as_array()) {
                 bound.retain(|tool| ids.iter().any(|id| id.as_str() == Some(&tool.id)));
             }
-            let manifest = build_tool_manifest(&bound, &ap.allowed_tool_ids);
+            let manifest = build_tool_manifest(&bound);
             let paths = runtime_paths(ctx);
-            let system_prompt = if ctx.settings.agent_system_prompt.trim().is_empty() {
-                crate::config::load_agent_system_prompt(paths.prompts_dir.as_deref())
-            } else {
-                ctx.settings.agent_system_prompt.clone()
-            };
+            let system_prompt =
+                crate::config::load_agent_system_prompt(paths.prompts_dir.as_deref());
 
             if ap.bridge_script.trim().is_empty() {
                 let Some(rt) = runtime.as_ref() else {
@@ -115,7 +123,8 @@ impl Adapter for AgentAdapter {
                     bot_id: ctx.bot_id,
                     instruction: &effective_instruction,
                     system_prompt: &system_prompt,
-                    cwd: Some(ctx.run_dir),
+                    cwd: Some(cwd),
+                    env: ctx.execution.environment(),
                     text_only: false,
                     timeout_seconds: Some(agent_timeout(ap.timeout_seconds)),
                     progress: ctx.progress.clone(),
@@ -143,6 +152,7 @@ impl Adapter for AgentAdapter {
                                 "error": serde_json::Value::Null,
                                 "tools_available": 0,
                                 "session": out.session,
+                                "tool_events": out.tool_events,
                                 "failed": 0.0,
                             }),
                         )])
@@ -166,7 +176,6 @@ impl Adapter for AgentAdapter {
                 };
             }
 
-            let (claude_tools, _warnings) = claude_tool_allowlist(&bound);
             let script = std::path::PathBuf::from(ap.bridge_script.trim());
             let interp = ap.bridge_command.trim();
             if interp.is_empty() {
@@ -182,17 +191,16 @@ impl Adapter for AgentAdapter {
                 "system_prompt": system_prompt,
                 "agent_runtime": runtime,
                 "tools": manifest,
-                "claude_tools": claude_tools,
-                "cwd": ctx.run_dir.display().to_string(),
+                "cwd": cwd.display().to_string(),
                 "max_turns": 0,
-                "allowed_tool_ids": ap.allowed_tool_ids,
                 "timeout_seconds": agent_timeout(ap.timeout_seconds),
             });
 
             let bridge = async {
                 let mut cmd = tokio::process::Command::new(interp);
                 cmd.arg(&script)
-                    .current_dir(ctx.run_dir)
+                    .current_dir(cwd)
+                    .envs(ctx.execution.environment())
                     .stdin(Stdio::piped())
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped());
@@ -209,7 +217,9 @@ impl Adapter for AgentAdapter {
                     cmd.env("ANTHROPIC_API_KEY", ctx.settings.llm_api_key.trim());
                 }
                 let provider = ctx.settings.model_provider.trim().to_ascii_lowercase();
-                if !using_cli && provider == "anthropic" && !ctx.settings.llm_base_url.trim().is_empty()
+                if !using_cli
+                    && provider == "anthropic"
+                    && !ctx.settings.llm_base_url.trim().is_empty()
                 {
                     cmd.env(
                         "ANTHROPIC_BASE_URL",
@@ -264,8 +274,10 @@ impl Adapter for AgentAdapter {
                         match serde_json::from_str::<serde_json::Value>(line) {
                             Ok(v) => match v.get("type").and_then(|t| t.as_str()) {
                                 Some("progress") => {
-                                    let phase = v.get("phase").and_then(|x| x.as_str()).unwrap_or("cli");
-                                    let msg = v.get("message").and_then(|x| x.as_str()).unwrap_or("");
+                                    let phase =
+                                        v.get("phase").and_then(|x| x.as_str()).unwrap_or("cli");
+                                    let msg =
+                                        v.get("message").and_then(|x| x.as_str()).unwrap_or("");
                                     let detail = v
                                         .get("detail")
                                         .and_then(|x| x.as_str())
@@ -273,13 +285,28 @@ impl Adapter for AgentAdapter {
                                         .filter(|s| !s.is_empty())
                                         .map(String::from);
                                     if !msg.is_empty() {
-                                        emit_progress(&ctx.progress, ctx.bot_id, phase, msg, detail);
+                                        emit_progress(
+                                            &ctx.progress,
+                                            ctx.bot_id,
+                                            phase,
+                                            msg,
+                                            detail,
+                                        );
                                     }
                                 }
                                 Some("session") => {
-                                    let cli_id = v.get("cli_id").and_then(|x| x.as_str()).unwrap_or("").trim();
-                                    let session_id = v.get("session_id").and_then(|x| x.as_str()).unwrap_or("").trim();
-                                    let cwd = v.get("cwd").and_then(|x| x.as_str()).unwrap_or("").trim();
+                                    let cli_id = v
+                                        .get("cli_id")
+                                        .and_then(|x| x.as_str())
+                                        .unwrap_or("")
+                                        .trim();
+                                    let session_id = v
+                                        .get("session_id")
+                                        .and_then(|x| x.as_str())
+                                        .unwrap_or("")
+                                        .trim();
+                                    let cwd =
+                                        v.get("cwd").and_then(|x| x.as_str()).unwrap_or("").trim();
                                     if !cli_id.is_empty() && !session_id.is_empty() {
                                         session_info = Some(json!({
                                             "cli_id": cli_id,

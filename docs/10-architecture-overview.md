@@ -1,43 +1,40 @@
 # Faro 架构与实现边界
 
-[产品方向](product-direction.md)定义用户流程。本文说明当前桌面端、Rust Core、本机 CLI 和历史记录如何支撑该流程。
+[产品设计](product-direction.md)定义用户流程。本文说明当前桌面端、Rust Core、本机 CLI 和历史记录如何支撑该流程。
 
 ## 从 Bot 到运行记录
 
 ```text
-桌面「立即运行」 / 定时调度 / faro bots run
-                         │
-                         ▼
-                     run_bot
-                         │
-                         ▼
-           读取 Bot 配置和生效的 BotSpec
-                         │
-                         ▼
-            执行任务、保存单次 BotRunRecord
-                         │
-                         ▼
-                  最近结果 / 运行历史
-                         │
-                  用户主动发送问题
-                         ▼
-            读取选中的记录，以文本模式调用模型
+桌面手动运行 / faro bots run / 下游 Bot       定时调度
+               │                               │
+            run_bot                        execute_schedule
+               │ 获取 Bot 锁                   │ 获取计划锁和 Bot 锁
+               └─────────────┬─────────────────┘
+                       run_locked_bot
+                             │
+                      dispatch_bot_run
+                             │
+                读取 Bot 配置和生效的 BotSpec
+                             │
+                   执行任务，保存 BotRunRecord
+                             │
+                  收件箱 / Bot 详情 / 历史记录
 ```
 
 | 对象 | 责任 |
 | --- | --- |
 | `BotRecord` / `BotConfig` | 保存身份、启停状态、任务配置和 Bot 自己的模型选择 |
-| `BotSpec` | 定义数据源、判定规则、投递规则和健康检查。普通 AI 或脚本任务只需一条任务来源 |
-| `ScheduleRecord` | 保存触发时间、重复星期和目标 Bot。新建时的每日计划使用单 Bot 目标，多 Bot 共享计划也可管理 |
+| `BotSpec` | 定义数据源、告警规则和投递规则。普通 AI 或脚本任务只需一条任务来源 |
+| `ScheduleRecord` | 保存时间、重复规则、目标 Bot 和最近触发状态。一个计划可以关联多个 Bot |
 | `BotRunRecord` | 保存实际运行的起止时间、触发方式、执行状态、错误、结果和投递情况。历史页和 AI 探索以此为依据 |
 
-手动与定时入口进入 [pipeline.rs](../crates/core/src/pipeline.rs) 的 `run_bot`。常规 Bot 由 [runtime.rs](../crates/core/src/runtime.rs) 运行：执行 adapter、保留原始观察、判定、按配置投递，最终写入运行记录。漏洞雷达、RSS 和 AI 简报的兼容模板仍可经 [bots/mod.rs](../crates/core/src/bots/mod.rs) 的 `legacy` 路径执行。展示面向统一的运行记录，同时保留各模板专用视图。
+[手动执行](../crates/core/src/pipeline.rs)与[定时执行](../crates/core/src/scheduler.rs)获取锁后，都会进入 `run_locked_bot`。所有 Bot 均经 [runtime.rs](../crates/core/src/runtime.rs) 调用适配器，保存观察数据、判定规则、按配置投递并写入运行记录。展示面向统一的运行记录。
 
 ## 脚本任务
 
-新建的单脚本任务使用 `cli` adapter，命令和逐项参数保存为 `SourceSpec.params` 中的 `script_command` 和 `script_args`。它复用 [tools.rs](../crates/core/src/tools.rs) 的进程执行入口，使用参数数组、受限的子进程环境、执行超时和输出上限。没有另设工作目录时，脚本运行在该 Bot 的运行目录。
+新建的单脚本任务使用 `cli` adapter，命令和逐项参数保存为 `SourceSpec.params` 中的 `script_command` 和 `script_args`。它复用 [tools.rs](../crates/core/src/tools.rs) 的进程执行入口，使用参数数组、受限的子进程环境、执行超时和输出上限。标准输出与错误输出并发读取，超时后保留已收到的内容。没有另设工作目录时，脚本运行在该 Bot 的运行目录。
 
-命令的退出码、耗时、stdout 和 stderr 随结果保存。单脚本非零退出标为失败，并保留进程已产生的输出。已有的 `steps` 仍可调用注册工具，其工具绑定与执行许可由原有流程检查。实现见 [cli.rs](../crates/core/src/adapters/cli.rs)。
+命令的退出码、耗时、stdout 和 stderr 随结果保存，stdout 中的 `FARO_METRIC key=value` 行会自动写入观察指标用于阈值告警（详见[指标规范与告警条件](metrics-and-rules.md)）。单脚本非零退出标为失败，并保留进程已产生的输出。已有的 `steps` 仍可调用注册工具。实现见 [cli.rs](../crates/core/src/adapters/cli.rs)。
 
 ## AI 任务和本机模型
 
@@ -48,29 +45,54 @@
 | Claude Code | `list_models` 控制请求 | 受限文本任务、交互探索 |
 | Codex | app-server 的 `model/list` | 受限文本任务、交互探索 |
 | Gemini CLI | `models --output-format json` | 受限文本任务、交互探索 |
-| Antigravity | `agy models` | 交互探索 |
+| Antigravity | `agy models` | 后台任务、交互探索 |
 | Pi | `pi --list-models` | 受限文本任务、交互探索 |
 | OpenCode | `opencode models` | 目录探测 |
 
-后台 AI 任务由 Rust 直接启动本机 CLI。Faro 使用各 CLI 的权限控制限制命令执行、文件操作和工具加载，默认 5 分钟超时，可通过任务参数 `timeout_seconds` 调整。需要更广权限时，用户可打开交互探索，由所选 CLI 处理权限。已有显式配置的自定义桥接脚本仍由该脚本负责权限。目录探测与启动参数见 [agent_cli.rs](../crates/core/src/agent_cli.rs)。
+Rust 以受限模式启动后台 AI 任务。各 CLI 的工具权限、配置加载和登录方式可能与交互终端不同。Claude Code 在受限模式下会忽略用户设置。Faro 只在可执行文件与本机查找结果一致且没有冲突覆盖时，补充允许的认证、HTTPS 端点和模型变量。具体参数见 [agent_cli.rs](../crates/core/src/agent_cli.rs)。
+
+[系统提示词](../config/prompts/agent_system.md)约定输出格式和跨次记忆。[AI 适配器](../crates/core/src/adapters/agent.rs)默认超时 5 分钟。Bot 运行环境中的非零超时优先于任务参数 `timeout_seconds`。
 
 ## 结果探索
 
 后端按 Bot ID 和运行 ID 共同读取选中的记录。CLI 和原会话匹配时尝试恢复会话。新会话在临时目录启动，目录包含 `run.md`、完整的 `run.json` 和提供上下文的说明文件。关闭会话时 Faro 清理其临时文件。运行记录被删除或裁剪后，桌面端关闭对应的会话。
 
-探索使用所选 CLI 的交互终端。CLI 可访问会话工作目录，按其账号配置发送内容，并遵循自身的交互权限设置。当前实现见 [Tauri 命令注册与处理](../apps/gui/src-tauri/src/lib.rs)。
+结果底部的输入框由 [result-controls.ts](../apps/gui/src/result-controls.ts) 绑定当前 Bot 和运行 ID。首个问题作为独立参数传给交互 CLI，切换模型或重启终端不会自动重发。CLI 参数可能出现在本机进程列表中，请避免在问题中输入密钥。探索使用所选 CLI 的交互终端。CLI 可访问会话工作目录，按其账号配置发送内容，并遵循自身的交互权限设置。当前实现见 [Tauri 命令注册与处理](../apps/gui/src-tauri/src/lib.rs)。
 
 ## 调度、存储和兼容
 
-- [scheduler.rs](../crates/core/src/scheduler.rs) 按北京时间计算触发时间。定时计划支持按星期选择，桌面端和守护进程使用数据库旁的系统文件锁协调运行。SQLite 按日期记录每个目标 Bot 的执行尝试，繁忙目标在有效触发窗口内重试。进程中断后，未开始的目标可以继续，可能已产生副作用的任务标为中断。桌面端关闭窗口后继续后台调度，命令行部署可运行 `faro daemon`。
-- 配置了期望运行周期的 Bot 逾期后会出现在「待关注」，守护进程也会记录状态变化。
-- [db.rs](../crates/core/src/db.rs) 使用 SQLite 保存 Bot、定时计划、观察、判定结果与运行记录。运行记录按每个 Bot 的保留设置清理，相关输出随运行记录保存。
-- 高级用法可通过 `bot-findings` adapter 读取其他 Bot 已保存的结论，或使用判定、投递和模型裁决。普通脚本和 AI 任务沿用简化的创建与结果查看流程。
+首次启动只初始化存储，不生成示例 Bot 或计划。旧配置的全局运行时只用于兼容读取，普通 AI 任务的模型使用 [model-picker.ts](../apps/gui/src/model-picker.ts) 选择并随 Bot 保存。最近使用的组合仅在本机记录 CLI 与模型 ID。
+
+- [scheduler.rs](../crates/core/src/scheduler.rs) 按北京时间计算触发时间。桌面端和守护进程使用数据库旁的系统文件锁协调运行。SQLite 按触发时段记录每个目标 Bot 的执行尝试，繁忙目标在有效触发窗口内重试。进程中断后，未开始的目标可以继续，可能已产生副作用的任务标为中断。桌面端关闭窗口后继续后台调度，命令行部署可运行 `faro daemon`。
+- [db.rs](../crates/core/src/db.rs) 使用 SQLite 保存 Bot、定时计划、观察、判定结果、跨次记忆与运行记录（含上游触发溯源字段）。运行记录按每个 Bot 的保留设置清理，相关输出随运行记录保存。
+- 高级用法可通过 `bot-findings` adapter 或「协作联动（上游触发）」组合多 Bot 链路，并配合[指标规范与告警条件](metrics-and-rules.md)配置告警阈值与去重投递。
 - HTTP 请求按全局配置限制内网访问。使用出口代理解析域名时，只有代理已配置为阻止私网目标，才应启用「代理限制私网目标」，命令行部署可用 `FARO_PROXY_FILTERS_DESTINATIONS=true`。
-- 预置数据源和内置提示词在 [config](../config) 中维护。工作目录、数据库和报告的路径可通过 `FARO_DATA_DIR` 等运行配置指定。
+- 内置系统提示词在 [config](../config) 中维护。工作目录、数据库和报告的路径可通过 `FARO_DATA_DIR` 等运行配置指定。
 
-## 验证方式
+## 结果索引和扩展调度
 
-- `cargo test --workspace` 覆盖运行、调度、记录读取和模型选择。脚本回归用例校验定时执行产生的失败状态、退出码和保存日志。
-- `npm --prefix apps/gui run build` 校验桌面前端。
-- 桌面验收按[产品方向中的两个场景](product-direction.md#验收场景)从创建走到查看。核对历史追问上下文时，可使用隔离数据库和测试 CLI，确认发出的请求对应选中的记录。
+- `bot_runs` 的已读、收藏与摘要通过增量迁移加入。桌面端获取轻量记录索引后在本地筛选分页，打开时按 Bot ID 和运行 ID 读取正文。搜索用 SQLite 扫描存储的文本和 JSON 字段。自动清理豁免收藏。当前未限制历史时，索引占用和全文扫描成本会随记录数增长。
+- [对比](../apps/gui/src/comparison.ts)在前端执行，超长文本保留公共首尾并按块展示中间差异。向模型发送的每条记录最多包含前 6000 个文本单元和 50 个指标。[连接测试和差异分析](../apps/gui/src-tauri/src/lib.rs)复用受限文本 CLI，工作目录独立，不继承自定义脚本环境。
+- [扩展调度](../crates/core/src/recurrence.rs)把间隔、月度、一次性与数字五段 Cron 转成分钟级触发时段。空规则保持旧的星期计划和日期去重。Cron 支持通配符、列表、范围与步长，日与星期同时指定时取并集。
+- [执行环境](../crates/core/src/execution.rs)只重试原生 AI 或单脚本来源。运行锁覆盖等待时间，判断、通知及下游触发在最终结果上执行一次。中断和停止信号会终止重试。
+- [桌面交互](../apps/gui/src/desktop.ts)负责命令、托盘和提醒。已读和收藏保存在 SQLite，通知偏好、工位保存在本机 WebView 中，未保存编辑只驻留内存。
+
+## 配置保护与版本
+
+在 macOS 上，[配置保护模块](../crates/core/src/privacy.rs)通过登录钥匙串取得数据库对应的随机密钥，使用 AES-256-GCM 封装含敏感字段的配置文档。认证数据包括表、列和记录标识。旧库首次迁移位于 SQLite 事务内。无法解封时返回错误，不能把密文解释为空白配置。此机制不加密整份数据库。升级限制、备份和恢复见[维护手册](operations.md)。
+
+## 构建与检查
+
+```bash
+npm --prefix apps/gui ci
+node scripts/sync-version.mjs
+bash scripts/guardrails.sh
+npm --prefix apps/gui run build
+npm --prefix apps/gui test
+cargo test --locked --workspace
+bash scripts/package-dmg.sh --build --app dist/beta/Faro.app
+```
+
+`Cargo.toml` 是版本来源。修改版本后执行 `node scripts/sync-version.mjs --write` 并同步 Cargo.lock。公开发布模式需要 `PUBLIC_RELEASE=1`、`CODESIGN_IDENTITY` 和 `NOTARY_PROFILE`，构建将向 Apple 提交公证。仅在具备发布授权及账户时启用。普通构建不会提交。
+
+常规检查见[持续集成工作流](../.github/workflows/acceptance.yml)。[真实模型检查](../scripts/accept-models.py)与[定时调用检查](../scripts/accept-schedules.py)需要显式传入 `--live`，会发出模型请求并可能产生费用。可通过 `FARO_EXCLUDE_CLIS` 设置目录探测时跳过的 CLI ID，多个 ID 用逗号分隔。

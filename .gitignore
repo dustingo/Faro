@@ -7,3 +7,7 @@ apps/gui/dist/
 *.db
 *.db-wal
 *.db-shm
+dist/
+
+# Local implementation checklists and release evidence
+/docs/internal/

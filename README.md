@@ -1,45 +1,125 @@
-# Faro
+<div align="center">
+  <img src="artwork/app-icon.svg" width="78" height="78" alt="" />
+  <h1>Faro</h1>
+  <p><strong>Schedule AI tasks and local scripts. Review every run in one inbox.</strong></p>
+  <p><strong>English</strong> · <a href="README.zh-CN.md">简体中文</a></p>
+  <p><a href="#quick-start">Quick start</a> · <a href="#command-line">Command line</a> · 0.3.0-beta.1 · macOS Apple Silicon</p>
+</div>
 
-Faro 是一个本机 Bot 工作台。AI 任务和定时脚本共用一套创建、运行和查看结果的流程。每次运行都有自己的记录，发现异常或想进一步理解内容时，可以打开那次记录，用 AI 继续追问。
+Faro runs scheduled jobs on your Mac. Turn a local script or an instruction for your AI CLI into a **Bot**. Each run gets its own record with the output, timing, and any errors.
 
-## 开始使用
+If a backup fails at 02:00 and succeeds at 03:00, the failed run stays in your inbox. Inspect the error, compare the logs, or ask AI what changed without starting another backup.
 
-| 任务类型 | 新建时填写 | 运行后查看 |
-| --- | --- | --- |
-| AI 任务 | 名称、任务指令、本机 CLI 和模型 | AI 生成的简报、分析或其他文本 |
-| 脚本任务 | 名称、命令或可执行脚本、可选参数 | 运行状态、退出码、标准输出和错误输出 |
+![Faro showing a daily engineering brief, its run date, and the follow-up input](docs/images/brief.png)
 
-1. 点击「新建 Bot」，选任务类型并填写任务内容。运行方式可选手动或每天定时，定时时间使用北京时间（UTC+8）。
-2. 打开 Bot，点「立即运行」试跑，或在 Bot 页面调整运行时间。页面默认展示最近一次结果，从「运行历史」可打开较早的记录。
-3. 在一条运行结果上点「用 AI 探索」，可继续该次运行的原会话，或带着保存的记录打开一个本机 CLI 终端。在终端里输入问题，并按该 CLI 的提示处理权限请求。
+*Faro on macOS. Screenshots use a sample workspace.*
 
-AI 任务的 CLI 和模型随 Bot 保存。后台 AI 任务复用 CLI 登录态，在受限模式下生成文本，默认超时 5 分钟。需要交互工具时，可在「用 AI 探索」中按所选 CLI 的权限设置继续。脚本参数每行一个，按原样传给可执行文件。
+## Quick start
 
-桌面应用关闭窗口后继续在菜单栏或系统托盘运行。定时由正在运行的 Faro 桌面进程或命令行守护进程负责。
+This beta is for **macOS on Apple Silicon**. The app is signed ad hoc and has not been notarized by Apple.
 
-## 从源码运行
+> [!IMPORTANT]
+> Upgrading from 0.2.x? [Back up your workspace](docs/operations.md#升级前备份) **before opening it**. The first launch on macOS migrates sensitive configuration. Recovery requires access to the original login Keychain.
 
-桌面端使用 Tauri 和 Rust，构建前端需要 Node.js 与 npm。模型探测、内置 AI 任务和结果探索均由 Rust 直接启动本机 CLI。
+If you have the beta DMG, verify it against the accompanying SHA-256 file, open it, and drag **Faro** to **Applications**. To build from source, run the following at the repository root with the Xcode Command Line Tools, current stable Rust, Node.js 24, and npm installed.
 
 ```bash
 npm --prefix apps/gui ci
 npm --prefix apps/gui run build
-cargo run -p faro-gui
+cargo run --locked -p faro-gui
 ```
 
-命令行管理和桌面端共用 Rust Core。可以从已有的数据目录查看或运行 Bot。
+### Run your first Bot
+
+No AI account is required for scripts. A new workspace starts empty.
+
+1. Click **＋** beside **Bots**, select **Script task** (脚本任务), then **Fill in local example** (填入本机示例).
+2. Keep the schedule manual, create the Bot, and click **Run now** (立即运行).
+3. Look for `Hello from Faro` and exit code `0`. Click the time in the toolbar to add a schedule.
+
+For an AI task, sign in to a [supported CLI](docs/10-architecture-overview.md#ai-任务和本机模型) in your terminal first. Create an **AI task**, write an instruction, then choose the CLI and model. **Each Bot saves its own selection.**
+
+**Learning Center** shows the last 30 days of runs. Select one Bot, review the excerpts and send them to your chosen model to draft a Skill. Review before saving. Distribution links the master in the workspace to user-level CLI directories. Updates and restores affect all linked CLIs. Catalog discovery is separate from an optional model call, which may incur charges.
+
+## Review results
+
+| [Inbox](docs/images/inbox.png) | [Watchroom](docs/images/watchroom.png) |
+| :---: | :---: |
+| [![Inbox with reports from six Bots grouped by date](docs/images/inbox.png)](docs/images/inbox.png) | [![Watchroom showing six animal avatars in a pixel-art office](docs/images/watchroom.png)](docs/images/watchroom.png) |
+| Filter unread, flagged, or starred runs across Bots. | Click an animal to open its Bot. Right-click to change its name, avatar, or desk. |
+
+- **Find a run.** Press `⌘K` to search commands, Bot names, reports, and logs. Click the date above a result to open that Bot’s history. Stars keep runs out of automatic pruning.
+- **Compare runs.** Open **••• → 对比运行结果** to choose two runs from the same Bot. The example below shows two successful builds. The second finished **14 seconds faster**, dropping from 52 to 38 seconds.
+- **Ask a follow-up.** Choose a model below a result and press Enter to send a question. Faro resumes the original session when possible, or opens a terminal with the saved `run.md` and `run.json`. AI comparison sends excerpts of both runs only after confirmation.
+
+<details>
+<summary>View the build comparison and line diff</summary>
+
+![Build comparison showing exit code 0 for both runs and a decrease of 14 seconds](docs/images/compare.png)
+
+A script can print `FARO_METRIC build_seconds=38` on its own line to make the number available for comparisons, trends, and [alert rules](docs/metrics-and-rules.md).
+
+</details>
+
+## Scheduling and delivery
+
+All schedules use **Beijing time (UTC+8)**. Choose weekdays, a fixed interval, a monthly date, a one-time run, or a five-field cron expression. Manage shared schedules in **Settings → 管理计划**.
+
+Closing the window leaves Faro in the menu bar. Keep the app or `faro daemon` running for scheduled jobs. Retries are off by default. Enable them only when repeating a job is safe.
+
+Under **••• → Edit Bot → Advanced settings**, set a working directory, environment variables, timeout, and output directory. For scripts, put each argument on its own line. Faro passes the arguments directly to the executable.
+
+Bots can save Markdown reports, send notifications to Feishu, DingTalk, WeCom, or a webhook, and trigger downstream Bots. Configure delivery per Bot and desktop notifications in Settings.
+
+## Command line
+
+This example creates a temporary workspace and runs a script immediately. It also saves a weekday schedule. No daemon starts automatically.
 
 ```bash
-cargo build --release -p faro-cli
-./target/release/faro bots list
-./target/release/faro bots run vuln_daily_radar
-./target/release/faro schedules list
-./target/release/faro daemon
+cargo build --release --locked -p faro-cli
+(
+  FARO_DATA_DIR="$(mktemp -d)" || exit 1
+  export FARO_DATA_DIR
+  export FARO_DB="$FARO_DATA_DIR/faro.db" FARO_REPORTS_DIR="$FARO_DATA_DIR/reports"
+  echo "$FARO_DATA_DIR"
+  faro=./target/release/faro
+
+  "$faro" bots create --id hello --name Hello --bot-type cli_task \
+    --params '{"script_command":"/usr/bin/printf","script_args":["Hello from Faro"]}'
+  "$faro" bots run hello --json
+  "$faro" schedules create --id workdays --name Weekdays --bots hello \
+    --recurrence 'cron:0 9 * * 1-5'
+  "$faro" schedules list
+)
 ```
 
-用 `--data-dir` 指定独立的工作目录，可用于试跑或服务端部署。Bot 执行失败时，`faro bots run` 会输出运行记录并返回非零退出码。
+To run the scheduler, use `./target/release/faro --data-dir /path/to/workspace daemon` with the printed directory. Explicit `FARO_DB` and `FARO_REPORTS_DIR` overrides take precedence over paths derived from `--data-dir`.
 
-## 文档
+## Data and permissions
 
-- [产品方向与使用流程](docs/product-direction.md)
-- [架构与实现边界](docs/10-architecture-overview.md)
+The desktop app and CLI share a [Rust core](crates/core/) and SQLite workspace. On macOS the default directory is `~/Library/Application Support/Faro`. Settings shows the active database path.
+
+- **Local storage.** Faro protects sensitive configuration with AES-256-GCM and a key held in the macOS login Keychain. History, backups, and exported files can still contain sensitive information.
+- **Model access.** AI requests may send content to the selected provider. Faro delegates Agent Bot execution and interactive sessions to the selected CLI with that CLI's native tools, network, MCP, plugins, skills, workspace trust, and permission settings. Keep secrets out of prompts and command arguments.
+
+## Development
+
+[Desktop app](apps/gui/) · [CLI and daemon](crates/cli/) · [Rust core](crates/core/) · [Build scripts](scripts/) · [CI](.github/workflows/acceptance.yml)
+
+```bash
+node scripts/sync-version.mjs
+bash scripts/guardrails.sh
+npm --prefix apps/gui test
+cargo test --workspace --locked
+bash scripts/package-dmg.sh --build --app dist/beta/Faro.app
+```
+
+The packaging script creates a DMG and SHA-256 file under `dist/`, mounts the image read-only, and compares the bundled app with the build.
+
+### Further reading
+
+The following guides are in Simplified Chinese.
+
+[Product design](docs/product-direction.md) · [Architecture](docs/10-architecture-overview.md) · [Metrics and rules](docs/metrics-and-rules.md) · [Backup, restore, and removal](docs/operations.md)
+
+The [Cargo workspace](Cargo.toml) declares the MIT license.

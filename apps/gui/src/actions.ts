@@ -11,16 +11,17 @@ import {
   activeBot,
   botScheduleLabel,
   DAILY_WEEKDAYS,
-  formatWeekdays,
+  scheduleLabel,
+  markBotRunning,
+  markBotStopped,
   normalizeBotType,
   notify,
-  pad2,
   requestRender,
   state,
+  syncRunningBots,
   type ContextMenuItem,
   type ContextMenuState,
 } from "./state";
-import { NO_TEMPLATE } from "./templates";
 import { startTerminalSession } from "./terminal";
 
 let probingAgentClis = false;
@@ -61,12 +62,39 @@ export function openContextMenu(menu: ContextMenuState): void {
   requestRender();
 }
 
+// Present the cached result immediately. Never let a late history read change navigation.
+export async function showBot(id: string, finding: string | null = null): Promise<void> {
+  state.center = { kind: "bot", botId: id };
+  state.selectedSnapshot = null;
+  state.expandedFindingId = finding;
+  state.inspectorCollapsed = true;
+  state.editDraft = null;
+  state.contextMenu = null;
+  state.cfgNotifyExpanded = null;
+  requestRender();
+  const latest = state.latestRuns[id];
+  if (latest && !state.runningBots.has(id) && state.entries.some(e => e.id === latest.id && !e.read)) {
+    try {
+      await api.markRun(id, latest.id, {read:true});
+      await refreshEntries();
+      requestRender();
+    } catch (err) { notify(String(err)); }
+  }
+}
+
+let indexVersion = 0;
+export async function refreshEntries(): Promise<void> {
+  const version = ++indexVersion;
+  const rows = await api.runIndex();
+  if (version === indexVersion) state.entries = rows;
+}
+
 export function openCreateBotModal(): void {
+  state.inspectorCollapsed=true;
   ensureAgentClisLoaded();
   state.createDraft = {
     name: "",
     mode: "ai",
-    templateId: NO_TEMPLATE,
     instruction: "",
     command: "",
     args: "",
@@ -92,10 +120,11 @@ export function openBotSchedule(bot: BotRecord): void {
   state.scheduleModal = {
     id: schedule?.id ?? `bot_daily_${bot.id}`,
     name: schedule?.name ?? bot.name,
+    recurrence: schedule?.recurrence,
     enabled: schedule?.enabled ?? true,
     hour: schedule?.hour ?? 9,
     minute: schedule?.minute ?? 0,
-    weekdays: schedule?.weekdays ?? DAILY_WEEKDAYS,
+    weekdays: schedule ? [...schedule.weekdays] : [...DAILY_WEEKDAYS],
     botIds: [bot.id],
     forBot: true,
   };
@@ -105,11 +134,12 @@ export function openBotSchedule(bot: BotRecord): void {
 export function openScheduleModalFor(s: ScheduleRecord): void {
   state.scheduleModal = {
     id: s.id,
+    recurrence: s.recurrence,
     name: s.name,
     enabled: s.enabled,
     hour: s.hour,
     minute: s.minute,
-    weekdays: s.weekdays.length > 0 ? [...s.weekdays] : [...DAILY_WEEKDAYS],
+    weekdays: [...s.weekdays],
     botIds: [...s.bot_ids],
   };
   requestRender();
@@ -127,10 +157,10 @@ export async function runBot(botId: string): Promise<void> {
     notify("该 Bot 已暂停，请先在右键菜单中启用后再运行");
     return;
   }
-  state.runningBots.add(botId);
+  if(activeBot()?.id===botId) state.selectedSnapshot = null;
+  markBotRunning(botId);
   state.stoppingBots.delete(botId);
   state.runLogs[botId] = [];
-  state.workExpanded = true;
   requestRender();
   try {
     const res = await api.runBotNow({ botId });
@@ -138,15 +168,11 @@ export async function runBot(botId: string): Promise<void> {
     state.status = res.status;
     state.scheduler = res.scheduler;
     state.latestRuns[botId] = res.run;
-    const cached = state.botRunsCache[botId];
-    state.botRunsCache[botId] = cached
-      ? [res.run, ...cached.filter((r) => r.id !== res.run.id)].slice(0, 25)
-      : await api.getBotRuns(botId, 25);
-    if (activeBot()?.id === botId) {
-      state.selectedSnapshot = null;
-      state.previewDigest = null;
-      state.previewLookbackHours = null;
-      state.previewAllHigh = null;
+    if (activeBot()?.id===botId && !state.selectedSnapshot && document.hasFocus() && res.run.id>0) {
+      await api.markRun(botId,res.run.id,{read:true}).catch(err=>notify(String(err)));
+    }
+    await refreshEntries();
+    if (activeBot()?.id === botId && !state.selectedSnapshot) {
       state.expandedFindingId = null;
     }
     const statusLabel = res.run.status === "failed" ? "运行失败" : res.run.status === "partial" ? "部分完成" : "运行完成";
@@ -155,8 +181,7 @@ export async function runBot(botId: string): Promise<void> {
     const msg = String(err);
     notify(msg.includes("手动停止") ? t("任务已停止") : `运行失败: ${msg}`);
   } finally {
-    state.runningBots.delete(botId);
-    state.stoppingBots.delete(botId);
+    markBotStopped(botId);
     requestRender();
   }
 }
@@ -177,7 +202,7 @@ export async function stopBot(botId: string): Promise<void> {
 export async function deleteBotRunAction(botId: string, runId: number): Promise<void> {
   try {
     const res = await api.deleteBotRun(botId, runId);
-    state.botRunsCache[botId] = res.runs;
+    await refreshEntries();
     state.bots = res.bots;
     if (res.latest_run) {
       state.latestRuns[botId] = res.latest_run;
@@ -198,14 +223,13 @@ export async function deleteBotRunAction(botId: string, runId: number): Promise<
 export async function clearBotRunsAction(botId: string): Promise<void> {
   try {
     const res = await api.clearBotRuns(botId);
-    state.botRunsCache[botId] = [];
+    await refreshEntries();
     delete state.latestRuns[botId];
     state.bots = res.bots;
     if (state.selectedSnapshot?.bot_id === botId) {
       state.selectedSnapshot = null;
       state.expandedFindingId = null;
     }
-    state.previewDigest = null;
     notify("已清空全部执行历史");
     requestRender();
   } catch (err) {
@@ -238,14 +262,14 @@ export async function toggleBotEnabledAction(bot: BotRecord, nextEnabled: boolea
 export function askDeleteBotAction(bot: BotRecord): void {
   state.confirmDialog = {
     title: "删除 Bot",
-    message: `确定删除「${bot.name}」？此操作将清除该 Bot 的配置与运行历史，并从关联的 Automations 中移除。`,
+    message: `确定删除「${bot.name}」？此操作将清除该 Bot 的配置与运行历史，并从关联的定时计划中移除。`,
     confirmLabel: "删除 Bot",
     onConfirm: async () => {
       const res = await api.deleteBot(bot.id);
       state.bots = res.bots;
       state.schedules = res.schedules;
       delete state.latestRuns[bot.id];
-      delete state.botRunsCache[bot.id];
+      await refreshEntries();
       if (state.selectedSnapshot?.bot_id === bot.id) {
         state.selectedSnapshot = null;
         state.expandedFindingId = null;
@@ -261,6 +285,43 @@ export function askDeleteBotAction(bot: BotRecord): void {
   requestRender();
 }
 
+export function askRunSchedule(scheduleId: string): void {
+  const s = state.schedules.find((item) => item.id === scheduleId);
+  if (!s) return;
+  if (s.bot_ids.length === 0) {
+    notify(t("该计划未选择目标 Bot", "No target Bots selected for this schedule"));
+    return;
+  }
+  const targets = s.bot_ids
+    .map((bid) => state.bots.find((b) => b.id === bid))
+    .filter((b): b is BotRecord => Boolean(b));
+  const enabledTargets = targets.filter((b) => b.enabled);
+  const pausedCount = targets.length - enabledTargets.length;
+  const previewNames = (enabledTargets.length ? enabledTargets : targets)
+    .slice(0, 5)
+    .map((b) => b.name)
+    .join(state.language === "en-US" ? ", " : "、");
+  const extraCount = (enabledTargets.length ? enabledTargets.length : targets.length) - Math.min(5, enabledTargets.length || targets.length);
+  const moreSuffix = extraCount > 0
+    ? (state.language === "en-US" ? ` and ${extraCount} more` : ` 等共 ${enabledTargets.length || targets.length} 个`)
+    : "";
+  const pausedHint = pausedCount > 0
+    ? (state.language === "en-US" ? ` (${pausedCount} paused will be skipped)` : `（另有 ${pausedCount} 个已暂停将跳过）`)
+    : "";
+  const message = state.language === "en-US"
+    ? `Run "${s.name}" now for ${enabledTargets.length} enabled Bot(s): ${previewNames}${moreSuffix}${pausedHint}.`
+    : `将立即运行计划「${s.name}」包含的 ${enabledTargets.length} 个启用 Bot：${previewNames}${moreSuffix}${pausedHint}。`;
+
+  state.confirmDialog = {
+    title: t("运行本组计划", "Run schedule group"),
+    message,
+    confirmLabel: t("运行本组", "Run group"),
+    danger: false,
+    onConfirm: () => runSchedule(scheduleId),
+  };
+  requestRender();
+}
+
 export async function runSchedule(scheduleId: string): Promise<void> {
   notify("正在按计划执行目标 Bots...");
   try {
@@ -271,36 +332,18 @@ export async function runSchedule(scheduleId: string): Promise<void> {
     state.scheduler = res.scheduler;
     for (const run of res.runs) {
       state.latestRuns[run.bot_id] = run;
-      const cached = state.botRunsCache[run.bot_id];
-      if (cached) {
-        state.botRunsCache[run.bot_id] = [run, ...cached.filter((item) => item.id !== run.id)].slice(0, 25);
-      }
     }
+    await refreshEntries();
     const status = res.schedules.find((schedule) => schedule.id === scheduleId)?.last_status;
     const label = status === "failed" ? "调度失败" : status === "partial" ? "调度部分完成" : "调度完成";
+    requestRender();
     notify(`${label}，共运行 ${res.runs.length} 个 Bot`);
   } catch (err) {
     notify(`执行失败: ${err}`);
   }
 }
 
-export async function reloadPreview(bot: BotRecord): Promise<void> {
-  try {
-    const win = specOf(bot).sources[0]?.window_seconds ?? 86400;
-    state.previewDigest = await api.previewBotWindow({
-      botId: bot.id,
-      date: null,
-      hours: state.previewLookbackHours ?? Math.max(1, Math.round(win / 3600)),
-      allHigh: state.previewAllHigh ?? false,
-    });
-    state.expandedFindingId = null;
-    requestRender();
-  } catch (err) {
-    notify(`预览失败: ${err}`);
-  }
-}
-
-export async function launchDockedPty(): Promise<void> {
+export async function launchDockedPty(question?:string): Promise<void> {
   const d = state.terminalDock;
   const mountEl = document.getElementById("terminal-mount");
   if (!d || !mountEl) return;
@@ -315,9 +358,15 @@ export async function launchDockedPty(): Promise<void> {
       mountEl: freshMount,
       botId: d.botId,
       runId: d.runId,
+      question,
       cliId: d.cliId,
       model: d.model,
       theme: state.theme,
+      onHint: (message) => {
+        if (state.terminalDock !== d) return;
+        d.error = message;
+        requestRender();
+      },
       onExit: () => {
         if (state.terminalDock === d) {
           d.status = "exited";
@@ -352,28 +401,7 @@ export function savedRunSession(run: BotRunRecord): { cli_id: string; model: str
   return { cli_id: raw.cli_id, model: raw.model ?? "" };
 }
 
-export async function openExploreTerminal(bot: BotRecord, run: BotRunRecord): Promise<void> {
-  if (state.agentClis === null && !probingAgentClis) {
-    await refreshAgentClis();
-  }
-  const runSession = savedRunSession(run);
-  const configured = bot.config.agent_runtime;
-  const preferredCliId = runSession?.cli_id ?? configured?.cli_id;
-  const preferred =
-    state.agentClis?.find((cli) => cli.id === preferredCliId) ??
-    state.agentClis?.find((cli) => cli.runnable) ??
-    state.agentClis?.[0];
-  const cliId = preferred?.id ?? preferredCliId ?? "";
-  if (!cliId) {
-    notify(t("未发现可用 CLI。"));
-    return;
-  }
-  const model =
-    runSession && runSession.cli_id === cliId
-      ? runSession.model
-      : preferred && preferred.id === configured?.cli_id
-        ? (configured?.model ?? "")
-        : "";
+export async function openExploreTerminal(bot:BotRecord,run:BotRunRecord,cliId:string,model:string,question:string):Promise<void>{
   state.terminalDock = {
     botId: bot.id,
     botName: bot.name,
@@ -389,7 +417,7 @@ export async function openExploreTerminal(bot: BotRecord, run: BotRunRecord): Pr
     expanded: false,
   };
   requestRender();
-  await launchDockedPty();
+  await launchDockedPty(question);
 }
 
 export function openBotContextMenu(bot: BotRecord, x: number, y: number, onEdit: () => void): void {
@@ -439,10 +467,10 @@ export function openBotContextMenu(bot: BotRecord, x: number, y: number, onEdit:
 
 export function openScheduleContextMenu(s: ScheduleRecord, x: number, y: number): void {
   const items: ContextMenuItem[] = [
-    { kind: "action", label: "立即执行", iconName: "play", onSelect: () => runSchedule(s.id) },
+    { kind: "action", label: t("运行本组", "Run group"), iconName: "play", onSelect: () => askRunSchedule(s.id) },
     {
       kind: "action",
-      label: "编辑计划",
+      label: t("编辑计划"),
       iconName: "sliders",
       onSelect: () => {
         state.center = { kind: "automations" };
@@ -451,33 +479,39 @@ export function openScheduleContextMenu(s: ScheduleRecord, x: number, y: number)
     },
     {
       kind: "action",
-      label: s.enabled ? "暂停此计划" : "启用此计划",
+      label: s.enabled ? t("暂停此计划", "Pause schedule") : t("启用此计划", "Enable schedule"),
       iconName: "clock",
       onSelect: async () => {
+        if (!s.enabled && !s.recurrence && s.weekdays.length === 0) {
+          notify(t("请先选择至少一个重复星期后再启用", "Select at least one weekday before enabling"));
+          openScheduleModalFor(s);
+          return;
+        }
         try {
           state.schedules = await api.toggleSchedule(s.id, !s.enabled);
-          notify(!s.enabled ? "定时计划已启用" : "定时计划已暂停");
+          notify(!s.enabled ? t("定时计划已启用", "Schedule enabled") : t("定时计划已暂停", "Schedule paused"));
           requestRender();
         } catch (err) {
-          notify(`切换失败: ${err}`);
+          notify(`${t("切换失败", "Toggle failed")}: ${err}`);
         }
       },
     },
     { kind: "divider" },
     {
       kind: "action",
-      label: "删除计划",
+      label: t("删除计划", "Delete schedule"),
       iconName: "trash",
       danger: true,
       onSelect: () => {
         state.confirmDialog = {
-          title: "删除定时计划",
-          message: `确定删除定时计划「${s.name}」？`,
-          confirmLabel: "删除计划",
+          title: t("删除定时计划", "Delete schedule"),
+          message: state.language === "en-US" ? `Delete schedule "${s.name}"?` : `确定删除定时计划「${s.name}」？`,
+          confirmLabel: t("删除计划", "Delete schedule"),
+          danger: true,
           onConfirm: async () => {
             state.schedules = await api.deleteSchedule(s.id);
             if (state.scheduleModal?.id === s.id) state.scheduleModal = null;
-            notify(`已删除定时计划「${s.name}」`);
+            notify(state.language === "en-US" ? `Deleted schedule "${s.name}"` : `已删除定时计划「${s.name}」`);
           },
         };
         requestRender();
@@ -488,7 +522,7 @@ export function openScheduleContextMenu(s: ScheduleRecord, x: number, y: number)
     x,
     y,
     headerTitle: s.name,
-    headerSub: `${pad2(s.hour)}:${pad2(s.minute)} · ${formatWeekdays(s.weekdays)} · ${s.enabled ? "已启用" : "已暂停"}`,
+    headerSub: `${scheduleLabel(s)} · ${s.enabled ? t("已启用") : t("已暂停")}`,
     items,
   });
 }
@@ -507,7 +541,6 @@ export function openRunContextMenu(run: BotRunRecord, botId: string, x: number, 
         onSelect: () => {
           state.center = { kind: "bot", botId };
           state.selectedSnapshot = run;
-          state.previewDigest = null;
           state.expandedFindingId = null;
           requestRender();
         },
@@ -526,6 +559,13 @@ export function openRunContextMenu(run: BotRunRecord, botId: string, x: number, 
         },
       },
       { kind: "divider" },
+      { kind:"action",label:state.entries.find(r=>r.id===run.id)?.read?"标为未读":"标为已读",iconName:"inbox",
+        onSelect:async()=>{
+          const row=state.entries.find(r=>r.id===run.id);
+          if(!row)return;
+          try{await api.markRun(botId,run.id,{read:!row.read});await refreshEntries();requestRender();}
+          catch(e){notify(String(e));}
+        }},
       { kind: "action", label: "删除此记录", iconName: "trash", danger: true, onSelect: () => deleteBotRunAction(botId, run.id) },
       {
         kind: "action",
@@ -547,19 +587,16 @@ export function openRunContextMenu(run: BotRunRecord, botId: string, x: number, 
 }
 
 export async function refreshWorkspace(): Promise<void> {
-  const boot = await api.bootstrap();
+  const [boot] = await Promise.all([api.bootstrap(), refreshEntries()]);
   state.bots = boot.bots;
   state.schedules = boot.schedules;
-  state.sources = boot.sources;
-  state.tools = boot.tools ?? [];
   state.settings = boot.settings;
   if (state.language !== getLanguage()) state.language = getLanguage();
   state.latestRuns = boot.latest_runs;
-  state.healthFindings = boot.health_findings;
   state.status = boot.status;
   state.scheduler = boot.scheduler;
   state.reportsDir = boot.reports_dir;
-  state.runningBots = new Set(boot.running_bot_ids);
+  syncRunningBots(boot.running_bot_ids);
   if (state.center.kind === "bot" && !state.bots.some((b) => b.id === (state.center as { botId: string }).botId)) {
     if (state.bots[0]) {
       state.center = { kind: "bot", botId: state.bots[0].id };

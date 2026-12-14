@@ -1,102 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
-export interface SourceConfig {
-  id: string;
-  name: string;
-  kind: string;
-  tier: string;
-  enabled: boolean;
-  config: Record<string, unknown>;
-}
-
-export interface SourceRecord extends SourceConfig {
-  cursor: string | null;
-  initialized_at: string | null;
-  last_fetch_at: string | null;
-  last_ok_at: string | null;
-  last_error: string | null;
-}
-
-export interface Sighting {
-  vuln_key: string;
-  source_id: string;
-  source_name: string;
-  source_tier: string;
-  source_item_id: string;
-  url: string;
-  title: string;
-  severity: string;
-  cvss_score: number | null;
-  disclosed_at: string | null;
-  discovered_at: string;
-}
-
-export interface Vulnerability {
-  canonical_key: string;
-  cve_id: string | null;
-  aliases: string[];
-  title: string;
-  severity: string;
-  cvss_score: number | null;
-  is_kev: boolean;
-  affected_products: string[];
-  disclosed_at: string | null;
-  disclosed_date_only: boolean;
-  discovered_at: string;
-  is_backfill: boolean;
-  primary_source_id: string;
-  primary_url: string;
-  raw_summary: string;
-  content_hash: string;
-  sightings: Sighting[];
-}
-
-export interface SummaryResult {
-  vuln_key: string;
-  summary_zh: string;
-  impact: string;
-  action_advice: string;
-  origin: string;
-  model: string | null;
-  prompt_version: string | null;
-  receipt_id: number | null;
-  fallback_reason: string | null;
-}
-
-export interface DigestEntry {
-  vuln: Vulnerability;
-  summary: SummaryResult;
-}
-
-export interface SourceRunStat {
-  source_id: string;
-  source_name: string;
-  kind: string;
-  tier: string;
-  status: string;
-  latency_ms: number;
-  found_count: number;
-  high_risk_count: number;
-  new_count: number;
-  window_count: number;
-  exclusive_count: number;
-  corroborated_count: number;
-  error: string | null;
-}
-
-export interface DailyDigest {
-  digest_date: string;
-  window_start: string;
-  window_end: string;
-  items: DigestEntry[];
-  secondary_items: Vulnerability[];
-  source_stats: SourceRunStat[];
-  markdown: string;
-  all_sources_failed: boolean;
-  content_hash: string;
-}
-
 export interface DeliveryResult {
   channel_id: string;
   status: string;
@@ -113,10 +17,8 @@ export interface DeliveryRow {
 
 export interface StatusSummary {
   db_path: string;
-  sources: SourceRecord[];
-  vulnerabilities_total: number;
-  high_risk_total: number;
-  completed_llm_receipts: number;
+  bots_total: number;
+  runs_total: number;
   last_scheduled_run_date: string | null;
   recent_deliveries: DeliveryRow[];
 }
@@ -141,15 +43,6 @@ export interface ModelConnection {
   model: string;
 }
 
-/** Mirrors the Rust `PromptProfile` in `crates/core/src/config.rs`. */
-export interface PromptProfile {
-  id: string;
-  name: string;
-  /** "summary" 漏洞摘要 / "brief" 定时简报 / "agent" Agent 交付规范 */
-  purpose: string;
-  text: string;
-}
-
 /** Mirrors `faro_core::agent_cli::AgentModel`. */
 export interface AgentModel {
   id: string;
@@ -167,6 +60,16 @@ export interface DetectedAgentCli {
   note: string;
   /** 我们能不能把后台任务交给它跑。 */
   runnable: boolean;
+}
+
+/** Mirrors `faro_core::config::DeliveryTarget`. */
+export interface DeliveryTarget {
+  id: string;
+  name: string;
+  /** "feishu" | "dingtalk" | "wecom" | "generic" */
+  channel: string;
+  url: string;
+  enabled: boolean;
 }
 
 /** Mirrors `faro_core::config::AgentRuntime`. */
@@ -191,7 +94,7 @@ export interface AppSettings {
   llm_timeout_seconds: number;
   model_connections?: ModelConnection[];
   default_connection_id?: string;
-  prompt_profiles?: PromptProfile[];
+  delivery_targets?: DeliveryTarget[];
   agent_runtimes?: AgentRuntime[];
   default_agent_runtime_id?: string;
   notify_enabled: boolean;
@@ -213,42 +116,6 @@ export interface AppSettings {
   schedule_catch_up_hours?: number;
 }
 
-/** Mirrors the Rust `VulnScanParams` in `crates/core/src/models.rs`. */
-export interface VulnScanParams {
-  source_ids: string[];
-  lookback_hours: number;
-  all_high: boolean;
-  include_backfill: boolean;
-  github_token: string;
-  nvd_api_key: string;
-}
-
-export interface RssDigestParams {
-  feed_urls: string[];
-  lookback_hours: number;
-  keywords: string[];
-  max_items: number;
-}
-
-export interface HttpMonitorTarget {
-  name: string;
-  url: string;
-  expect_status: number;
-  keyword: string;
-}
-
-export interface HttpMonitorParams {
-  targets: HttpMonitorTarget[];
-  timeout_seconds: number;
-  notify_on_failure_only: boolean;
-}
-
-export interface AiBriefParams {
-  instruction: string;
-  reference_urls: string[];
-  max_context_chars: number;
-}
-
 export interface CliTaskStep {
   tool_id: string;
   args: string[];
@@ -268,7 +135,6 @@ export interface AgentTaskParams {
   bridge_script: string;
   timeout_seconds: number;
   max_turns: number;
-  allowed_tool_ids: string[];
 }
 
 export interface ToolRecord {
@@ -336,6 +202,7 @@ export interface ChainEvent {
 }
 
 export interface BotConfig {
+  execution?: {cwd:string;output_dir:string;env:Record<string,string>;timeout:number;retries:number};
   params: Record<string, unknown>;
   avatar?: string;
   tool_ids?: string[];
@@ -350,10 +217,6 @@ export interface BotConfig {
   agent_runtime_id?: string;
   inherit_agent_runtime?: boolean;
   agent_runtime?: Pick<AgentRuntime, "cli_id" | "command" | "model"> | null;
-  /** 引用系统设置里的一套提示词；留空跟随该类型默认。 */
-  prompt_profile_id?: string;
-  /** 旧字段，仅用于读取老数据。 */
-  prompt_override: string;
   notify_enabled: boolean;
   notify_channels: string[];
   webhook_feishu: string;
@@ -431,7 +294,6 @@ export interface BotRunRecord {
   secondary_count: number;
   all_sources_failed: boolean;
   output: BotRunOutput;
-  digest: DailyDigest | null;
   deliveries: DeliveryResult[];
   error: string | null;
   parent_run_id?: number | null;
@@ -440,7 +302,12 @@ export interface BotRunRecord {
   chain_depth?: number;
 }
 
+export type RunEntry = Pick<BotRunRecord, "id" | "bot_id" | "status" | "finished_at" | "trigger_type" | "focus_count"> &
+  { summary: string; read: boolean; starred: boolean; task_version?:string|null };
+const previewMarks = new Map<number, Partial<RunEntry>>();
+
 export interface ScheduleRecord {
+  recurrence?: string;
   id: string;
   name: string;
   enabled: boolean;
@@ -459,17 +326,28 @@ export interface ScheduleRecord {
 export interface WorkspaceBootstrapPayload {
   bots: BotRecord[];
   schedules: ScheduleRecord[];
-  sources: SourceRecord[];
-  tools: ToolRecord[];
   settings: AppSettings;
   latest_runs: Record<string, BotRunRecord>;
-  health_findings: Finding[];
   status: StatusSummary;
   scheduler: SchedulerState;
   running_bot_ids: string[];
   reports_dir: string;
 }
 
+export interface LearningStat {
+  bot_id:string; bot_name:string; bot_type:string;
+  runs:number; successful_runs:number; active_days:number; average_seconds:number|null;
+  version:string; matched:number; matched_ok:number; matched_days:number;
+}
+
+export interface SkillDraft {
+  name:string; description:string; body:string; bot_id:string; task_version:string; runs:number[];
+}
+
+export interface LearnedSkill {
+  draft:SkillDraft; number:number; path:string; verified:string[]; recognized:string[];
+  targets:{id:string;path:string;status:"absent"|"linked"|"conflict"}[];
+}
 export interface BotMutatedPayload {
   bot: BotRecord;
   bots: BotRecord[];
@@ -501,20 +379,9 @@ export interface RunSchedulePayload {
   scheduler: SchedulerState;
 }
 
-export interface IngestPayload {
-  high_count: number;
-  new_count: number;
-  status: StatusSummary;
-}
-
 export interface SettingsSavedPayload {
   settings: AppSettings;
   scheduler: SchedulerState;
-}
-
-export interface ToolDeletedPayload {
-  tools: ToolRecord[];
-  bots: BotRecord[];
 }
 
 // ============================================================================
@@ -544,12 +411,8 @@ export interface Predicate {
 }
 
 export interface JudgeSpec {
-  aggregation: string;
-  baseline: string;
   predicates: Predicate[];
-  corroboration: string;
   on_source_error: string;
-  escalate_below: number;
 }
 
 export interface RouteSpec {
@@ -559,17 +422,33 @@ export interface RouteSpec {
   throttle_per_hour: number;
 }
 
-export interface HealthSpec {
-  expected_every_seconds: number;
-  grace_seconds: number;
-}
-
 export interface BotSpec {
   sources: SourceSpec[];
   judge: JudgeSpec;
   routes: RouteSpec[];
-  health: HealthSpec;
 }
+
+export interface AdapterMetricDef {
+  key: string;
+  label: string;
+}
+
+export const ADAPTER_METRICS: Record<string, AdapterMetricDef[]> = {
+  "http-probe": [
+    { key: "failed", label: "请求失败 (0/1)" },
+    { key: "status_code", label: "HTTP 状态码" },
+    { key: "latency_ms", label: "响应耗时 (ms)" },
+  ],
+  cli: [
+    { key: "failed", label: "命令失败 (0/1)" },
+    { key: "exit_code", label: "退出码" },
+    { key: "duration_ms", label: "执行耗时 (ms)" },
+  ],
+  "bot-findings": [
+    { key: "severity_rank", label: "上游严重级别 (0~4)" },
+    { key: "confidence", label: "置信度 (0~1)" },
+  ],
+};
 
 export interface Finding {
   id: string;
@@ -591,7 +470,7 @@ export interface Finding {
 
 export const ADAPTER_CATALOG: Array<{ id: string; label: string; hint: string }> = [
   { id: "http-probe", label: "HTTP 探测", hint: "探测端点状态码与延迟" },
-  { id: "cli", label: "CLI 工具", hint: "执行已注册的 CLI 工具" },
+  { id: "cli", label: "CLI 脚本 / 工具", hint: "执行本地命令、可执行脚本或已注册 CLI 工具" },
   { id: "agent", label: "Agent", hint: "交由 Agent 运行时调研" },
   { id: "bot-findings", label: "上游 Bot", hint: "读取另一个 Bot 的结论" },
   { id: "test", label: "自检源", hint: "固定样本，用于验证规则" },
@@ -601,15 +480,10 @@ export function emptySpec(): BotSpec {
   return {
     sources: [],
     judge: {
-      aggregation: "last",
-      baseline: "none",
       predicates: [],
-      corroboration: "any",
       on_source_error: "unknown",
-      escalate_below: 0,
     },
     routes: [{ min_severity: "high", channels: ["file"], dedupe: "fingerprint", throttle_per_hour: 0 }],
-    health: { expected_every_seconds: 0, grace_seconds: 900 },
   };
 }
 
@@ -622,7 +496,6 @@ export function specOf(bot: BotRecord): BotSpec {
     sources: Array.isArray(raw.sources) ? raw.sources : [],
     judge: { ...base.judge, ...(raw.judge ?? {}) },
     routes: Array.isArray(raw.routes) && raw.routes.length ? raw.routes : base.routes,
-    health: { ...base.health, ...(raw.health ?? {}) },
   };
 }
 
@@ -634,132 +507,12 @@ const isTauriRuntime = (): boolean =>
   typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
 function buildPreviewFallback(): WorkspaceBootstrapPayload {
-  const sources: SourceRecord[] = [
-    { id: "cisa_kev", name: "CISA KEV（已知在野利用漏洞目录）", kind: "cisa_kev", tier: "T1", enabled: true, config: {}, cursor: null, initialized_at: null, last_fetch_at: "2026-12-08T09:00:12+08:00", last_ok_at: "2026-12-08T09:00:12+08:00", last_error: null },
-    { id: "ghsa", name: "GitHub Security Advisories", kind: "ghsa", tier: "T1", enabled: true, config: {}, cursor: null, initialized_at: null, last_fetch_at: "2026-12-08T09:00:14+08:00", last_ok_at: "2026-12-08T09:00:14+08:00", last_error: null },
-    { id: "redhat_cve", name: "Red Hat Security Data", kind: "redhat", tier: "T1", enabled: true, config: {}, cursor: null, initialized_at: null, last_fetch_at: "2026-12-08T09:00:13+08:00", last_ok_at: "2026-12-08T09:00:13+08:00", last_error: null },
-    { id: "nvd_cve", name: "NIST NVD CVE 2.0", kind: "nvd", tier: "T1", enabled: true, config: {}, cursor: null, initialized_at: null, last_fetch_at: "2026-12-08T09:00:15+08:00", last_ok_at: null, last_error: "TLS timeout" },
-    { id: "avd_external", name: "阿里云 AVD 高危漏洞（外部授权导入）", kind: "external", tier: "T1_5", enabled: false, config: { curated_focus: true }, cursor: null, initialized_at: null, last_fetch_at: null, last_ok_at: null, last_error: null },
-  ];
-  const sampleDigest: DailyDigest = {
-    digest_date: "2026-12-08",
-    window_start: "2026-12-07T09:00:00+08:00",
-    window_end: "2026-12-08T09:00:00+08:00",
-    items: [
-      {
-        vuln: {
-          canonical_key: "cve:CVE-2026-139934",
-          cve_id: "CVE-2026-139934",
-          aliases: [],
-          title: "Microsoft Azure API Management 认证绕过漏洞",
-          severity: "CRITICAL",
-          cvss_score: 9.8,
-          is_kev: true,
-          affected_products: ["Azure API Management"],
-          disclosed_at: "2026-12-08T03:20:00+08:00",
-          disclosed_date_only: false,
-          discovered_at: "2026-12-08T09:00:10+08:00",
-          is_backfill: false,
-          primary_source_id: "cisa_kev",
-          primary_url: "https://cisa.gov/known-exploited-vulnerabilities-catalog",
-          raw_summary: "Azure API Management 存在未授权访问漏洞。",
-          content_hash: "p1",
-          sightings: [
-            { vuln_key: "cve:CVE-2026-139934", source_id: "cisa_kev", source_name: "CISA KEV", source_tier: "T1", source_item_id: "CVE-2026-139934", url: "https://cisa.gov/known-exploited-vulnerabilities-catalog", title: "Azure APIM Auth Bypass", severity: "CRITICAL", cvss_score: 9.8, disclosed_at: "2026-12-08T03:20:00+08:00", discovered_at: "2026-12-08T09:00:10+08:00" },
-          ],
-        },
-        summary: {
-          vuln_key: "cve:CVE-2026-139934",
-          summary_zh: "CVE-2026-139934 评级为严重 (CRITICAL)，CVSS 9.8，已确认在野利用。",
-          impact: "影响 Microsoft Azure API Management。",
-          action_advice: "立即排查暴露实例并应用官方补丁。",
-          origin: "rule",
-          model: null,
-          prompt_version: null,
-          receipt_id: null,
-          fallback_reason: null,
-        },
-      },
-    ],
-    secondary_items: [],
-    source_stats: [
-      { source_id: "cisa_kev", source_name: "CISA KEV（已知在野利用漏洞目录）", kind: "cisa_kev", tier: "T1", status: "ok", latency_ms: 1420, found_count: 200, high_risk_count: 200, new_count: 1, window_count: 1, exclusive_count: 1, corroborated_count: 0, error: null },
-      { source_id: "ghsa", source_name: "GitHub Security Advisories", kind: "ghsa", tier: "T1", status: "ok", latency_ms: 2100, found_count: 60, high_risk_count: 60, new_count: 0, window_count: 0, exclusive_count: 0, corroborated_count: 0, error: null },
-    ],
-    markdown: "# 高危漏洞雷达\n\n- CVE-2026-139934 (CVSS 9.8)",
-    all_sources_failed: false,
-    content_hash: "p1",
-  };
-  const baseCfg: BotConfig = {
-    params: { source_ids: ["cisa_kev", "ghsa", "redhat_cve", "nvd_cve"], lookback_hours: 24, all_high: false, include_backfill: false, github_token: "", nvd_api_key: "" },
-    avatar: "owl",
-    llm_enabled: false,
-    llm_base_url: "https://api.deepseek.com/v1",
-    llm_api_key: "",
-    llm_model: "deepseek-chat",
-    llm_timeout_seconds: 45,
-    model_connection_id: "",
-    prompt_override: "",
-    notify_enabled: false,
-    notify_channels: ["file"],
-    webhook_feishu: "",
-    webhook_dingtalk: "",
-    webhook_wecom: "",
-    webhook_generic: "",
-  };
-  const bots: BotRecord[] = [
-    { id: "vuln_daily_radar", name: "高危漏洞雷达", description: "内置安全能力 Bot：聚合过去 24H 多源高危漏洞与外部 AVD 导入", bot_type: "faro", spec: {
-      ...emptySpec(), sources: [{ id: "legacy", adapter: "legacy", target: "vuln_radar", enabled: true,
-        every_seconds: 3600, window_seconds: 86400, auth_ref: "", params: baseCfg.params }],
-    }, enabled: true, config: baseCfg, created_at: "2026-12-08T09:00:00+08:00", updated_at: "2026-12-08T09:00:00+08:00", last_run_at: "2026-12-08T09:00:16+08:00", last_status: "ok", last_focus_count: 1, last_secondary_count: 0, last_error: null },
-  ];
-  const schedules: ScheduleRecord[] = [
-    { id: "morning_0900", name: "每日 09:00 定时巡检", enabled: true, hour: 9, minute: 0, weekdays: [1, 2, 3, 4, 5, 6, 7], bot_ids: ["vuln_daily_radar"], last_run_date: "2026-12-08", last_run_at: "2026-12-08T09:00:02+08:00", last_status: "ok", next_run_at: "2026-12-09T09:00:00+08:00", created_at: "2026-12-08T09:00:00+08:00", updated_at: "2026-12-08T09:00:00+08:00" },
-  ];
-  const run1: BotRunRecord = {
-    id: 2,
-    bot_id: "vuln_daily_radar",
-    schedule_id: "morning_0900",
-    trigger_type: "schedule",
-    started_at: "2026-12-08T09:00:00+08:00",
-    finished_at: "2026-12-08T09:00:16+08:00",
-    status: "ok",
-    digest_date: "2026-12-08",
-    window_start: sampleDigest.window_start,
-    window_end: sampleDigest.window_end,
-    focus_count: 1,
-    secondary_count: 0,
-    all_sources_failed: false,
-    output: { kind: "faro", title: "高危漏洞雷达", summary: "重点高危 1 条 · 次要 0 条", item_count: 1, markdown: sampleDigest.markdown, payload: sampleDigest as unknown as Record<string, unknown> },
-    digest: sampleDigest,
-    deliveries: [{ channel_id: "file", status: "sent", detail: "data/reports/vuln_daily_radar/2026-12-08.md" }],
-    error: null,
-  };
-  const runPrev: BotRunRecord = {
-    ...structuredClone(run1),
-    id: 1,
-    trigger_type: "manual",
-    schedule_id: null,
-    started_at: "2026-12-07T18:10:00+08:00",
-    finished_at: "2026-12-07T18:10:12+08:00",
-    digest_date: "2026-12-07",
-  };
-  previewRunsByBot = {
-    vuln_daily_radar: [run1, runPrev],
-  };
-  const latest_runs: Record<string, BotRunRecord> = {
-    vuln_daily_radar: run1,
-  };
   return {
-    bots,
-    schedules,
-    sources,
-    tools: [],
-    settings: { schedule_enabled: true, schedule_hour: 9, schedule_minute: 0, lookback_hours: 24, all_high: false, llm_enabled: false, llm_base_url: "https://api.deepseek.com/v1", llm_api_key: "", llm_model: "deepseek-chat", llm_timeout_seconds: 45, notify_enabled: false, notify_channels: ["file"], webhook_feishu: "", webhook_dingtalk: "", webhook_wecom: "", webhook_generic: "", webhook_ops: "", egress_proxy_url: "", http_timeout_seconds: 20, allow_private_network: false, github_token: "", nvd_api_key: "", max_runs_per_bot: 30 },
-    latest_runs,
-    health_findings: [],
-    status: { db_path: "preview.db", sources, vulnerabilities_total: 240, high_risk_total: 240, completed_llm_receipts: 0, last_scheduled_run_date: "2026-12-08", recent_deliveries: [] },
-    scheduler: { enabled: true, hour: 9, minute: 0, last_run_date: "2026-12-08", next_run_at: computePreviewNextRun(9, 0, [1, 2, 3, 4, 5, 6, 7], true, 1), running_now: false },
+    bots: [], schedules: [],
+    settings: { schedule_enabled: true, schedule_hour: 9, schedule_minute: 0, lookback_hours: 24, all_high: false, llm_enabled: false, llm_base_url: "https://api.deepseek.com/v1", llm_api_key: "", llm_model: "deepseek-chat", llm_timeout_seconds: 45, delivery_targets: [], notify_enabled: false, notify_channels: ["file"], webhook_feishu: "", webhook_dingtalk: "", webhook_wecom: "", webhook_generic: "", webhook_ops: "", egress_proxy_url: "", http_timeout_seconds: 20, allow_private_network: false, github_token: "", nvd_api_key: "", max_runs_per_bot: 30 },
+    latest_runs: {},
+    status: { db_path: "preview.db", bots_total: 0, runs_total: 0, last_scheduled_run_date: null, recent_deliveries: [] },
+    scheduler: { enabled: false, hour: 9, minute: 0, last_run_date: null, next_run_at: "", running_now: false },
     running_bot_ids: [],
     reports_dir: "data/reports",
   };
@@ -774,9 +527,9 @@ function computePreviewNextRun(
   enabled: boolean,
   botCount: number,
 ): string {
-  if (!enabled || botCount === 0) return "";
+  if (!enabled || botCount === 0 || weekdays.length === 0) return "";
   const now = new Date();
-  const allowed = weekdays.length === 0 ? new Set([1, 2, 3, 4, 5, 6, 7]) : new Set(weekdays);
+  const allowed = new Set(weekdays);
   for (let offset = 0; offset <= 7; offset++) {
     const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() + offset, hour, minute, 0, 0);
     const jsDay = d.getDay();
@@ -895,6 +648,8 @@ export const api = {
     if (!isTauriRuntime()) {
       const store = getPreviewStore();
       store.bots = store.bots.filter((b) => b.id !== botId);
+      delete previewRunsByBot[botId];
+      delete store.latest_runs[botId];
       store.schedules.forEach((s) => { s.bot_ids = s.bot_ids.filter((id) => id !== botId); });
       return { bots: structuredClone(store.bots), schedules: structuredClone(store.schedules) };
     }
@@ -908,8 +663,8 @@ export const api = {
   }): Promise<RunBotPayload> => {
     if (!isTauriRuntime()) {
       const store = getPreviewStore();
-      let existing = store.latest_runs[params.botId];
-      if (!existing) {
+      let existing: BotRunRecord;
+      {
         const bot = store.bots.find((entry) => entry.id === params.botId);
         if (!bot) throw new Error("找不到 Bot");
         const time = new Date().toISOString();
@@ -919,7 +674,7 @@ export const api = {
           id: Date.now(), bot_id: bot.id, schedule_id: null, trigger_type: "manual",
           started_at: time, finished_at: time, status: "ok", digest_date: time.slice(0, 10),
           window_start: time, window_end: time, focus_count: 0, secondary_count: 0,
-          all_sources_failed: false, digest: null, error: null, deliveries: [],
+          all_sources_failed: false, error: null, deliveries: [],
           output: {
             kind: "observation", title: bot.name, summary: "运行预览", item_count: 0,
             markdown: text, payload: {observations: [{
@@ -928,7 +683,7 @@ export const api = {
             }]},
           },
         };
-        previewRunsByBot[bot.id] = [existing];
+        previewRunsByBot[bot.id] = [existing,...(previewRunsByBot[bot.id]??[])];
         syncPreviewBotSummary(store, bot.id);
       }
       return {
@@ -949,6 +704,49 @@ export const api = {
     if (!isTauriRuntime()) return false;
     return invoke<boolean>("stop_bot_run", { botId });
   },
+  runIndex: async (query = ""): Promise<RunEntry[]> => {
+    if (isTauriRuntime()) return invoke("run_index", { query });
+    return Object.values(previewRunsByBot).flat().filter(run => JSON.stringify(run).toLowerCase().includes(query.toLowerCase()))
+      .sort((a,b) => b.id - a.id).map(run => ({
+        ...run, summary: run.error || run.output.summary, read: false, starred: false, ...previewMarks.get(run.id),
+      }));
+  },
+  learningStats: async (): Promise<LearningStat[]> => {
+    if (isTauriRuntime()) return invoke<LearningStat[]>("learning_stats");
+    const store = getPreviewStore();
+    return store.bots.map((bot) => {
+      const runs = (previewRunsByBot[bot.id] ?? []).filter(r=>Date.now()-Date.parse(r.finished_at)<30*86400000);
+      return {
+        bot_id:bot.id,bot_name:bot.name,bot_type:bot.bot_type,
+        runs:runs.length,successful_runs:runs.filter(r=>r.status==="ok").length,
+        active_days:new Set(runs.map(r=>r.finished_at.slice(0,10))).size,average_seconds:null,
+        version:"preview",matched:0,matched_ok:0,matched_days:0,
+      };
+    });
+  },
+  learningEvidence: async(botId:string,version:string,ids:number[]):Promise<string>=>{
+    if(!isTauriRuntime()) throw Error("请在桌面端提炼 Skill");
+    return invoke("learning_evidence",{botId,version,ids});
+  },
+  skills: async(action:Record<string,unknown>={op:"list"}):Promise<[LearnedSkill[],string[]]>=>{
+    if(!isTauriRuntime() && action.op==="list")return [[],[]];
+    return invoke("skill_action",{action});
+  },
+  revision: (name:string,number:number):Promise<SkillDraft>=>invoke("skill_action",{action:{op:"history",name,number}}),
+  readRun: async (botId: string, runId: number): Promise<BotRunRecord> => {
+    if (isTauriRuntime()) return invoke("read_run", { botId, runId });
+    const run = previewRunsByBot[botId]?.find(r => r.id === runId);
+    if (!run) throw Error("该记录已被删除或清理");
+    return structuredClone(run);
+  },
+  markRun: async (botId: string, runId: number, patch: {read?: boolean; starred?: boolean}): Promise<void> => {
+    if (isTauriRuntime()) return invoke("mark_run", { botId, runId, ...patch });
+    previewMarks.set(runId, {...previewMarks.get(runId), ...patch});
+  },
+  consult: async (cliId: string, model: string, comparison?: string): Promise<string> => {
+    if (!isTauriRuntime()) throw Error("请在桌面应用中使用本机 CLI");
+    return invoke("consult_model", {cliId, model, comparison});
+  },
   getBotRuns: async (botId: string, limit = 20): Promise<BotRunRecord[]> => {
     if (!isTauriRuntime()) {
       getPreviewStore();
@@ -965,6 +763,7 @@ export const api = {
     return invoke<boolean>("clear_bot_memory", { botId });
   },
   ptySpawn: async (params: {
+    question?: string;
     sessionId: string;
     botId: string;
     runId: number;
@@ -1015,24 +814,8 @@ export const api = {
     }
     return invoke<BotRunsMutatedPayload>("clear_bot_runs", { botId });
   },
-  previewBotWindow: async (params: {
-    botId: string;
-    date: string | null;
-    hours: number | null;
-    allHigh: boolean | null;
-  }): Promise<DailyDigest> => {
-    if (!isTauriRuntime()) {
-      const r = getPreviewStore().latest_runs[params.botId] ?? Object.values(getPreviewStore().latest_runs)[0];
-      return structuredClone(r.digest!);
-    }
-    return invoke<DailyDigest>("preview_bot_window", {
-      botId: params.botId,
-      date: params.date,
-      hours: params.hours,
-      allHigh: params.allHigh,
-    });
-  },
   upsertSchedule: async (params: {
+    recurrence?: string;
     id: string;
     name: string;
     enabled: boolean;
@@ -1046,6 +829,7 @@ export const api = {
       const id = params.id || `sched_${Date.now().toString(36)}`;
       const idx = store.schedules.findIndex((s) => s.id === id);
       const next: ScheduleRecord = {
+        recurrence: params.recurrence,
         id,
         name: params.name,
         enabled: params.enabled,
@@ -1065,6 +849,7 @@ export const api = {
       return structuredClone(store.schedules);
     }
     return invoke<ScheduleRecord[]>("upsert_schedule", {
+      recurrence: params.recurrence ?? "",
       id: params.id,
       name: params.name,
       enabled: params.enabled,
@@ -1107,35 +892,6 @@ export const api = {
     }
     return invoke<RunSchedulePayload>("execute_schedule_now", { scheduleId });
   },
-  toggleSource: async (sourceId: string, enabled: boolean): Promise<SourceRecord[]> => {
-    if (!isTauriRuntime()) {
-      const store = getPreviewStore();
-      const s = store.sources.find((x) => x.id === sourceId);
-      if (s) s.enabled = enabled;
-      return structuredClone(store.sources);
-    }
-    return invoke<SourceRecord[]>("toggle_source", { sourceId, enabled });
-  },
-  addCustomSource: async (params: {
-    id: string;
-    name: string;
-    kind: string;
-    tier: string;
-    configJson: string;
-  }): Promise<SourceRecord[]> => {
-    if (!isTauriRuntime()) {
-      const store = getPreviewStore();
-      store.sources.push({ id: params.id, name: params.name, kind: params.kind, tier: params.tier, enabled: true, config: JSON.parse(params.configJson || "{}"), cursor: null, initialized_at: null, last_fetch_at: null, last_ok_at: null, last_error: null });
-      return structuredClone(store.sources);
-    }
-    return invoke<SourceRecord[]>("add_custom_source", params);
-  },
-  ingestExternalJson: async (sourceId: string, rawJson: string): Promise<IngestPayload> => {
-    if (!isTauriRuntime()) {
-      return { high_count: 1, new_count: 1, status: structuredClone(getPreviewStore().status) };
-    }
-    return invoke<IngestPayload>("ingest_external_json", { sourceId, rawJson });
-  },
   saveSettings: async (settings: AppSettings): Promise<SettingsSavedPayload> => {
     if (!isTauriRuntime()) {
       const store = getPreviewStore();
@@ -1153,10 +909,6 @@ export const api = {
   openReportsFolder: async (): Promise<string> => {
     if (!isTauriRuntime()) return "data/reports";
     return invoke<string>("open_reports_folder");
-  },
-  listTools: async (): Promise<ToolRecord[]> => {
-    if (!isTauriRuntime()) return structuredClone(getPreviewStore().tools);
-    return invoke<ToolRecord[]>("list_tools");
   },
   /** 本机装了哪些 Agent CLI，以及各自能报出来的模型。 */
   detectAgentClis: async (): Promise<DetectedAgentCli[]> => {
@@ -1191,49 +943,9 @@ export const api = {
     }
     return invoke<DetectedAgentCli[]>("detect_agent_clis");
   },
-  upsertTool: async (tool: ToolRecord): Promise<ToolRecord[]> => {
-    if (!isTauriRuntime()) {
-      const store = getPreviewStore();
-      const idx = store.tools.findIndex((t) => t.id === tool.id);
-      if (idx >= 0) store.tools[idx] = { ...store.tools[idx], ...tool };
-      else store.tools.push(tool);
-      return structuredClone(store.tools);
-    }
-    return invoke<ToolRecord[]>("upsert_tool", { tool });
-  },
-  deleteTool: async (toolId: string): Promise<ToolDeletedPayload> => {
-    if (!isTauriRuntime()) {
-      const store = getPreviewStore();
-      store.tools = store.tools.filter((t) => t.id !== toolId);
-      store.bots.forEach((b) => {
-        b.config.tool_ids = (b.config.tool_ids ?? []).filter((id) => id !== toolId);
-      });
-      return { tools: structuredClone(store.tools), bots: structuredClone(store.bots) };
-    }
-    return invoke<ToolDeletedPayload>("delete_tool", { toolId });
-  },
-  testTool: async (toolId: string, args: string[] = []): Promise<ToolInvocation> => {
-    if (!isTauriRuntime()) {
-      return {
-        tool_id: toolId,
-        tool_name: toolId,
-        kind: "cli",
-        status: "ok",
-        exit_code: 0,
-        duration_ms: 12,
-        stdout: "(预览模式不会真实执行命令)",
-        stderr: "",
-        truncated: false,
-        error: null,
-        parsed_json: null,
-      };
-    }
-    return invoke<ToolInvocation>("test_tool", { toolId, args });
-  },
   onSchedulerEvent: async (cb: (payload: {
     event: string;
     error: string | null;
-    health_findings: Finding[] | null;
     status: string | null;
   }) => void): Promise<UnlistenFn> => {
     if (!isTauriRuntime()) return () => {};

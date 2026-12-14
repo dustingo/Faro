@@ -8,7 +8,9 @@ import {
   type Predicate,
   type Severity,
 } from "./api";
+import { collectExecution } from "./execution-ui";
 import { collectSourceFields, esc } from "./bot-fields";
+import { collectBotDeliveryChannels } from "./delivery-ui";
 import { t } from "./i18n";
 import { resolveAvatarDef } from "./icons";
 import { normalizeBotType, state, type EditBotDraft, type LocalModel } from "./state";
@@ -31,12 +33,6 @@ export function syncEditDraftFromDom(bot: BotRecord): void {
   state.editDraft = d;
 }
 
-export function promptPurposeForBotType(botType: string): string {
-  if (botType === "vuln_radar" || botType === "radar" || botType === "sentinel") return "summary";
-  if (botType === "ai_brief") return "brief";
-  return "";
-}
-
 export function agentModelLabel(id: string, label: string, models: DetectedAgentCli["models"]): string {
   if (id === "default") return "CLI 默认模型";
   return models.some((model) => model.id !== id && model.label === label) ? `${label}（${id}）` : label;
@@ -46,47 +42,9 @@ export function botUsesAgent(bot: BotRecord, spec: BotSpec): boolean {
   return normalizeBotType(bot.bot_type) === "agent_task" || spec.sources.some((source) => source.adapter === "agent");
 }
 
-export function localModelFields(
-  prefix: string,
-  runtime: LocalModel | null | undefined,
-  includeAllClis = false,
-): string {
-  const available = (includeAllClis ? state.agentClis : state.agentClis?.filter((cli) => cli.runnable)) ?? [];
-  const selected = available.find((cli) => cli.id === runtime?.cli_id);
-  const models = selected?.models ?? [];
-  const model = runtime?.model === "default" ? "" : runtime?.model ?? "";
-  return `<div class="local-model-fields">
-    <div class="field">
-      <label for="${prefix}-cli">${t("本机 CLI")}</label>
-      <select id="${prefix}-cli">
-        <option value="">${state.agentClis === null ? t("正在检测本机 CLI…") : t("选择本机 CLI")}</option>
-        ${runtime && !selected
-          ? `<option value="${esc(runtime.cli_id)}" data-command="${esc(runtime.command)}" selected>${esc(runtime.cli_id)}（已保存）</option>`
-          : ""}
-        ${available.map((cli) =>
-          `<option value="${esc(cli.id)}" data-command="${esc(cli.command)}" ${cli.id === runtime?.cli_id ? "selected" : ""}>${esc(cli.name)}</option>`
-        ).join("")}
-      </select>
-    </div>
-    <div class="field">
-      <label for="${prefix}-model">${t("模型")}</label>
-      <select id="${prefix}-model" data-cli="${esc(runtime?.cli_id ?? "")}" ${runtime ? "" : "disabled"}>
-        <option value="">${runtime ? t("CLI 默认模型") : t("先选择 CLI")}</option>
-        ${model && !models.some((entry) => entry.id === model)
-          ? `<option value="${esc(model)}" selected>${esc(model)}（已保存）</option>`
-          : ""}
-        ${models.filter((entry) => entry.id !== "default").map((entry) =>
-          `<option value="${esc(entry.id)}" ${entry.id === model ? "selected" : ""}>${esc(agentModelLabel(entry.id, entry.label, models))}</option>`
-        ).join("")}
-      </select>
-    </div>
-    ${state.agentCliProbeError || (state.agentClis && !available.length)
-      ? `<div class="pref-hint">${t("未发现可用 CLI。")} <button class="btn btn-ghost" type="button" data-refresh-agent-clis>${t("重新探测")}</button></div>`
-      : selected?.note ? `<div class="pref-hint" role="status">${esc(selected.note)}</div>` : ""}
-  </div>`;
-}
+export { localModelFields } from "./model-picker";
 
-export function collectSpec(bot: BotRecord): BotSpec {
+export function collectSpec(bot: BotRecord, opts?: { dropBlankCustom?: boolean }): BotSpec {
   const base = state.editDraft?.botId === bot.id && state.editDraft.spec ? state.editDraft.spec : specOf(bot);
   const sources = [...document.querySelectorAll<HTMLElement>("[data-source-card]")].map((card) => {
     const index = Number(card.dataset.sourceCard);
@@ -106,47 +64,63 @@ export function collectSpec(bot: BotRecord): BotSpec {
     };
   });
 
-  const predicates: Predicate[] = [];
-  const pIdx = new Set<number>();
-  document.querySelectorAll<HTMLElement>(".pred-metric").forEach((el) => pIdx.add(Number(el.dataset.predIdx)));
-  for (const i of Array.from(pIdx).sort((a, b) => a - b)) {
-    const metric = (document.querySelector<HTMLInputElement>(`.pred-metric[data-pred-idx="${i}"]`)?.value ?? "").trim();
-    if (!metric) continue;
-    predicates.push({
-      metric,
-      op: document.querySelector<HTMLSelectElement>(`.pred-op[data-pred-idx="${i}"]`)?.value ?? "gt",
-      value: Number(document.querySelector<HTMLInputElement>(`.pred-value[data-pred-idx="${i}"]`)?.value || 0),
-      severity: (document.querySelector<HTMLSelectElement>(`.pred-sev[data-pred-idx="${i}"]`)?.value ?? "medium") as Severity,
-      require_windows: Math.max(1, Number(document.querySelector<HTMLInputElement>(`.pred-windows[data-pred-idx="${i}"]`)?.value || 1)),
-      title_template: base.judge.predicates[i]?.title_template ?? "",
-    });
+  const isLegacy = sources.some((source) => source.adapter === "legacy");
+  if (isLegacy) {
+    return { ...base, sources };
   }
 
-  const channels = Array.from(document.querySelectorAll<HTMLInputElement>(".route-channel")).filter((c) => c.checked).map((c) => c.value);
-  if (sources.some((source) => source.adapter === "legacy")) {
-    return { ...base, sources, health: { ...base.health, expected_every_seconds: Math.max(0, Number(document.querySelector<HTMLInputElement>("#health-every")?.value || 0)) } };
+  const isAgent = botUsesAgent(bot, base);
+  const predicates: Predicate[] = [];
+  if (!isAgent) {
+    const pIdx = new Set<number>();
+    document
+      .querySelectorAll<HTMLElement>(".pred-metric, .pred-metric-select")
+      .forEach((el) => pIdx.add(Number(el.dataset.predIdx)));
+    for (const i of Array.from(pIdx).sort((a, b) => a - b)) {
+      const selEl = document.querySelector<HTMLSelectElement>(`.pred-metric-select[data-pred-idx="${i}"]`);
+      const customEl = document.querySelector<HTMLInputElement>(`.pred-metric-custom[data-pred-idx="${i}"]`);
+      const legacyEl = document.querySelector<HTMLInputElement>(`.pred-metric[data-pred-idx="${i}"]`);
+      let metric = "";
+      if (selEl) {
+        if (selEl.value === "__custom__") {
+          const typed = (customEl?.value ?? "").trim();
+          metric = typed || (opts?.dropBlankCustom ? "" : "__custom__");
+        } else {
+          metric = selEl.value.trim();
+        }
+      } else {
+        metric = (legacyEl?.value ?? "").trim();
+      }
+      if (!metric) continue;
+      predicates.push({
+        metric,
+        op: document.querySelector<HTMLSelectElement>(`.pred-op[data-pred-idx="${i}"]`)?.value ?? "gt",
+        value: Number(document.querySelector<HTMLInputElement>(`.pred-value[data-pred-idx="${i}"]`)?.value || 0),
+        severity: (document.querySelector<HTMLSelectElement>(`.pred-sev[data-pred-idx="${i}"]`)?.value ?? "medium") as Severity,
+        require_windows: Math.max(1, Number(document.querySelector<HTMLInputElement>(`.pred-windows[data-pred-idx="${i}"]`)?.value || 1)),
+        title_template: base.judge.predicates[i]?.title_template ?? "",
+      });
+    }
   }
+
   const defaultRoute = emptySpec().routes[0];
+  const prevRoute = base.routes[0] ?? defaultRoute;
+  const channels = collectBotDeliveryChannels() ?? prevRoute.channels;
   return {
     sources,
     judge: {
-      aggregation: document.querySelector<HTMLSelectElement>("#judge-agg")?.value ?? "last",
-      baseline: document.querySelector<HTMLSelectElement>("#judge-baseline")?.value ?? "none",
-      predicates,
-      corroboration: base.judge.corroboration,
+      predicates: isAgent ? base.judge.predicates : predicates,
       on_source_error: base.judge.on_source_error,
-      escalate_below: Math.min(1, Math.max(0, Number(document.querySelector<HTMLInputElement>("#judge-escalate")?.value || 0))),
     },
-    routes: [{ ...defaultRoute, ...base.routes[0], min_severity: (document.querySelector<HTMLSelectElement>("#route-minsv")?.value ?? "high") as Severity, channels }, ...base.routes.slice(1)],
-    health: { expected_every_seconds: Math.max(0, Number(document.querySelector<HTMLInputElement>("#health-every")?.value || 0)), grace_seconds: base.health.grace_seconds || 900 },
+    routes: [{ ...defaultRoute, ...prevRoute, min_severity: (document.querySelector<HTMLSelectElement>("#route-minsv")?.value ?? prevRoute.min_severity) as Severity, channels }, ...base.routes.slice(1)],
   };
 }
 
 export function readLocalModel(prefix: string): LocalModel | null | undefined {
-  const cli = document.querySelector<HTMLSelectElement>(`#${prefix}-cli`);
-  const model = document.querySelector<HTMLSelectElement>(`#${prefix}-model`);
-  if (!cli || !model) return undefined;
-  return cli.value ? { cli_id: cli.value, command: cli.selectedOptions[0]?.dataset.command ?? "", model: model.dataset.cli === cli.value ? model.value : "" } : null;
+  const cli = document.querySelector<HTMLInputElement>(`#${prefix}-cli`);
+  const model = document.querySelector<HTMLInputElement>(`#${prefix}-model`);
+  if(!cli || !model) return undefined;
+  return cli.value ? {cli_id:cli.value,command:cli.dataset.command ?? "",model:model.value} : null;
 }
 
 export function collectBotAgentRuntime(existing: BotConfig): Pick<BotConfig, "agent_runtime" | "agent_runtime_id" | "inherit_agent_runtime"> {
@@ -157,10 +131,7 @@ export function collectBotAgentRuntime(existing: BotConfig): Pick<BotConfig, "ag
 
 export function collectConnectorsConfig(bot: BotRecord): BotConfig {
   const existing = state.editDraft?.botId === bot.id ? state.editDraft.config ?? bot.config : bot.config;
-  const channelInputs = Array.from(document.querySelectorAll<HTMLInputElement>(".bot-cfg-channel"));
-  const notifyChannels = channelInputs.length ? channelInputs.filter((input) => input.checked).map((input) => input.value) : existing.notify_channels;
-  const notifyEl = document.getElementById("bot-cfg-notify-enabled") as HTMLInputElement | null;
-  const promptEl = document.getElementById("bot-cfg-prompt") as HTMLSelectElement | null;
+  const pickedChannels = collectBotDeliveryChannels();
   const chosenAvatar = state.editDraft && state.editDraft.botId === bot.id ? state.editDraft.avatar : resolveAvatarDef(existing.avatar).id;
   const chainEnabledEl = document.getElementById("edit-chain-enabled") as HTMLInputElement | null;
   const chainUpstreamEl = document.getElementById("edit-chain-upstream") as HTMLSelectElement | null;
@@ -172,19 +143,25 @@ export function collectConnectorsConfig(bot: BotRecord): BotConfig {
 
   return {
     ...existing,
+    execution: collectExecution(existing),
     avatar: chosenAvatar,
-    prompt_profile_id: promptEl ? promptEl.value : existing.prompt_profile_id ?? "",
     ...collectBotAgentRuntime(existing),
-    notify_enabled: notifyEl?.checked ?? existing.notify_enabled,
-    notify_channels: notifyChannels.length ? notifyChannels : ["file"],
-    webhook_feishu: (document.getElementById("bot-cfg-wh-feishu") as HTMLInputElement)?.value.trim() ?? existing.webhook_feishu,
-    webhook_dingtalk: (document.getElementById("bot-cfg-wh-dingtalk") as HTMLInputElement)?.value.trim() ?? existing.webhook_dingtalk,
-    webhook_wecom: (document.getElementById("bot-cfg-wh-wecom") as HTMLInputElement)?.value.trim() ?? existing.webhook_wecom,
-    webhook_generic: (document.getElementById("bot-cfg-wh-generic") as HTMLInputElement)?.value.trim() ?? existing.webhook_generic,
+    notify_channels: pickedChannels ?? existing.notify_channels,
     memory_enabled: memEnabledEl ? memEnabledEl.checked : (existing.memory_enabled ?? true),
     quiet_when_unchanged: quietEl ? quietEl.checked : (existing.quiet_when_unchanged ?? true),
     chain_trigger: chainEnabled
       ? { enabled: true, upstream_bot_id: chainUpstreamEl ? chainUpstreamEl.value : prevChain.upstream_bot_id, when: chainWhenEl ? chainWhenEl.value : (prevChain.when || "on_attention") }
       : { enabled: false, upstream_bot_id: prevChain.upstream_bot_id ?? "", when: prevChain.when || "on_attention" },
   };
+}
+
+// Session-only drafts. Do not persist unsaved credentials in Web Storage.
+export const edits = new Map<string, EditBotDraft>();
+export function rememberEdits(bot: BotRecord): void {
+  if (document.querySelector<HTMLElement>(".inspector")?.dataset.inspectorBot !== bot.id) return;
+  syncEditDraftFromDom(bot);
+  const draft = state.editDraft!;
+  draft.config = collectConnectorsConfig(bot);
+  draft.spec = collectSpec(bot);
+  edits.set(bot.id, structuredClone(draft));
 }

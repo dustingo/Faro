@@ -1,168 +1,174 @@
 import "./style.css";
-import { api, type ChainEvent } from "./api";
+import "./simple.css";
+import { setupModelPickers } from "./model-picker";
+import { composer, bindComposer, editCurrent, showMore } from "./result-controls";
+import { setupDesktop, desktopSync } from "./desktop";
+import { setupConnectionTest } from "./execution-ui";
+import "./results.css";
+import { renderInbox, setupResults } from "./results-ui";
+import { bindLearningCenter, renderLearningCenter, syncLearning } from "./learning-ui";
+import { api, specOf, type ChainEvent } from "./api";
 import {
-  ensureAgentClisLoaded,
-  openExploreTerminal,
+  openBotSchedule,
   refreshWorkspace,
   runBot,
   stopBot,
 } from "./actions";
 import { esc } from "./bot-fields";
-import { startChainReplay } from "./chain-ui";
 import { t } from "./i18n";
 import { icon, renderBotAvatar } from "./icons";
 import {
   bindInspectorEvents,
-  initEditDraft,
   renderRightInspector,
 } from "./inspector-ui";
 import {
   bindModalEvents,
+  bindTerminalEvents,
+  bindMenuEvents,
   clampContextMenu,
   ensureGlobalMenuListeners,
   renderConfirmDialog,
   renderContextMenu,
   renderCreateBotModal,
-  renderIngestModal,
   renderTerminalDock,
 } from "./modals-ui";
-import { bindRailEvents, renderLeftRail } from "./rail-ui";
-import { closeAnySelect, enhanceSelectsIn } from "./select";
+import { bindRailEvents, bindBotLinks, openBotInspector, openReports, renderLeftRail } from "./rail-ui";
+
 import {
   activeBot,
   applyTheme,
-  chainUiContext,
+  botScheduleLabel,
   currentRunFor,
+  markBotRunning,
+  markBotStopped,
   notify,
   registerRender,
   state,
 } from "./state";
 import { attachTerminal } from "./terminal";
-import { renderBotTimeline, renderRunLogRows, progressStepIndex } from "./timeline-ui";
+import {
+  mountStudio,
+  renderCenterStudio,
+  studioPushChain,
+  studioPushProgress,
+  studioSyncState,
+  unmountStudio,
+} from "./studio-ui";
+import { openCompare } from "./compare-ui";
+import { renderBotTimeline, renderRunLogRows, progressStepIndex, progressPhaseLabel, formatElapsedSeconds, extractRunErrorText } from "./timeline-ui";
 import {
   bindViewsEvents,
+  bindScheduleEvents,
   renderCenterAutomations,
   renderCenterGlobalSettings,
-  renderCenterNeedsYou,
-  renderCenterSearch,
   renderScheduleModal,
 } from "./views-ui";
 
-function renderCenterPane(): string {
+import { updateRegion, syncSheet, animateIn, setRailOpen, setupNavigation } from "./workspace";
+
+function renderToolbar(): string {
   const bot = activeBot();
-  const titleLabel =
-    state.center.kind === "bot" && bot
-      ? bot.name
-      : state.center.kind === "search"
-        ? t("全局搜索")
-        : state.center.kind === "needs_you"
-          ? t("待关注")
-          : state.center.kind === "automations"
-            ? t("定时计划")
-            : t("全局设置");
+  const kind = state.center.kind;
+  const title = bot?.name ?? ({
+    bot: "Faro",
+    inbox: t("收件箱", "Inbox"),
+    learning: t("学习中心", "Learning Center"),
+    studio: t("值班室"),
+    automations: t("定时计划"),
+    settings: t("设置", "Settings"),
+  })[kind];
+  const running = Boolean(bot && state.runningBots.has(bot.id));
+  const stopping = Boolean(bot && state.stoppingBots.has(bot.id));
+  const canRun = Boolean(bot?.enabled && specOf(bot).sources.some((source) => source.enabled));
+  const hasRunOrPreview = Boolean(bot && currentRunFor(bot));
+  const showToolbarRunBtn = Boolean(bot && (running || hasRunOrPreview || !canRun));
 
-  const tabBar = `
-    <div class="tabbar">
-      <div class="tab-strip">
-        <div class="tab-pill active">
-          ${state.center.kind === "bot" && bot ? renderBotAvatar(bot.config.avatar, 18) : icon("radar", 14)}
-          <span>${esc(titleLabel)}</span>
-        </div>
-        ${
-          state.center.kind === "bot" && state.selectedSnapshot
-            ? `<button id="btn-clear-snapshot" class="tab-pill">
-                <span>${esc(state.selectedSnapshot.finished_at.slice(11, 16))}</span>
-                ${icon("x", 12)}
-              </button>`
-            : ""
-        }
+  return `
+    <header class="tabbar">
+      <button type="button" class="icon-btn compact-nav" aria-label="${esc(t("显示侧栏", "Show sidebar"))}">${icon("panelRight", 20)}</button>
+      <div class="page-title">
+        ${bot ? renderBotAvatar(bot.config.avatar, 30) : ""}
+        <h1 title="${esc(title)}" tabindex="0">${esc(title)}</h1>
       </div>
-    </div>
-  `;
+      ${bot ? `<div class="bot-actions">
+        <button id="btn-schedule-bot" class="btn btn-ghost" title="${esc(t("定时计划"))} · ${esc(botScheduleLabel(bot.id))}">
+          ${icon("clock", 16)}<span>${esc(botScheduleLabel(bot.id))}</span>
+        </button>
+        ${
+          running
+            ? `<button id="btn-stop-bot" class="btn btn-danger-ghost" ${stopping ? "disabled" : ""} title="${esc(stopping ? t("正在停止…") : t("停止运行"))}">
+                 ${icon("square", 14)}<span>${stopping ? t("正在停止…") : t("停止运行")}</span>
+               </button>`
+            : showToolbarRunBtn
+              ? `<button id="btn-run-bot" class="btn btn-primary" ${!canRun ? "disabled" : ""}
+                   title="${esc(!bot.enabled ? t("已暂停") : !canRun ? t("请先启用数据源", "Enable a source first") : t("立即运行"))}">
+                   ${icon("play", 16)}<span>${t("立即运行")}</span>
+                 </button>`
+              : ""
+        }
+        <button id="btn-more" class="icon-btn" aria-label="${esc(t("更多操作", "More actions"))}" aria-haspopup="menu" title="${esc(t("更多操作", "More actions"))}">•••</button>
+      </div>` : ""}
+    </header>`;
+}
 
-  if (state.loading) {
-    return `<section class="canvas">${tabBar}<div class="canvas-scroll"><div class="empty-state">${t("正在初始化工作台...")}</div></div></section>`;
-  }
-
+function renderContent(): string {
+  const bot = activeBot();
+  if (state.loading) return `<div class="empty-state">${t("正在初始化工作台...")}</div>`;
+  if (state.center.kind === "studio") return renderCenterStudio();
+  if (state.center.kind === "inbox") return renderInbox();
+  if (state.center.kind === "learning") return renderLearningCenter();
   let bodyHtml = "";
   if (state.center.kind === "bot") {
     bodyHtml = bot ? renderBotTimeline(bot) : `<div class="empty-state">${t("点击左上角 + 新建第一个 Bot。")}</div>`;
-  } else if (state.center.kind === "search") {
-    bodyHtml = renderCenterSearch();
-  } else if (state.center.kind === "needs_you") {
-    bodyHtml = renderCenterNeedsYou();
   } else if (state.center.kind === "automations") {
     bodyHtml = renderCenterAutomations();
   } else {
     bodyHtml = renderCenterGlobalSettings();
   }
 
-  return `
-    <section class="canvas">
-      ${tabBar}
-      <div class="canvas-scroll">${bodyHtml}</div>
-      ${renderTerminalDock()}
-    </section>
-  `;
+  return bodyHtml;
 }
 
-function bindEvents(): void {
-  bindRailEvents();
-  bindViewsEvents();
+function bindToolbar(): void {
+  document.querySelector(".compact-nav")?.addEventListener("click", () => setRailOpen(true));
   const bot = activeBot();
-  bindModalEvents(bot);
+  if (!bot) return;
+  document.getElementById("btn-run-bot")?.addEventListener("click", () => void runBot(bot.id));
+  document.getElementById("btn-stop-bot")?.addEventListener("click", () => void stopBot(bot.id));
+  document.getElementById("btn-more")?.addEventListener("click", (ev) => showMore(activeBot() ?? bot, ev.currentTarget as HTMLElement));
+  document.getElementById("btn-schedule-bot")?.addEventListener("click", () => openBotSchedule(activeBot() ?? bot));
+}
 
-  document.querySelectorAll<HTMLElement>("[data-help-toggle]").forEach((el) => {
-    el.addEventListener("click", (ev) => {
-      ev.preventDefault();
-      const id = el.dataset.helpToggle!;
-      if (state.helpOpen.has(id)) state.helpOpen.delete(id);
-      else state.helpOpen.add(id);
-      render();
+function bindContent(content: HTMLElement): void {
+  bindBotLinks(content);
+  bindViewsEvents();
+  document.getElementById("btn-open-reports-2")?.addEventListener("click", openReports);
+  const bot = activeBot();
+  if (bot) {
+    document.getElementById("btn-run-bot-empty")?.addEventListener("click", () => void runBot(bot.id));
+    document.getElementById("btn-open-inspector-empty")?.addEventListener("click", () => editCurrent(activeBot() ?? bot));
+    document.getElementById("hide-details")?.addEventListener("click", () => {
+      document.getElementById("execution-details")!.hidden = true;
     });
-  });
-
-  document.querySelectorAll<HTMLElement>(".rail-bots, .canvas-scroll, .insp-body").forEach((el) => {
-    el.addEventListener("scroll", () => {
-      if (state.contextMenu) {
-        state.contextMenu = null;
-        render();
+    document.getElementById("btn-copy-run-error")?.addEventListener("click", async () => {
+      const curRun = currentRunFor(bot);
+      if (!curRun) return;
+      try {
+        await navigator.clipboard.writeText(extractRunErrorText(curRun).full);
+        notify(t("已复制错误信息", "Error copied"));
+      } catch (err) {
+        notify(`${t("复制失败", "Copy failed")}: ${err}`);
       }
-    }, { passive: true });
-  });
-
-  document.getElementById("btn-clear-snapshot")?.addEventListener("click", () => {
-    state.selectedSnapshot = null;
-    state.expandedFindingId = null;
-    render();
-  });
-
-  if (bot && state.center.kind === "bot") {
-    const openEditor = () => {
-      if (!state.inspectorCollapsed) return;
-      ensureAgentClisLoaded();
-      state.editDraft = initEditDraft(bot);
-      state.cfgNotifyExpanded = null;
-      state.inspectorCollapsed = false;
-      render();
-      void api.getBotMemory(bot.id).then((mem) => {
-        state.botMemoryCache[bot.id] = mem;
-        if (!state.inspectorCollapsed && activeBot()?.id === bot.id) render();
-      }).catch(() => {});
-    };
-
-    document.getElementById("btn-replay-chain")?.addEventListener("click", () => startChainReplay(bot, chainUiContext()));
-    document.getElementById("btn-open-inspector-empty")?.addEventListener("click", openEditor);
-    document.getElementById("btn-explore-run")?.addEventListener("click", () => {
-      const run = currentRunFor(bot);
-      if (run) void openExploreTerminal(bot, run);
     });
-    document.getElementById("btn-stop-progress-bot")?.addEventListener("click", () => void stopBot(bot.id));
-
-    document.getElementById("btn-toggle-work")?.addEventListener("click", () => {
-      state.workExpanded = !state.workExpanded;
-      render();
+    document.getElementById("btn-compare-last-ok")?.addEventListener("click", (ev) => {
+      const btn = ev.currentTarget as HTMLElement;
+      const runId = Number(btn.dataset.compareRun);
+      const baseId = Number(btn.dataset.compareBase);
+      if (Number.isFinite(runId) && Number.isFinite(baseId)) {
+        openCompare(runId, baseId);
+      }
     });
+
     document.querySelectorAll<HTMLElement>("[data-toggle-finding]").forEach((el) => {
       el.addEventListener("click", () => {
         const fid = el.dataset.toggleFinding!;
@@ -170,59 +176,191 @@ function bindEvents(): void {
         render();
       });
     });
-
-    bindInspectorEvents(bot);
   }
 }
+
+let helpListenersBound = false;
+let helpHideTimer: number | null = null;
+let helpPopoverEl: HTMLDivElement | null = null;
+
+function clearHelpHideTimer(): void {
+  if (helpHideTimer !== null) {
+    window.clearTimeout(helpHideTimer);
+    helpHideTimer = null;
+  }
+}
+
+function hideHelpPopover(): void {
+  clearHelpHideTimer();
+  if (helpPopoverEl) helpPopoverEl.hidden = true;
+}
+
+function scheduleHideHelpPopover(): void {
+  clearHelpHideTimer();
+  helpHideTimer = window.setTimeout(() => {
+    if (helpPopoverEl) helpPopoverEl.hidden = true;
+    helpHideTimer = null;
+  }, 120);
+}
+
+function showHelpPopover(trigger: HTMLElement): void {
+  const tpl = trigger.querySelector<HTMLTemplateElement>("template.help-tpl");
+  if (!tpl) return;
+  if (!helpPopoverEl) {
+    helpPopoverEl = document.createElement("div");
+    helpPopoverEl.id = "faro-help-popover";
+    helpPopoverEl.className = "help-popover";
+    helpPopoverEl.setAttribute("role", "tooltip");
+    helpPopoverEl.hidden = true;
+    helpPopoverEl.addEventListener("mouseenter", clearHelpHideTimer);
+    helpPopoverEl.addEventListener("mouseleave", scheduleHideHelpPopover);
+    document.body.appendChild(helpPopoverEl);
+  }
+  clearHelpHideTimer();
+  helpPopoverEl.replaceChildren(tpl.content.cloneNode(true));
+  helpPopoverEl.hidden = false;
+  const rect = trigger.getBoundingClientRect();
+  const popW = helpPopoverEl.offsetWidth;
+  const popH = helpPopoverEl.offsetHeight;
+  const top =
+    rect.top - popH - 8 >= 8
+      ? rect.top - popH - 8
+      : Math.min(window.innerHeight - popH - 8, rect.bottom + 8);
+  const centeredLeft = rect.left + rect.width / 2 - popW / 2;
+  const left = Math.min(Math.max(10, window.innerWidth - popW - 10), Math.max(10, centeredLeft));
+  helpPopoverEl.style.top = `${Math.round(top)}px`;
+  helpPopoverEl.style.left = `${Math.round(left)}px`;
+}
+
+function ensureHelpPopoverListeners(): void {
+  if (helpListenersBound) return;
+  helpListenersBound = true;
+  document.addEventListener("mouseover", (ev) => {
+    const trigger = (ev.target as HTMLElement | null)?.closest<HTMLElement>(".help-toggle");
+    if (trigger) showHelpPopover(trigger);
+  });
+  document.addEventListener("mouseout", (ev) => {
+    const trigger = (ev.target as HTMLElement | null)?.closest<HTMLElement>(".help-toggle");
+    if (!trigger) return;
+    const related = ev.relatedTarget as Node | null;
+    if (related && (trigger.contains(related) || helpPopoverEl?.contains(related))) return;
+    scheduleHideHelpPopover();
+  });
+  document.addEventListener("focusin", (ev) => {
+    const trigger = (ev.target as HTMLElement | null)?.closest<HTMLElement>(".help-toggle");
+    if (trigger) showHelpPopover(trigger);
+  });
+  document.addEventListener("focusout", (ev) => {
+    const trigger = (ev.target as HTMLElement | null)?.closest<HTMLElement>(".help-toggle");
+    if (!trigger) return;
+    const related = ev.relatedTarget as Node | null;
+    if (related && helpPopoverEl?.contains(related)) return;
+    scheduleHideHelpPopover();
+  });
+  window.addEventListener("scroll", hideHelpPopover, true);
+  window.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape") hideHelpPopover();
+  });
+}
+
+// Keep the scroll surface, canvas, terminal and editors mounted across unrelated events.
+let previousPage = "";
+let previousResult = "";
+let previousEditor: string | undefined;
+let previousSheet = "";
+let previousForm = "";
 
 function render(): void {
   ensureGlobalMenuListeners();
+  ensureHelpPopoverListeners();
+  hideHelpPopover();
   applyTheme();
-  const root = document.getElementById("app");
-  if (!root) return;
-  const priorInspector = root.querySelector<HTMLElement>(".inspector");
-  const inspectorScroll = priorInspector?.querySelector(".insp-body")?.scrollTop ?? 0;
-  const advancedOpen = priorInspector?.querySelector<HTMLDetailsElement>(".bot-advanced")?.open ?? false;
-  const history = root.querySelector<HTMLDetailsElement>(".bot-run-history");
-  const railSecondary = root.querySelector<HTMLDetailsElement>(".rail-secondary");
-  const termWasFocused = Boolean(document.activeElement?.closest(".pty-xterm-host"));
-  closeAnySelect();
+  const bot = activeBot();
+  const page = state.loading ? "loading" : bot ? `bot:${bot.id}` : state.center.kind;
+  const result = bot ? state.runningBots.has(bot.id) ? "running" : String(currentRunFor(bot)?.id ?? "") : "";
+  const navigating = page !== previousPage;
+  if (page === "learning") syncLearning(navigating);
+  const studio = page === "studio";
+  const content = document.getElementById("content")!;
+  const focusedTerminal = !!document.activeElement?.closest(".pty-xterm-host");
+  if (navigating) setRailOpen(false);
+  const rail = document.querySelector(".rail-bots");
+  const scroll = rail?.scrollTop ?? 0;
+  if (updateRegion("sidebar", renderLeftRail())) {
+    bindRailEvents();
+    document.querySelector(".rail-bots")!.scrollTop = scroll;
+  }
+  if (updateRegion("toolbar", renderToolbar(), navigating)) bindToolbar();
 
-  root.innerHTML = `
-    <div class="ide-shell">
-      ${renderLeftRail()}
-      ${renderCenterPane()}
-      ${renderRightInspector()}
-    </div>
-    ${renderCreateBotModal()}
-    ${renderScheduleModal()}
-    ${renderIngestModal()}
-    ${renderConfirmDialog()}
-    ${renderContextMenu()}
-  `;
+  content.className = studio ? "canvas-studio-host" : "canvas-scroll";
+  if ((!studio || navigating) && updateRegion("content", renderContent(), navigating)) {
+    if (previousPage === "studio") unmountStudio();
+    if (studio) mountStudio();
+    else {
+      bindContent(content);
+      if (state.center.kind === "learning") bindLearningCenter();
+    }
+    if (navigating || previousResult !== result) {
+      content.scrollTop = 0;
+      animateIn(content, "page");
+    }
+  } else if (studio) studioSyncState();
 
-  clampContextMenu();
-  enhanceSelectsIn(root);
-  if (state.terminalDock) {
+  const editor = state.inspectorCollapsed ? undefined : bot?.id;
+  const inspectorScroll = document.querySelector(".insp-body")?.scrollTop ?? 0;
+  const advancedOpen = document.querySelector<HTMLDetailsElement>(".bot-advanced")?.open;
+  if (updateRegion("editor", renderRightInspector())) {
+    if (editor && bot) {
+      bindInspectorEvents(bot);
+      if (previousEditor === editor) {
+        document.querySelector(".insp-body")?.scrollTo(0, inspectorScroll);
+        if (advancedOpen) document.querySelector<HTMLDetailsElement>(".bot-advanced")!.open = true;
+      } else animateIn(document.querySelector(".inspector"), "drawer");
+    }
+  }
+  if(updateRegion("composer", composer()))bindComposer();
+  if (updateRegion("dock", renderTerminalDock()) && state.terminalDock) {
+    bindTerminalEvents();
     const mountEl = document.getElementById("terminal-mount");
-    if (mountEl) attachTerminal(mountEl, state.theme, termWasFocused);
+    if (mountEl) attachTerminal(mountEl, state.theme, focusedTerminal);
   }
-  const inspector = root.querySelector<HTMLElement>(".inspector");
-  if (inspector && inspector.dataset.inspectorBot === priorInspector?.dataset.inspectorBot) {
-    inspector.querySelector(".insp-body")?.scrollTo(0, inspectorScroll);
-    const advanced = inspector.querySelector<HTMLDetailsElement>(".bot-advanced");
-    if (advanced) advanced.open = advancedOpen;
+  const sheet = state.createDraft ? "create" : state.scheduleModal ? "schedule"
+    : state.confirmDialog ? "confirm" : "";
+  const draft = state.createDraft;
+  const formState = draft ? JSON.stringify([draft.editing,draft.mode, draft.daily, draft.customSchedule, draft.pending, draft.error]) : "";
+  if ((!draft || formState !== previousForm) &&
+      updateRegion("sheets", renderCreateBotModal() + renderScheduleModal() + renderConfirmDialog())) {
+    bindModalEvents();
+    bindScheduleEvents();
+    syncSheet(previousSheet, sheet);
   }
-  const nextSecondary = root.querySelector<HTMLDetailsElement>(".rail-secondary");
-  if (nextSecondary && railSecondary?.open) nextSecondary.open = true;
-  const nextHistory = root.querySelector<HTMLDetailsElement>(".bot-run-history");
-  if (history && nextHistory && history.dataset.botId === nextHistory.dataset.botId) {
-    nextHistory.open = history.open;
+  if (updateRegion("menu", renderContextMenu())) {
+    bindMenuEvents();
+    clampContextMenu();
   }
-  bindEvents();
+  desktopSync();
+  previousPage = page;
+  previousResult = result;
+  previousEditor = editor;
+  previousSheet = sheet;
+  previousForm = formState;
 }
 
+setupNavigation();
+setupResults();
+setupDesktop();
+setupModelPickers();
+setupConnectionTest();
 registerRender(render);
+
+window.setInterval(() => {
+  const el = document.getElementById("bot-run-elapsed");
+  if (!el) return;
+  const startedAt = Number(el.dataset.startedAt);
+  if (Number.isFinite(startedAt) && startedAt > 0) {
+    el.textContent = formatElapsedSeconds(startedAt);
+  }
+}, 1000);
 
 window.addEventListener("error", (ev) => notify(`界面错误: ${ev.message || "未知错误"}`));
 window.addEventListener("unhandledrejection", (ev) => notify(`异步错误: ${ev.reason ?? "未知错误"}`));
@@ -231,10 +369,6 @@ async function init(): Promise<void> {
   render();
   try {
     await refreshWorkspace();
-    const initialBot = activeBot();
-    if (initialBot) {
-      state.botRunsCache[initialBot.id] = await api.getBotRuns(initialBot.id, 15);
-    }
     state.loading = false;
     render();
 
@@ -243,32 +377,50 @@ async function init(): Promise<void> {
       if (b) void runBot(b.id);
     });
     await api.onBotRunProgress((ev) => {
+      if (ev.phase === "prepare" && !state.runningBots.has(ev.bot_id)) {
+        markBotRunning(ev.bot_id);
+        render();
+      } else if (ev.phase === "finished" && state.runningBots.has(ev.bot_id)) {
+        markBotStopped(ev.bot_id);
+        render();
+      }
+      studioPushProgress(ev);
       const next = [...(state.runLogs[ev.bot_id] ?? []), ev].slice(-100);
       state.runLogs[ev.bot_id] = next;
       if (state.center.kind === "bot" && activeBot()?.id === ev.bot_id) {
         const logEl = document.getElementById("bot-run-log");
         if (logEl) {
-          logEl.innerHTML = renderRunLogRows(next);
-          logEl.scrollTop = logEl.scrollHeight;
+          const atEnd = logEl.scrollHeight - logEl.clientHeight - logEl.scrollTop < 24;
+          logEl.querySelector(".bot-run-log-empty")?.remove();
+          logEl.insertAdjacentHTML("beforeend", renderRunLogRows([ev]));
+          while (logEl.childElementCount > 100) logEl.firstElementChild?.remove();
+          if (atEnd) logEl.scrollTop = logEl.scrollHeight;
           const capEl = document.getElementById("bot-run-caption");
           if (capEl) capEl.textContent = ev.message;
           const stepIdx = progressStepIndex(next);
+          const phaseEl = document.getElementById("bot-run-phase");
+          if (phaseEl) phaseEl.textContent = progressPhaseLabel(stepIdx);
+          const countEl = document.getElementById("bot-run-log-count");
+          if (countEl) countEl.textContent = String(next.length);
+          const elapsedEl = document.getElementById("bot-run-elapsed");
+          if (elapsedEl) elapsedEl.textContent = formatElapsedSeconds(state.runningStartedAt[ev.bot_id]);
           document.querySelectorAll<HTMLElement>(".bot-run-progress-steps span").forEach((el, idx) => {
             el.classList.toggle("active", idx <= stepIdx);
           });
-        } else {
+        } else if (!state.selectedSnapshot) {
           render();
         }
       }
     });
     await api.onBotChainEvent(async (ev: ChainEvent) => {
+      studioPushChain(ev);
       const edgeKey = `${ev.from_bot_id}->${ev.to_bot_id}`;
       const ts = Date.now();
       if (ev.kind === "handoff_start") {
         state.activeRelays[edgeKey] = { fromBotId: ev.from_bot_id, toBotId: ev.to_bot_id, phase: "relaying", reason: ev.reason, itemCount: ev.item_count, ts };
         state.nodePulse[ev.from_bot_id] = { phase: "sending", ts };
         state.nodePulse[ev.to_bot_id] = { phase: "receiving", ts };
-        state.runningBots.add(ev.to_bot_id);
+        markBotRunning(ev.to_bot_id, ts);
         state.runLogs[ev.to_bot_id] = [];
         notify(`⚡ 「${ev.from_bot_name}」→「${ev.to_bot_name}」：${ev.reason}`);
         render();
@@ -290,15 +442,13 @@ async function init(): Promise<void> {
           }
         }, 3500);
       } else if (ev.kind === "bot_started") {
-        state.runningBots.add(ev.to_bot_id);
+        markBotRunning(ev.to_bot_id, ts);
         render();
       } else if (ev.kind === "bot_finished") {
-        state.runningBots.delete(ev.to_bot_id);
-        state.stoppingBots.delete(ev.to_bot_id);
+        markBotStopped(ev.to_bot_id);
         state.activeRelays[edgeKey] = { fromBotId: ev.from_bot_id, toBotId: ev.to_bot_id, phase: "done", reason: ev.reason, itemCount: ev.item_count, ts };
         state.nodePulse[ev.to_bot_id] = { phase: "done", ts };
         await refreshWorkspace();
-        if (ev.to_bot_id) state.botRunsCache[ev.to_bot_id] = await api.getBotRuns(ev.to_bot_id, 25);
         render();
         window.setTimeout(() => {
           if (state.activeRelays[edgeKey]?.ts === ts) delete state.activeRelays[edgeKey];
@@ -307,21 +457,11 @@ async function init(): Promise<void> {
         }, 4200);
       } else if (ev.kind === "chain_completed") {
         await refreshWorkspace();
-        const cur = activeBot();
-        if (cur) state.botRunsCache[cur.id] = await api.getBotRuns(cur.id, 25);
         render();
       }
     });
     await api.onSchedulerEvent(async (event) => {
-      if (event.health_findings) {
-        state.healthFindings = event.health_findings;
-        render();
-        return;
-      }
-      state.botRunsCache = {};
       await refreshWorkspace();
-      const b = activeBot();
-      if (b) state.botRunsCache[b.id] = await api.getBotRuns(b.id, 15);
       if (event.error) notify(`定时计划执行失败：${event.error}`);
       else if (event.status === "failed") notify("定时计划失败，请查看计划状态");
       else if (event.status === "partial") notify("定时计划部分完成，请查看运行记录");

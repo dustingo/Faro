@@ -58,6 +58,7 @@ pub async fn observe(
     std::fs::create_dir_all(&run_dir)?;
 
     let ctx = AdapterCtx {
+        execution: &bot.config.execution,
         bot_id: &bot.id,
         tool_ids: &bot.config.tool_ids,
         run_dir: &run_dir,
@@ -85,10 +86,7 @@ pub async fn observe(
             db.source_next_attempt(&bot.id, &source.id)?
         } {
             if next.as_str() > observed_at.as_str() {
-                errors.push((
-                    source.id.clone(),
-                    format!("退避中，下次尝试 {}", next),
-                ));
+                errors.push((source.id.clone(), format!("退避中，下次尝试 {}", next)));
                 continue;
             }
         }
@@ -109,7 +107,7 @@ pub async fn observe(
             (!source.target.is_empty()).then(|| source.target.clone()),
         );
 
-        match adapter.fetch(&ctx, source).await {
+        match crate::execution::fetch(adapter.as_ref(), &ctx, source, opts.dry_run).await {
             Ok(raws) if opts.dry_run => {
                 emit_progress(
                     &opts.progress,
@@ -132,8 +130,13 @@ pub async fn observe(
             }
             Ok(raws) => {
                 let count = raws.len();
-                let saved =
-                    db.save_observations(&bot.id, &source.id, &source.adapter, &raws, &observed_at)?;
+                let saved = db.save_observations(
+                    &bot.id,
+                    &source.id,
+                    &source.adapter,
+                    &raws,
+                    &observed_at,
+                )?;
                 all.extend(saved);
                 db.mark_source_ok(&bot.id, &source.id, &observed_at)?;
                 emit_progress(
@@ -173,10 +176,7 @@ pub async fn observe(
                     now,
                     source.every_seconds,
                 )?;
-                errors.push((
-                    source.id.clone(),
-                    format!("{e}（退避 {}s）", delay),
-                ));
+                errors.push((source.id.clone(), format!("{e}（退避 {}s）", delay)));
             }
         }
     }
@@ -198,59 +198,21 @@ fn metric_of(obs: &Observation, metric: &str) -> Option<f64> {
     })
 }
 
-fn aggregate(values: &[f64], how: &str) -> Option<f64> {
-    if values.is_empty() {
-        return None;
-    }
-    let mut v = values.to_vec();
-    match how {
-        "avg" => Some(v.iter().sum::<f64>() / v.len() as f64),
-        "max" => v.iter().cloned().fold(f64::NEG_INFINITY, f64::max).into(),
-        "sum" => Some(v.iter().sum()),
-        "p95" => {
-            v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-            let idx = (((v.len() as f64) * 0.95).ceil() as usize).saturating_sub(1);
-            Some(v[idx.min(v.len() - 1)])
-        }
-        // "last"
-        _ => Some(*v.last().unwrap()),
-    }
-}
-
-/// Baseline comparison turns the predicate into a **relative** test.
-///
-/// With `baseline = "previous_run"` and `value = 0.2`, the rule reads
-/// "this metric rose more than 20% versus the previous run". That is the
-/// question people actually ask; an absolute threshold can't express it.
-fn relative_delta(actual: f64, baseline: f64) -> Option<f64> {
-    if baseline.abs() < f64::EPSILON {
-        // Going from 0 to non-zero is an infinite increase; report a large but
-        // finite number so comparisons stay well-defined.
-        return Some(if actual.abs() < f64::EPSILON { 0.0 } else { 1.0 });
-    }
-    Some((actual - baseline) / baseline.abs())
-}
-
 /// Evaluate one predicate for one subject.
 ///
 /// `prior` is the previous observation of the same subject, used by the
-/// structural operators (`is_new`, `changed`) and by `previous_run` baselines.
-/// Passing it in rather than looking it up keeps this function pure.
-///
-/// `baseline_value` is the aggregate from the baseline window (already resolved
-/// by the caller), used when `judge_spec.baseline != "none"`.
+/// structural operators (`is_new`, `changed`).
 fn evaluate(
     pred: &Predicate,
     current: &Observation,
     prior: Option<&Observation>,
-    judge_spec: &JudgeSpec,
     siblings: &[&Observation],
-    baseline_value: Option<f64>,
 ) -> Option<Finding> {
     let triggered = match pred.op {
         CompareOp::IsNew => prior.is_none(),
-        CompareOp::Changed => prior.map(|p| p.fingerprint != current.fingerprint).unwrap_or(false),
-        // "missing" is resolved by the heartbeat path, not per-observation.
+        CompareOp::Changed => prior
+            .map(|p| p.fingerprint != current.fingerprint)
+            .unwrap_or(false),
         CompareOp::Missing => false,
         _ => {
             let values: Vec<f64> = siblings
@@ -269,30 +231,10 @@ fn evaluate(
                     return None; // not enough evidence yet
                 }
                 let tail = &values[values.len() - n..];
-                let all_match = tail.iter().all(|v| match (judge_spec.baseline.as_str(), baseline_value) {
-                    ("none", _) => pred.op.apply(*v, pred.value),
-                    (_, None) => false,
-                    (_, Some(base)) => relative_delta(*v, base)
-                        .map(|d| pred.op.apply(d, pred.value))
-                        .unwrap_or(false),
-                });
-                if !all_match {
-                    return None;
-                }
-                // fall through to build the finding from the last value
-            }
-
-            let actual = aggregate(&values, &judge_spec.aggregation)?;
-            match (judge_spec.baseline.as_str(), baseline_value) {
-                ("none", _) => pred.op.apply(actual, pred.value),
-                // A baseline was requested but does not exist yet (first run,
-                // or the window is empty). Comparing a raw value against a
-                // ratio would be meaningless, so stay silent instead of
-                // inventing a verdict.
-                (_, None) => false,
-                (_, Some(base)) => relative_delta(actual, base)
-                    .map(|d| pred.op.apply(d, pred.value))
-                    .unwrap_or(false),
+                tail.iter().all(|v| pred.op.apply(*v, pred.value))
+            } else {
+                let actual = *values.last()?;
+                pred.op.apply(actual, pred.value)
             }
         }
     };
@@ -332,8 +274,6 @@ fn evaluate(
             "metric": pred.metric,
             "threshold": pred.value,
             "observed": observed_value,
-            "baseline": judge_spec.baseline,
-            "baseline_value": baseline_value,
             "require_windows": n_of(pred),
             "adapter": current.adapter,
             "source_id": current.source_id,
@@ -386,20 +326,15 @@ fn default_failed_rule() -> Predicate {
 }
 
 /// Judge a set of observations. Pure: no I/O, no clock, no randomness.
-///
-/// `baseline_lookup` resolves the comparison value for `baseline != "none"`;
-/// it returns the aggregate from the baseline window for that subject.
 pub fn judge(
     observations: &[Observation],
     judge_spec: &JudgeSpec,
     prior_lookup: &dyn Fn(&str) -> Option<Observation>,
-    baseline_lookup: &dyn Fn(&str) -> Option<f64>,
 ) -> Vec<Finding> {
     judge_with_history(
         observations,
         judge_spec,
         &|current, _| prior_lookup(&current.subject).into_iter().collect(),
-        &|current, _, _| baseline_lookup(&current.subject),
         false,
     )
 }
@@ -408,13 +343,15 @@ fn judge_with_history(
     observations: &[Observation],
     judge_spec: &JudgeSpec,
     history_lookup: &dyn Fn(&Observation, usize) -> Vec<Observation>,
-    baseline_lookup: &dyn Fn(&Observation, &Predicate, Option<&Observation>) -> Option<f64>,
     use_history_for_windows: bool,
 ) -> Vec<Finding> {
-    // Group by subject so aggregation windows work per-entity.
+    // Group by subject so window checks work per-entity.
     let mut by_subject: Vec<(&str, Vec<&Observation>)> = Vec::new();
     for obs in observations {
-        match by_subject.iter_mut().find(|(s, _)| *s == obs.subject.as_str()) {
+        match by_subject
+            .iter_mut()
+            .find(|(s, _)| *s == obs.subject.as_str())
+        {
             Some((_, list)) => list.push(obs),
             None => by_subject.push((obs.subject.as_str(), vec![obs])),
         }
@@ -426,14 +363,17 @@ fn judge_with_history(
         judge_spec.predicates.clone()
     };
 
-    let use_baseline = judge_spec.baseline != "none" && !judge_spec.baseline.trim().is_empty();
-
     let mut findings = Vec::new();
     for (_subject, group) in by_subject {
         let current = *group.last().expect("group is non-empty");
-        let history_len = predicates.iter().map(|p| n_of(p) as usize - 1).max().unwrap_or(0);
-        let needs_prior = judge_spec.baseline == "previous_run"
-            || predicates.iter().any(|p| matches!(p.op, CompareOp::IsNew | CompareOp::Changed));
+        let history_len = predicates
+            .iter()
+            .map(|p| n_of(p) as usize - 1)
+            .max()
+            .unwrap_or(0);
+        let needs_prior = predicates
+            .iter()
+            .any(|p| matches!(p.op, CompareOp::IsNew | CompareOp::Changed));
         let history = if needs_prior || (use_history_for_windows && history_len > 0) {
             history_lookup(group[0], history_len.max(1))
         } else {
@@ -442,26 +382,17 @@ fn judge_with_history(
         let prior = history.last();
 
         for pred in &predicates {
-            let baseline_value = if use_baseline {
-                baseline_lookup(current, pred, prior)
-            } else {
-                None
-            };
             let window = if use_history_for_windows && n_of(pred) > 1 {
                 let missing = (n_of(pred) as usize).saturating_sub(group.len());
-                history.iter().skip(history.len().saturating_sub(missing))
-                    .chain(group.iter().copied()).collect()
+                history
+                    .iter()
+                    .skip(history.len().saturating_sub(missing))
+                    .chain(group.iter().copied())
+                    .collect()
             } else {
                 group.clone()
             };
-            if let Some(mut f) = evaluate(
-                pred,
-                current,
-                prior,
-                judge_spec,
-                &window,
-                baseline_value,
-            ) {
+            if let Some(mut f) = evaluate(pred, current, prior, &window) {
                 f.summary = describe(current, pred);
                 findings.push(f);
             }
@@ -482,100 +413,6 @@ fn describe(obs: &Observation, pred: &Predicate) -> String {
         ),
         None => format!("{} 触发 {} {}", pred.metric, pred.op_str(), pred.value),
     }
-}
-
-/// Build an escalator when this Bot is actually allowed to escalate.
-///
-/// Returns `None` when escalation is impossible (no key / disabled), so a run
-/// degrades to rule-only instead of erroring.
-fn escalator_for(
-    db: &Database,
-    bot: &BotRecord,
-) -> Result<Option<Box<dyn crate::escalation::Escalator>>> {
-    let settings = effective_settings_for_bot(&db.get_settings()?, bot);
-    let runtime = bot.config.agent_runtime.clone();
-    if runtime.is_none() && (!settings.llm_enabled || settings.llm_api_key.trim().is_empty()) {
-        return Ok(None);
-    }
-    Ok(Some(Box::new(crate::escalation::LlmEscalator {
-        base_url: settings.llm_base_url.clone(),
-        api_key: settings.llm_api_key.clone(),
-        model: settings.llm_model.clone(),
-        timeout_seconds: settings.llm_timeout_seconds.max(10),
-        runtime,
-    })))
-}
-
-// ============================================================================
-// Heartbeat — a Bot that stopped running is itself an incident
-// ============================================================================
-
-/// Emit a Health finding for every Bot that has missed its expected cadence.
-///
-/// Nothing else in the system will notice a dead schedule: the scheduler simply
-/// does not fire, and silence is indistinguishable from "nothing to report".
-pub fn check_heartbeats(db: &Database, now_iso: &str) -> Result<Vec<Finding>> {
-    let now = chrono::DateTime::parse_from_rfc3339(now_iso)?;
-    let previous = db.active_heartbeats()?;
-    let mut out = Vec::new();
-
-    for bot in db.list_bots()? {
-        let spec = bot.effective_spec();
-        if !bot.enabled || spec.health.expected_every_seconds == 0 {
-            continue;
-        }
-        let last = bot.last_run_at.as_deref().unwrap_or(&bot.created_at);
-        let Ok(last_dt) = chrono::DateTime::parse_from_rfc3339(last) else {
-            continue;
-        };
-        let overdue =
-            (now - last_dt).num_seconds() - (spec.health.expected_every_seconds as i64);
-        if overdue <= spec.health.grace_seconds as i64 {
-            continue;
-        }
-
-        let subject = format!("heartbeat:{}", bot.id);
-        out.push(Finding {
-            id: sha256_hex(&subject)[..32].to_string(),
-            bot_id: bot.id.clone(),
-            kind: "health".to_string(),
-            subject: subject.clone(),
-            severity: Severity::High,
-            title: "Bot 未按预期运行".to_string(),
-            summary: format!(
-                "{} {}，已超过期望间隔 {} 秒（宽限 {} 秒）",
-                if bot.last_run_at.is_some() { "上次运行" } else { "从未运行，创建于" },
-                last, spec.health.expected_every_seconds, spec.health.grace_seconds
-            ),
-            url: None,
-            attributes: json!({
-                "expected_every_seconds": spec.health.expected_every_seconds,
-                "grace_seconds": spec.health.grace_seconds,
-                "last_run_at": last,
-            }),
-            confidence: 1.0,
-            provenance: Provenance::Rule,
-            state: "new".to_string(),
-            fingerprint: sha256_hex(&format!("{last}|{subject}|{}|{}",
-                spec.health.expected_every_seconds, spec.health.grace_seconds)),
-            first_seen_at: now_iso.to_string(),
-            last_seen_at: now_iso.to_string(),
-        });
-    }
-
-    let changed: Vec<_> = out.iter().filter(|finding| {
-        !previous.iter().any(|old| old.id == finding.id && old.fingerprint == finding.fingerprint)
-    }).cloned().collect();
-    db.upsert_findings(&changed)?;
-    for finding in &changed {
-        db.set_finding_state(&finding.id, "new")?;
-    }
-    for old in previous {
-        if !out.iter().any(|finding| finding.id == old.id) {
-            db.set_finding_state(&old.id, "resolved")?;
-        }
-    }
-    Ok(out)
 }
 
 // ============================================================================
@@ -607,15 +444,25 @@ pub async fn notify(
         channels: settings.notify_channels.clone(),
         ..RouteSpec::default()
     }];
-    let routes = if spec.routes.is_empty() { &fallback[..] } else { &spec.routes };
+    let routes = if spec.routes.is_empty() {
+        &fallback[..]
+    } else {
+        &spec.routes
+    };
 
     let mut by_channel = std::collections::BTreeMap::<String, Vec<&RouteSpec>>::new();
     for route in routes {
-        for channel in &route.channels {
-            let channel = channel.trim().to_ascii_lowercase();
-            if !channel.is_empty() {
-                by_channel.entry(channel).or_default().push(route);
+        for raw_ch in &route.channels {
+            let trimmed = raw_ch.trim();
+            if trimmed.is_empty() {
+                continue;
             }
+            let lower = trimmed.to_ascii_lowercase();
+            let channel = match lower.as_str() {
+                "file" | "feishu" | "dingtalk" | "wecom" | "generic" => lower,
+                _ => trimmed.to_string(),
+            };
+            by_channel.entry(channel).or_default().push(route);
         }
     }
 
@@ -647,10 +494,13 @@ pub async fn notify(
             continue;
         }
 
-        deliverable.sort_by(|a, b| b.severity.cmp(&a.severity));
+        deliverable.sort_by_key(|finding| std::cmp::Reverse(finding.severity));
         let mut md = format!("# {} ({digest_date})\n\n", bot.name);
         for finding in &deliverable {
-            md.push_str(&format!("## [{}] {}\n\n{}\n\n", finding.severity, finding.title, finding.summary));
+            md.push_str(&format!(
+                "## [{}] {}\n\n{}\n\n",
+                finding.severity, finding.title, finding.summary
+            ));
             if let Some(url) = &finding.url {
                 md.push_str(&format!("[查看原文]({url})\n\n"));
             }
@@ -694,7 +544,11 @@ pub async fn notify(
 /// `sources[].adapter = "bot-findings"` plus `params.trigger_on_findings = true`.
 /// Nothing is pushed from A to B at runtime — A stays unaware, which is what
 /// keeps the graph acyclic and replayable.
-pub fn downstream_of(db: &Database, upstream_bot: &str, findings: &[Finding]) -> Result<Vec<String>> {
+pub fn downstream_of(
+    db: &Database,
+    upstream_bot: &str,
+    findings: &[Finding],
+) -> Result<Vec<String>> {
     if findings.is_empty() {
         return Ok(Vec::new());
     }
@@ -734,9 +588,7 @@ pub fn downstream_of(db: &Database, upstream_bot: &str, findings: &[Finding]) ->
                     .and_then(|v| v.as_str())
                     .unwrap_or("high"),
             );
-            if findings.iter().any(|f| f.severity >= min_sev)
-                && !out.contains(&bot.id)
-            {
+            if findings.iter().any(|f| f.severity >= min_sev) && !out.contains(&bot.id) {
                 out.push(bot.id.clone());
             }
         }
@@ -783,61 +635,18 @@ pub async fn run(
     let history_lookup = |first: &Observation, limit: usize| {
         db.observations_before(first, limit).unwrap_or_default()
     };
-    let baseline_lookup = |current: &Observation, predicate: &Predicate, prior: Option<&Observation>| {
-        match spec.judge.baseline.as_str() {
-            "same_time_last_week" => db.aggregate_metric(
-                &bot.id,
-                &current.subject,
-                &predicate.metric,
-                &format_beijing_sec(now - Duration::days(8)),
-                &format_beijing_sec(now - Duration::days(7)),
-            ).ok().flatten(),
-            "previous_run" => prior.and_then(|obs| metric_of(obs, &predicate.metric)),
-            _ => None,
-        }
-    };
-    let mut findings = judge_with_history(
-        &observations, &spec.judge, &history_lookup, &baseline_lookup, true,
-    );
+    let findings = judge_with_history(&observations, &spec.judge, &history_lookup, true);
 
     let source_count = spec.sources.iter().filter(|source| source.enabled).count();
-
-    // --- 2b. escalation: only the items no rule could decide
-    if !opts.dry_run && spec.judge.escalate_below > 0.0 {
-        let pending = crate::escalation::undecided(&observations, &findings);
-        if !pending.is_empty() {
-            if let Some(esc) = escalator_for(db, bot)? {
-                match crate::escalation::escalate(
-                    db,
-                    &bot.id,
-                    &pending,
-                    esc.as_ref(),
-                    &started_at,
-                )
-                .await
-                {
-                    Ok(mut extra) => findings.append(&mut extra),
-                    Err(e) => {
-                        // Escalation failing must not lose the rule findings,
-                        // but it must be visible.
-                        source_errors.push((
-                            "_escalation".to_string(),
-                            format!("升级裁决失败: {e}"),
-                        ));
-                    }
-                }
-            }
-        }
-    }
 
     if !opts.dry_run {
         db.upsert_findings(&findings)?;
     }
 
     // Check agent delta / next_memory if an agent_text observation ran.
-    let agent_obs = observations
-        .iter()
-        .find(|o| o.kind == "agent_text" && o.payload.get("failed").and_then(|v| v.as_f64()) != Some(1.0));
+    let agent_obs = observations.iter().find(|o| {
+        o.kind == "agent_text" && o.payload.get("failed").and_then(|v| v.as_f64()) != Some(1.0)
+    });
     let agent_delta = agent_obs
         .and_then(|o| o.payload.get("delta").and_then(|v| v.as_str()))
         .map(str::to_string);
@@ -877,18 +686,35 @@ pub async fn run(
         if !tracks_execution {
             continue;
         }
-        if let Some(failed) = observations.iter().find(|obs| {
-            obs.source_id == source.id && obs.payload["failed"].as_f64() == Some(1.0)
-        }) {
+        if let Some(failed) = observations
+            .iter()
+            .find(|obs| obs.source_id == source.id && obs.payload["failed"].as_f64() == Some(1.0))
+        {
             source_errors.push((
                 source.id.clone(),
-                failed.payload["error"].as_str().unwrap_or("任务执行失败").to_owned(),
+                failed.payload["error"]
+                    .as_str()
+                    .unwrap_or("任务执行失败")
+                    .to_owned(),
             ));
         }
     }
-    let all_failed = spec.sources.iter().filter(|source| source.enabled).all(|source| {
-        source_errors.iter().any(|(id, _)| id == &source.id)
-    });
+    let all_failed = spec
+        .sources
+        .iter()
+        .filter(|source| source.enabled)
+        .all(|source| source_errors.iter().any(|(id, _)| id == &source.id));
+    let exported = if !opts.dry_run && !bot.config.execution.output_dir.is_empty() {
+        match bot.config.execution.export(&observations, &source_errors) {
+            Ok(path) => Some(path.display().to_string()),
+            Err(e) => {
+                source_errors.push(("输出目录".into(), e.to_string()));
+                None
+            }
+        }
+    } else {
+        None
+    };
     let status = if all_failed {
         "failed"
     } else if !source_errors.is_empty() {
@@ -897,8 +723,11 @@ pub async fn run(
         "ok"
     };
     let err_msg = (!source_errors.is_empty()).then(|| {
-        source_errors.iter().map(|(id, error)| format!("{id}: {error}"))
-            .collect::<Vec<_>>().join("; ")
+        source_errors
+            .iter()
+            .map(|(id, error)| format!("{id}: {error}"))
+            .collect::<Vec<_>>()
+            .join("; ")
     });
 
     let finished_at = format_beijing_sec(beijing_now());
@@ -932,6 +761,8 @@ pub async fn run(
         item_count: findings.len(),
         markdown: md,
         payload: json!({
+            "task_version": crate::learning::task_version(bot),
+            "exported": exported,
             "observation_count": observations.len(),
             "observations": observations,
             "findings": findings,
@@ -986,7 +817,6 @@ pub async fn run(
             }
         }
         let _ = db.prune_observations(&format_beijing_sec(now - Duration::days(8)));
-        let _ = db.promote_ready_escalations(3, 7, &finished_at);
     }
 
     Ok(BotRunRecord {
@@ -1004,7 +834,6 @@ pub async fn run(
         secondary_count: findings.len().saturating_sub(high_count),
         all_sources_failed: all_failed,
         output,
-        digest: None,
         deliveries,
         error: err_msg,
         parent_run_id: None,
