@@ -1,22 +1,18 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
 use std::path::Path;
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use serde::Serialize;
-use tauri::{AppHandle, Emitter};
+use tauri::ipc::{Channel, Response};
 
-#[derive(Clone, Serialize)]
-pub struct PtyOutputEvent {
-    pub session_id: String,
-    pub data: String,
-}
-
-#[derive(Clone, Serialize)]
-pub struct PtyExitEvent {
-    pub session_id: String,
-}
+// The frontend acknowledges every chunk it has parsed. One receipt releases a
+// window of BATCH chunks, so unparsed output stays bounded to 2 * BATCH * CHUNK
+// (128 KiB) even while the webview is suspended.
+const BATCH: usize = 4;
+const CHUNK: usize = 16 * 1024;
 
 #[derive(Serialize)]
 pub struct PtySpawnPayload {
@@ -28,56 +24,50 @@ pub struct PtySpawnPayload {
 }
 
 struct PtySession {
+    parsed: SyncSender<()>,
     master: Box<dyn MasterPty + Send>,
-    writer: Box<dyn Write + Send>,
+    writer: Arc<Mutex<Box<dyn Write + Send>>>,
     child: Box<dyn Child + Send + Sync>,
     bot_id: String,
     run_id: i64,
     _explore_dir: Option<tempfile::TempDir>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct PtyManager {
     sessions: Arc<Mutex<HashMap<String, PtySession>>>,
 }
 
-/// Decode arbitrary byte chunks from a PTY stream without splitting multi-byte UTF-8 characters.
-pub fn decode_utf8_chunk(pending: &mut Vec<u8>, chunk: &[u8]) -> String {
-    pending.extend_from_slice(chunk);
-    let mut out = String::new();
+fn pump_output(mut reader: impl Read, parsed: Receiver<()>, mut send: impl FnMut(Vec<u8>) -> bool) {
+    let mut buf = [0; CHUNK];
+    let mut in_flight = 0;
     loop {
-        match std::str::from_utf8(pending) {
-            Ok(valid) => {
-                out.push_str(valid);
-                pending.clear();
-                break;
+        if in_flight == 2 * BATCH {
+            // Closing the session drops its sender and releases a blocked reader.
+            if parsed.recv().is_err() {
+                return;
             }
-            Err(err) => {
-                let valid_len = err.valid_up_to();
-                if valid_len > 0 {
-                    if let Ok(valid) = std::str::from_utf8(&pending[..valid_len]) {
-                        out.push_str(valid);
-                    }
-                    pending.drain(..valid_len);
+            in_flight -= BATCH;
+        }
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if !send(buf[..n].to_vec()) {
+                    return;
                 }
-                match err.error_len() {
-                    Some(invalid_len) => {
-                        out.push('\u{FFFD}');
-                        pending.drain(..invalid_len);
-                    }
-                    None => break,
-                }
+                in_flight += 1;
             }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
         }
     }
-    out
 }
 
 impl PtyManager {
     #[allow(clippy::too_many_arguments)]
     pub fn spawn(
         &self,
-        app: AppHandle,
+        output: Channel<Response>,
         session_id: String,
         bot_id: String,
         run_id: i64,
@@ -120,7 +110,8 @@ impl PtyManager {
         );
         cmd.env_remove("CLAUDECODE");
 
-        let mut reader = pair.master.try_clone_reader()?;
+        let (parsed, receipts) = mpsc::sync_channel(2);
+        let reader = pair.master.try_clone_reader()?;
         let writer = pair.master.take_writer()?;
         let child = pair.slave.spawn_command(cmd)?;
         // Drop slave right after spawn so master sees EOF as soon as the child exits.
@@ -134,8 +125,9 @@ impl PtyManager {
             guard.insert(
                 session_id.clone(),
                 PtySession {
+                    parsed,
                     master: pair.master,
-                    writer,
+                    writer: Arc::new(Mutex::new(writer)),
                     child,
                     bot_id,
                     run_id,
@@ -147,49 +139,29 @@ impl PtyManager {
         let sessions_ref = Arc::clone(&self.sessions);
         let sid_thread = session_id.clone();
         std::thread::spawn(move || {
-            let mut buf = [0u8; 4096];
-            let mut pending = Vec::new();
-            loop {
-                match reader.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        let data = decode_utf8_chunk(&mut pending, &buf[..n]);
-                        if !data.is_empty() {
-                            let _ = app.emit(
-                                "pty-output",
-                                PtyOutputEvent {
-                                    session_id: sid_thread.clone(),
-                                    data,
-                                },
-                            );
-                        }
-                    }
-                    Err(_) => break,
+            let mut detached = false;
+            pump_output(reader, receipts, |bytes| {
+                if output.send(Response::new(bytes)).is_ok() {
+                    true
+                } else {
+                    detached = true;
+                    false
                 }
-            }
-            if !pending.is_empty() {
-                let tail = String::from_utf8_lossy(&pending).into_owned();
-                let _ = app.emit(
-                    "pty-output",
-                    PtyOutputEvent {
-                        session_id: sid_thread.clone(),
-                        data: tail,
-                    },
-                );
-            }
+            });
             let session = sessions_ref
                 .lock()
                 .ok()
                 .and_then(|mut guard| guard.remove(&sid_thread));
             if let Some(mut session) = session {
+                // 前端已断开时没人会再关闭这个会话，master 还在手上，孩子收不到
+                // EOF，必须主动结束，否则线程和进程都会留在这里。
+                if detached {
+                    let _ = session.child.kill();
+                }
                 let _ = session.child.wait();
             }
-            let _ = app.emit(
-                "pty-exit",
-                PtyExitEvent {
-                    session_id: sid_thread,
-                },
-            );
+            // Empty packet is EOF on the same ordered channel as the bytes.
+            let _ = output.send(Response::new(Vec::<u8>::new()));
         });
 
         Ok(PtySpawnPayload {
@@ -201,16 +173,30 @@ impl PtyManager {
         })
     }
 
+    pub fn parsed(&self, id: &str) {
+        if let Ok(sessions) = self.sessions.lock() {
+            if let Some(session) = sessions.get(id) {
+                let _ = session.parsed.try_send(());
+            }
+        }
+    }
+
     pub fn write(&self, session_id: &str, data: &str) -> anyhow::Result<()> {
-        let mut guard = self
+        // A paste can block on a full PTY. Keep output receipts and close independent.
+        let writer = self
             .sessions
             .lock()
-            .map_err(|_| anyhow::anyhow!("PTY 会话锁异常"))?;
-        let Some(sess) = guard.get_mut(session_id) else {
+            .map_err(|_| anyhow::anyhow!("PTY 会话锁异常"))?
+            .get(session_id)
+            .map(|sess| Arc::clone(&sess.writer));
+        let Some(writer) = writer else {
             return Ok(());
         };
-        sess.writer.write_all(data.as_bytes())?;
-        sess.writer.flush()?;
+        let mut writer = writer
+            .lock()
+            .map_err(|_| anyhow::anyhow!("PTY 输入锁异常"))?;
+        writer.write_all(data.as_bytes())?;
+        writer.flush()?;
         Ok(())
     }
 
@@ -280,17 +266,38 @@ impl PtyManager {
 
 #[cfg(test)]
 mod tests {
-    use super::decode_utf8_chunk;
+    use super::*;
+    use std::io::Cursor;
 
     #[test]
-    fn decode_utf8_chunk_handles_split_cjk_bytes() {
-        let text = "你好，Faro 终端！";
-        let bytes = text.as_bytes();
-        let mut pending = Vec::new();
-        // Split right inside the 3-byte UTF-8 sequence for '好'
-        let part1 = decode_utf8_chunk(&mut pending, &bytes[..4]);
-        let part2 = decode_utf8_chunk(&mut pending, &bytes[4..]);
-        assert_eq!(format!("{part1}{part2}"), text);
-        assert!(pending.is_empty());
+    fn stream_round_trips_split_utf8_and_final_prompt() {
+        let (tx, rx) = mpsc::sync_channel(2);
+        let mut bytes = vec![b'a'; CHUNK - 1];
+        bytes.extend_from_slice("追问\x1b[0m".repeat(24000).as_bytes());
+        bytes.extend_from_slice(b"> ");
+        let mut result = Vec::new();
+        let mut chunks = 0;
+        pump_output(Cursor::new(&bytes), rx, |chunk| {
+            result.extend_from_slice(&chunk);
+            chunks += 1;
+            if chunks % BATCH == 0 {
+                tx.try_send(()).unwrap();
+            }
+            true
+        });
+        assert_eq!(bytes.len(), result.len());
+        assert!(bytes == result);
+    }
+
+    #[test]
+    fn closing_stalled_session_releases_reader_at_window_limit() {
+        let (tx, rx) = mpsc::sync_channel(2);
+        drop(tx);
+        let mut count = 0;
+        pump_output(std::io::repeat(42), rx, |_| {
+            count += 1;
+            count <= 2 * BATCH
+        });
+        assert_eq!(count, 2 * BATCH);
     }
 }

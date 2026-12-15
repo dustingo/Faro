@@ -34,15 +34,19 @@ export function modelName(m: Pick<LocalModel, "cli_id" | "model">) {
   );
 }
 
-export function pickModel(initial: LocalModel | null, choose: (m: LocalModel) => void, _explore = false) {
+export type FollowUpModel = LocalModel & { runtimeId?: string };
+
+export function pickModel(initial: FollowUpModel | null, choose: (m: FollowUpModel) => void,
+  anchor?: HTMLElement, submit = false) {
   const dlg = document.createElement("dialog");
   dlg.className = "commands model-menu";
-  dlg.ariaLabel = t("选择模型", "Select a model");
+  dlg.ariaLabel = submit ? t("选择模型并发送", "Select a model and send") : t("选择模型", "Select a model");
+  if (anchor) dlg.classList.add("ask-popover");
   document.body.append(dlg);
   dlg.innerHTML = `<header><strong>${dlg.ariaLabel}</strong><button class="icon-btn" title="关闭">${icon("x")}</button></header><section></section>`;
   dlg.querySelector("button")!.onclick = () => dlg.close();
   const list = dlg.querySelector("section")!;
-  const select = (m: LocalModel) => {
+  const select = (m: FollowUpModel) => {
     dlg.close();
     choose(m);
   };
@@ -54,9 +58,9 @@ export function pickModel(initial: LocalModel | null, choose: (m: LocalModel) =>
     button.onclick = click;
     list.append(button);
   }
-  function levelTwo(cli: DetectedAgentCli) {
+  function levelTwo(cli: DetectedAgentCli, runtimeId = "", name = cli.name) {
     list.replaceChildren();
-    item("‹  " + cli.name, levelOne);
+    item("‹  " + name, levelOne);
     if(cli.note)list.insertAdjacentHTML("beforeend", `<small>${esc(cli.note)}</small>`);
     const options = [
       { id: "", label: t("CLI 默认模型") },
@@ -64,16 +68,16 @@ export function pickModel(initial: LocalModel | null, choose: (m: LocalModel) =>
     ];
     for (const m of options) {
       const selected =
-        initial?.cli_id === cli.id && (initial.model === "default" ? "" : initial.model) === m.id;
+        initial?.cli_id === cli.id && (initial.runtimeId ?? "") === runtimeId && (initial.model === "default" ? "" : initial.model) === m.id;
       const label = m.label && options.filter((v) => v.label === m.label).length === 1 ? m.label : m.id;
       item(
         label,
-        () => select({ cli_id: cli.id, model: m.id, command: cli.command }),
+        () => select({ cli_id: cli.id, model: m.id, command: cli.command, ...(anchor ? {runtimeId} : {}) }),
         selected ? icon("check") : "",
         selected,
       );
     }
-    list.querySelector<HTMLButtonElement>(".active,button:nth-child(2)")?.focus();
+    (list.querySelector<HTMLButtonElement>(".active") ?? list.querySelectorAll("button")[1])?.focus();
   }
   function levelOne() {
     if (!dlg.open) return;
@@ -83,18 +87,27 @@ export function pickModel(initial: LocalModel | null, choose: (m: LocalModel) =>
       if (!isProbingAgentClis()) void refreshAgentClis();
       return;
     }
-    const clis = state.agentClis;
-    const saved = recent();
+    const clis = anchor ? state.agentClis.filter(c => ["agy","pi","codex","gemini","claude"].includes(c.id)) : state.agentClis;
+    if (anchor) {
+      const profiles = state.settings?.agent_runtimes?.filter(r => clis.some(c=>c.id===r.cli_id)) ?? [];
+      if (profiles.length) list.insertAdjacentHTML("beforeend", `<small>${t("共享环境","Shared environments")}</small>`);
+      for (const profile of profiles) {
+        const cli = clis.find(c=>c.id===profile.cli_id)!;
+        const label = `${cli.name} · ${profile.name || profile.id}`;
+        item(label, () => levelTwo(cli, profile.id, label), icon("chevronRight"), initial?.runtimeId===profile.id);
+      }
+    }
+    const saved = recent().filter(m=>clis.some(c=>c.id===m.cli_id));
     if (saved.length) {
       list.insertAdjacentHTML("beforeend", "<small>最近使用</small>");
       for (const m of saved) item(modelName(m), () => select(m));
     }
-    list.insertAdjacentHTML("beforeend", "<small>本机 CLI</small>");
+    list.insertAdjacentHTML("beforeend", `<small>${t("本机 CLI","Local CLI")}</small>`);
     for (const cli of clis)
-      item(cli.name, () => levelTwo(cli), icon("chevronRight"), initial?.cli_id === cli.id);
+      item(cli.name, () => levelTwo(cli), icon("chevronRight"), initial?.runtimeId === "" && initial?.cli_id === cli.id);
     if (!clis.length) list.append(t("未发现可用 CLI。")+"请先在终端安装并登录 CLI，然后重新探测。");
     item(t("重新探测"), () => void refreshAgentClis());
-    list.querySelector("button")?.focus();
+    (list.querySelector<HTMLButtonElement>(".active") ?? list.querySelector("button"))?.focus();
   }
   dlg.onkeydown = (ev) => {
     if (!["ArrowDown", "ArrowUp"].includes(ev.key)) return;
@@ -103,13 +116,32 @@ export function pickModel(initial: LocalModel | null, choose: (m: LocalModel) =>
     const n = items.indexOf(document.activeElement as HTMLButtonElement);
     items[(n + (ev.key === "ArrowDown" ? 1 : -1) + items.length) % items.length]?.focus();
   };
+  function place() {
+    if (!anchor) return;
+    if (!anchor.isConnected) return dlg.close();
+    const box = (anchor.closest(".ask") ?? anchor).getBoundingClientRect();
+    const above = box.top > innerHeight - box.bottom;
+    dlg.style.left = Math.max(8, Math.min(box.left, innerWidth - dlg.offsetWidth - 8)) + "px";
+    dlg.style.top = above ? "auto" : box.bottom + 6 + "px";
+    dlg.style.bottom = above ? innerHeight - box.top + 6 + "px" : "auto";
+    dlg.style.maxHeight = Math.max(100, (above ? box.top : innerHeight - box.bottom) - 16) + "px";
+  }
+  if (anchor) {
+    dlg.onpointerdown = (ev) => {
+      const r = dlg.getBoundingClientRect();
+      if (ev.target===dlg && (ev.clientX < r.left || ev.clientX > r.right || ev.clientY < r.top || ev.clientY > r.bottom)) dlg.close();
+    };
+    window.addEventListener("resize", place);
+  }
   dlg.onclose = () => {
+    window.removeEventListener("resize", place);
     if (refreshMenu === levelOne) refreshMenu = undefined;
     dlg.remove();
   };
   refreshMenu = levelOne;
   dlg.showModal();
   levelOne();
+  place();
 }
 
 let refreshMenu: (() => void) | undefined;

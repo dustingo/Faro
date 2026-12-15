@@ -16,7 +16,7 @@ If a backup fails at 02:00 and succeeds at 03:00, the failed run stays in your i
 
 ## Quick start
 
-This beta is for **macOS on Apple Silicon**. The app is signed ad hoc and has not been notarized by Apple.
+This beta is for **macOS on Apple Silicon**. The app is signed ad hoc and has not been notarized by Apple. If macOS refuses to open it, see the [install and maintenance guide](docs/operations.md#安装与首次运行).
 
 > [!IMPORTANT]
 > Upgrading from 0.2.x? [Back up your workspace](docs/operations.md#升级前备份) **before opening it**. The first launch on macOS migrates sensitive configuration. Recovery requires access to the original login Keychain.
@@ -39,6 +39,8 @@ No AI account is required for scripts. A new workspace starts empty.
 
 For an AI task, sign in to a [supported CLI](docs/10-architecture-overview.md#ai-任务和本机模型) in your terminal first. Create an **AI task**, write an instruction, then choose the CLI and model. **Each Bot saves its own selection.**
 
+### Learning center
+
 **Learning Center** shows the last 30 days of runs. Select one Bot, review the excerpts and send them to your chosen model to draft a Skill. Review before saving. Distribution links the master in the workspace to user-level CLI directories. Updates and restores affect all linked CLIs. Catalog discovery is separate from an optional model call, which may incur charges.
 
 ## Review results
@@ -48,8 +50,8 @@ For an AI task, sign in to a [supported CLI](docs/10-architecture-overview.md#ai
 | [![Inbox with reports from six Bots grouped by date](docs/images/inbox.png)](docs/images/inbox.png) | [![Watchroom showing six animal avatars in a pixel-art office](docs/images/watchroom.png)](docs/images/watchroom.png) |
 | Filter unread, flagged, or starred runs across Bots. | Click an animal to open its Bot. Right-click to change its name, avatar, or desk. |
 
-- **Find a run.** Press `⌘K` to search commands, Bot names, reports, and logs. Click the date above a result to open that Bot’s history. Stars keep runs out of automatic pruning.
-- **Compare runs.** Open **••• → 对比运行结果** to choose two runs from the same Bot. The example below shows two successful builds. The second finished **14 seconds faster**, dropping from 52 to 38 seconds.
+- **Find a run.** Press `⌘K` to search commands, Bot names, reports, and logs. Click the date above a result to open that Bot’s history. Each Bot keeps its latest 30 runs by default; change this in **Settings → Execution & Notifications** (0 = unlimited). Stars stay out of automatic pruning.
+- **Compare runs.** Open **••• → Compare runs** (对比运行结果) to choose two runs from the same Bot. The example below shows two successful builds. The second finished **14 seconds faster**, dropping from 52 to 38 seconds.
 - **Ask a follow-up.** Choose a model below a result and press Enter to send a question. Faro resumes the original session when possible, or opens a terminal with the saved `run.md` and `run.json`. AI comparison sends excerpts of both runs only after confirmation.
 
 <details>
@@ -63,7 +65,7 @@ A script can print `FARO_METRIC build_seconds=38` on its own line to make the nu
 
 ## Scheduling and delivery
 
-All schedules use **Beijing time (UTC+8)**. Choose weekdays, a fixed interval, a monthly date, a one-time run, or a five-field cron expression. Manage shared schedules in **Settings → 管理计划**.
+All schedules use **Beijing time (UTC+8)**. Choose weekdays, a fixed interval, a monthly date, a one-time run, or a five-field cron expression. Manage shared schedules in **Settings → Manage schedules** (管理计划).
 
 Closing the window leaves Faro in the menu bar. Keep the app or `faro daemon` running for scheduled jobs. Retries are off by default. Enable them only when repeating a job is safe.
 
@@ -99,7 +101,7 @@ To run the scheduler, use `./target/release/faro --data-dir /path/to/workspace d
 
 The desktop app and CLI share a [Rust core](crates/core/) and SQLite workspace. On macOS the default directory is `~/Library/Application Support/Faro`. Settings shows the active database path.
 
-- **Local storage.** Faro enforces owner-only permissions (`0600` on `faro.db` and `0700` on its data directory) with zero Keychain password prompts. Bot environment variables are injected in memory at process spawn (never written to `.env`), support `${VAR}` host references and `op://` 1Password CLI references, and are redacted from logs and outputs. History, backups, and exported files should still be treated as private.
+- **Local storage.** Faro enforces owner-only permissions (`0700` on the data directory and `0600` on `faro.db`) with zero Keychain password prompts. Bot environment variables are injected in memory at process spawn (never written to `.env`), support `${VAR}` host references and `op://` 1Password CLI references, and are redacted from logs and outputs. History, backups, and exported files should still be treated as private.
 - **Model access.** AI requests may send content to the selected provider. Faro delegates Agent Bot execution and interactive sessions to the selected CLI with that CLI's native tools, network, MCP, plugins, skills, workspace trust, and permission settings. Keep secrets out of prompts and command arguments.
 
 ## Development

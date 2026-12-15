@@ -1,7 +1,7 @@
 import "./style.css";
 import "./simple.css";
 import { setupModelPickers } from "./model-picker";
-import { composer, bindComposer, editCurrent, showMore } from "./result-controls";
+import { editCurrent, showMore } from "./result-controls";
 import { setupDesktop, desktopSync } from "./desktop";
 import { setupConnectionTest } from "./execution-ui";
 import "./results.css";
@@ -23,15 +23,12 @@ import {
 } from "./inspector-ui";
 import {
   bindModalEvents,
-  bindTerminalEvents,
   bindMenuEvents,
   clampContextMenu,
   ensureGlobalMenuListeners,
   renderConfirmDialog,
   renderContextMenu,
   renderCreateBotModal,
-  renderTerminalDock,
-  syncTerminalDockUi,
 } from "./modals-ui";
 import { bindRailEvents, bindBotLinks, openBotInspector, openReports, renderLeftRail } from "./rail-ui";
 
@@ -46,7 +43,7 @@ import {
   registerRender,
   state,
 } from "./state";
-import { attachTerminal } from "./terminal";
+import { syncFollowUp } from "./follow-up";
 import {
   mountStudio,
   renderCenterStudio,
@@ -286,7 +283,6 @@ function render(): void {
   if (page === "learning") syncLearning(navigating);
   const studio = page === "studio";
   const content = document.getElementById("content")!;
-  const focusedTerminal = !!document.activeElement?.closest(".pty-xterm-host");
   if (navigating) setRailOpen(false);
   const rail = document.querySelector(".rail-bots");
   const scroll = rail?.scrollTop ?? 0;
@@ -307,7 +303,7 @@ function render(): void {
     }
     if (navigating || previousResult !== result) {
       content.scrollTop = 0;
-      animateIn(content, "page");
+      if (previousPage) animateIn(content, "page");
     }
   } else if (studio) studioSyncState();
 
@@ -323,14 +319,7 @@ function render(): void {
       } else animateIn(document.querySelector(".inspector"), "drawer");
     }
   }
-  if(updateRegion("composer", composer()))bindComposer();
-  const dockChanged = updateRegion("dock", renderTerminalDock());
-  if (dockChanged && state.terminalDock) {
-    bindTerminalEvents();
-    const mountEl = document.getElementById("terminal-mount");
-    if (mountEl) attachTerminal(mountEl, state.theme, focusedTerminal);
-  }
-  syncTerminalDockUi();
+  syncFollowUp();
   const sheet = settingsOpen ? "settings" : state.createDraft ? "create" : state.scheduleModal ? "schedule"
     : state.confirmDialog ? "confirm" : "";
   const draft = state.createDraft;
@@ -381,13 +370,70 @@ window.setInterval(() => {
 window.addEventListener("error", (ev) => notify(`界面错误: ${ev.message || "未知错误"}`));
 window.addEventListener("unhandledrejection", (ev) => notify(`异步错误: ${ev.reason ?? "未知错误"}`));
 
+function startLaunch(launch: HTMLElement): Promise<void> {
+  const label = t("正在准备工作台…", "Preparing workspace…");
+  launch.setAttribute("aria-label", label);
+  // The native window starts hidden. Count the intro from its first frame after load.
+  return new Promise(resolve => {
+    const start = () => requestAnimationFrame(() => {
+      launch.classList.add("is-visible");
+      window.setTimeout(() => {
+        const status = launch.querySelector("#launch-status");
+        if (state.loading && status) status.textContent = label;
+        resolve();
+      }, 1100);
+    });
+    if (document.readyState === "complete") start();
+    else window.addEventListener("load", start, { once: true });
+  });
+}
+
+async function revealWorkspace(launch: HTMLElement, intro: Promise<void>): Promise<void> {
+  const app = document.getElementById("app")!;
+  const finish = () => {
+    launch.remove();
+    app.inert = false;
+  };
+  const reduced = matchMedia("(prefers-reduced-motion: reduce)");
+  if (!reduced.matches) await intro;
+  if (reduced.matches) {
+    finish();
+    return;
+  }
+  // Clear the logo before the details of the workspace come into view.
+  launch.querySelector(".launch-brand")!.animate(
+    [{ opacity: 1, transform: "none" }, { opacity: 0, transform: "translateY(-10px) scale(.96)" }],
+    { duration: 320, easing: "ease-in-out", fill: "forwards" },
+  );
+  const reveal = { delay: 80, duration: 680, easing: "cubic-bezier(.35,0,.25,1)" };
+  app.animate([{ transform: "translateY(10px)" }, { transform: "none" }], reveal);
+  const fade = launch.animate([{ opacity: 1 }, { opacity: 0 }], { ...reveal, fill: "forwards" });
+  fade.onfinish = fade.oncancel = finish;
+}
+
 async function init(): Promise<void> {
-  render();
+  const launch = document.getElementById("launch")!;
   try {
+    applyTheme();
+    const intro = startLaunch(launch);
     await refreshWorkspace();
     state.loading = false;
     render();
+    void revealWorkspace(launch, intro);
+  } catch (err) {
+    const message = document.createElement("p");
+    message.textContent = `${t("初始化失败", "Initialization failed")}: ${err}`;
+    const retry = document.createElement("button");
+    retry.className = "btn btn-primary";
+    retry.textContent = t("重试", "Retry");
+    retry.onclick = () => location.reload();
+    launch.removeAttribute("aria-label");
+    launch.replaceChildren(message, retry);
+    retry.focus();
+    return;
+  }
 
+  try {
     await api.onTrayRunNow(() => {
       const b = activeBot();
       if (b) void runBot(b.id);
@@ -486,7 +532,6 @@ async function init(): Promise<void> {
     });
 
   } catch (err) {
-    state.loading = false;
     notify(`初始化失败: ${err}`);
   }
 }

@@ -84,8 +84,10 @@ export interface TerminalDockState {
   resumed: boolean | null;
   status: "starting" | "running" | "exited" | "error";
   error: string;
-  height: number;
-  expanded: boolean;
+  question: string;
+  runtimeId?: string;
+  hasOutput: boolean;
+  layout: "split" | "focus" | "fold";
 }
 
 export type ContextMenuItem =

@@ -106,6 +106,85 @@ body {
 }
 
 /* Faro workspace */
+#launch {
+  position: fixed;
+  inset: 0;
+  z-index: 10000;
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: 18px;
+  background: var(--canvas-bg);
+}
+
+.launch-brand {
+  position: relative;
+  display: grid;
+  justify-items: center;
+  gap: 14px;
+  font-size: 26px;
+  font-weight: 650;
+}
+
+#launch-status {
+  position: absolute;
+  top: calc(100% + 16px);
+  white-space: nowrap;
+  color: var(--ink-muted);
+  font-size: 12px;
+  font-weight: 400;
+}
+
+.launch-icon {
+  position: relative;
+  line-height: 0;
+  border-radius: 20%;
+  box-shadow: 0 6px 18px #0002, 0 0 0 1px var(--hairline);
+}
+
+#launch p {
+  max-width: min(440px, 80vw);
+  overflow-wrap: anywhere;
+  text-align: center;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  #launch:not(.is-visible) .launch-brand {
+    opacity: .45;
+    transform: translateY(10px) scale(.92);
+  }
+
+  #launch.is-visible .launch-brand {
+    animation: launch-in 540ms var(--ease);
+  }
+
+  #launch-status:not(:empty) {
+    animation: fadeSlide 200ms var(--ease);
+  }
+
+  /* Center the pulse on the gold dot of the 256px app icon. */
+  #launch.is-visible .launch-icon::after {
+    content: "";
+    position: absolute;
+    left: 70.3%;
+    top: 54.7%;
+    width: 13.3%;
+    height: 13.3%;
+    border-radius: 50%;
+    background: #e3aa40;
+    animation: launch-pulse 1.1s ease-out infinite;
+  }
+}
+
+@keyframes launch-in {
+  from { opacity: .45; transform: translateY(10px) scale(.92); }
+}
+
+@keyframes launch-pulse {
+  from { opacity: .75; transform: translate(-50%, -50%) scale(1); }
+  to { opacity: 0; transform: translate(-50%, -50%) scale(2.8); }
+}
+
 .ide-shell {
   display: flex;
   height: 100vh;
@@ -2147,6 +2226,34 @@ body.is-col-resizing * {
   color: var(--ink);
 }
 
+.settings-group-general {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) max-content;
+  column-gap: 12px;
+}
+
+.settings-group-general > .settings-group-title {
+  grid-column: 1 / -1;
+}
+
+.settings-group-general > .pref-row {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: subgrid;
+}
+
+.settings-group-general > .pref-row > :first-child {
+  min-width: 0;
+}
+
+.settings-group-general > .pref-row .code-id {
+  overflow-wrap: anywhere;
+}
+
+.settings-group-general > .pref-row > .btn {
+  width: 100%;
+}
+
 .settings-save-bar {
   position: sticky;
   bottom: 0;
@@ -2581,201 +2688,6 @@ body.is-col-resizing * {
 }
 
 .md-body a { color: var(--sky); }
-
-/* Floating AI follow-up terminal */
-.terminal-dock-layer {
-  position: fixed;
-  inset: 0;
-  z-index: 55;
-  pointer-events: none;
-}
-.terminal-dock-backdrop {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  border: 0;
-  background: rgba(6, 8, 14, 0.38);
-  backdrop-filter: blur(2px);
-  cursor: default;
-  pointer-events: auto;
-}
-.terminal-dock {
-  position: absolute;
-  left: max(18px, 4vw);
-  right: max(18px, 4vw);
-  bottom: 22px;
-  height: min(var(--terminal-height, 620px), calc(100vh - 116px));
-  min-height: 460px;
-  display: flex;
-  flex-direction: column;
-  border-top: 1px solid var(--hairline-strong);
-  background: var(--canvas-bg);
-  border: 1px solid var(--hairline-strong);
-  border-radius: 14px;
-  box-shadow: 0 24px 70px rgba(0, 0, 0, 0.34), 0 5px 18px rgba(0, 0, 0, 0.18);
-  overflow: hidden;
-  pointer-events: auto;
-  animation: terminal-dock-in 180ms cubic-bezier(.2,.85,.25,1);
-}
-.terminal-dock.is-focus {
-  top: 54px;
-  bottom: 22px;
-  height: auto;
-}
-.terminal-dock.is-compare {
-  top: auto;
-}
-@keyframes terminal-dock-in {
-  from { opacity: 0; transform: translateY(18px) scale(.985); }
-  to { opacity: 1; transform: none; }
-}
-
-.terminal-resize-handle {
-  height: 5px;
-  flex-shrink: 0;
-  cursor: row-resize;
-  background: transparent;
-  transition: background-color 120ms var(--ease);
-}
-.terminal-resize-handle:hover {
-  background: var(--sky);
-}
-
-.terminal-dock-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 5px 10px 6px 12px;
-  border-bottom: 1px solid var(--hairline);
-  background: var(--inspector-bg);
-  flex-shrink: 0;
-  min-height: 36px;
-}
-
-.terminal-dock-left {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-  flex: 1;
-  flex-wrap: nowrap;
-  overflow: hidden;
-}
-
-.terminal-model-btn {
-  height: 26px;
-  padding: 0 8px;
-  font-size: var(--fs-sm);
-  max-width: 210px;
-  min-width: 0;
-  background: var(--pill-bg);
-  border-radius: 7px;
-}
-
-.terminal-model-btn span {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.terminal-dock-meta {
-  font-size: 11px;
-  color: var(--ink-muted);
-  white-space: nowrap;
-  flex-shrink: 0;
-}
-
-.terminal-dock-badge {
-  font-size: 11px;
-  padding: 2px 6px;
-  border-radius: 5px;
-  background: var(--sky-tint);
-  color: var(--sky);
-  white-space: nowrap;
-  flex-shrink: 0;
-}
-.terminal-dock-badge.resumed {
-  background: var(--ok-tint);
-  color: var(--ok);
-}
-.terminal-dock-badge.is-error {
-  background: var(--crit-tint);
-  color: var(--crit);
-}
-
-.terminal-layout-toggle {
-  display: inline-flex;
-  align-items: center;
-  border: 1px solid var(--hairline);
-  border-radius: 7px;
-  padding: 1px;
-  background: var(--well-bg);
-}
-
-.terminal-layout-btn {
-  appearance: none;
-  border: 0;
-  background: transparent;
-  color: var(--ink-secondary);
-  font: inherit;
-  font-size: 11.5px;
-  padding: 2px 8px;
-  border-radius: 5px;
-  cursor: pointer;
-  white-space: nowrap;
-}
-
-.terminal-layout-btn.active {
-  background: var(--active-bg);
-  color: var(--ink);
-  font-weight: 600;
-}
-
-.terminal-dock-actions {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  flex-shrink: 0;
-}
-
-.terminal-dock-error {
-  padding: 6px 12px;
-  font-size: var(--fs-sm);
-  color: var(--crit);
-  background: var(--crit-tint);
-  border-bottom: 1px solid var(--hairline);
-  flex-shrink: 0;
-}
-
-.terminal-dock-body {
-  flex: 1;
-  min-height: 0;
-  padding: 6px 8px;
-  overflow: hidden;
-}
-
-.terminal-mount,
-.pty-xterm-host {
-  width: 100%;
-  height: 100%;
-}
-
-@media (max-width: 759px) {
-  .terminal-dock {
-    left: 8px;
-    right: 8px;
-    bottom: 8px;
-    min-height: 0;
-    height: calc(100vh - 66px);
-    border-radius: 12px;
-  }
-  .terminal-dock.is-focus { top: 8px; bottom: 8px; height: auto; }
-  .terminal-dock-head { padding-inline: 8px; }
-  .terminal-dock-meta { display: none; }
-  .terminal-layout-toggle { display: none; }
-}
 
 /* ============================================================================
    Multi-Bot Collaboration Tree, Animated Stage & Provenance

@@ -4,6 +4,9 @@ import { t } from "./i18n";
 export function icon(name: IconName, size = 16): string {
   const s = String(size);
   const paths: Record<IconName, string> = {
+    maximize: '<path d="M8 3H3v5m13-5h5v5M3 16v5h5m13-5v5h-5"/>',
+    minus: '<path d="M5 12h14"/>',
+    arrowUp: '<path d="M12 20V4M5 11l7-7 7 7"/>',
     inbox: `<path d="M3 13 6 5h12l3 8v6H3z"/><path d="M3 13h5l2 3h4l2-3h5"/>`,
     radar: `<circle cx="12" cy="12" r="9"/><path d="M12 12 17.5 6.5"/><circle cx="12" cy="12" r="4.5"/><circle cx="12" cy="12" r="1.2" fill="currentColor" stroke="none"/>`,
     shield: `<path d="M12 3 4.5 6.2v5.4c0 4.6 3.2 8.7 7.5 9.9 4.3-1.2 7.5-5.3 7.5-9.9V6.2L12 3z"/><path d="M12 8.5v4"/><circle cx="12" cy="15.5" r="0.8" fill="currentColor" stroke="none"/>`,
@@ -40,6 +43,9 @@ export function icon(name: IconName, size = 16): string {
 }
 
 export type IconName =
+  | "maximize"
+  | "minus"
+  | "arrowUp"
   | "inbox"
   | "radar"
   | "shield"

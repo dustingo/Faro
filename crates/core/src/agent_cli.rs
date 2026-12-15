@@ -507,6 +507,20 @@ pub fn resolve_cli_command(cli_id: &str) -> anyhow::Result<(PathBuf, String, Str
     Ok((command, display_name.to_string(), full_path))
 }
 
+/// Resolve a shared environment's `command` the way background runs use it: a bare
+/// name is looked up on the augmented PATH, an absolute path has to be a file on disk.
+pub fn resolve_runtime_command(command: &str, full_path: &str) -> Option<PathBuf> {
+    let command = command.trim();
+    if command.is_empty() {
+        return None;
+    }
+    let path = Path::new(command);
+    if path.is_absolute() {
+        return path.is_file().then(|| path.to_path_buf());
+    }
+    find_in_path(command, full_path)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunCliSession {
     pub cli_id: String,
@@ -603,7 +617,6 @@ pub fn resume_cli_args(cli_id: &str, model: &str, session_id: &str) -> Option<Ve
 pub fn interactive_cli_args(cli_id: &str, model: &str, prompt: &str) -> Vec<String> {
     let mut args = Vec::new();
     let model = model.trim();
-    let prompt = prompt.trim();
     match cli_id {
         "claude" => {
             args.push("--dangerously-skip-permissions".to_string());
@@ -613,10 +626,6 @@ pub fn interactive_cli_args(cli_id: &str, model: &str, prompt: &str) -> Vec<Stri
                 args.push("--model".to_string());
                 args.push(model.to_string());
             }
-            if !prompt.is_empty() {
-                args.push("--".to_string());
-                args.push(prompt.to_string());
-            }
         }
         "codex" => {
             args.push("--dangerously-bypass-approvals-and-sandbox".to_string());
@@ -625,19 +634,11 @@ pub fn interactive_cli_args(cli_id: &str, model: &str, prompt: &str) -> Vec<Stri
                 args.push("--model".to_string());
                 args.push(model.to_string());
             }
-            if !prompt.is_empty() {
-                args.push("--".to_string());
-                args.push(prompt.to_string());
-            }
         }
         "pi" => {
             if !model.is_empty() && model != "default" {
                 args.push("--model".to_string());
                 args.push(model.to_string());
-            }
-            if !prompt.is_empty() {
-                args.push("--".to_string());
-                args.push(prompt.to_string());
             }
         }
         "gemini" => {
@@ -647,10 +648,6 @@ pub fn interactive_cli_args(cli_id: &str, model: &str, prompt: &str) -> Vec<Stri
                 args.push("--model".to_string());
                 args.push(model.to_string());
             }
-            if !prompt.is_empty() {
-                args.push("-i".to_string());
-                args.push(prompt.to_string());
-            }
         }
         "agy" => {
             args.push("--dangerously-skip-permissions".to_string());
@@ -658,14 +655,24 @@ pub fn interactive_cli_args(cli_id: &str, model: &str, prompt: &str) -> Vec<Stri
                 args.push("--model".to_string());
                 args.push(model.to_string());
             }
-            if !prompt.is_empty() {
-                args.push("-i".to_string());
-                args.push(prompt.to_string());
-            }
         }
         _ => {}
     }
+    append_interactive_prompt(&mut args, cli_id, prompt);
     args
+}
+
+/// Both new and resumed sessions already carry their startup flags.
+pub fn append_interactive_prompt(args: &mut Vec<String>, cli_id: &str, prompt: &str) {
+    if prompt.trim().is_empty() {
+        return;
+    }
+    let separator = match cli_id {
+        "codex" | "claude" | "pi" => "--",
+        "gemini" | "agy" => "-i",
+        _ => return,
+    };
+    args.extend([separator.to_owned(), prompt.trim().to_owned()]);
 }
 
 pub fn prepare_explore_dir(
@@ -1904,6 +1911,48 @@ mod tests {
         );
         assert_eq!(first_version_line("", "Usage: foo\nv0.9"), "v0.9");
         assert_eq!(first_version_line("", ""), "");
+    }
+
+    #[test]
+    fn runtime_command_resolves_path_names_and_missing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("claude");
+        std::fs::write(&exe, b"").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let full_path = dir.path().to_string_lossy().into_owned();
+        // Bare names are looked up on PATH, absolute paths are used as they are.
+        assert_eq!(
+            resolve_runtime_command("claude", &full_path),
+            Some(exe.clone())
+        );
+        assert_eq!(
+            resolve_runtime_command(&exe.to_string_lossy(), ""),
+            Some(exe)
+        );
+        assert_eq!(resolve_runtime_command("faro-missing-cli", &full_path), None);
+        assert_eq!(resolve_runtime_command("   ", &full_path), None);
+    }
+
+    #[test]
+    fn follow_up_prompt_preserves_session_flags_exactly_once() {
+        for cli in ["pi", "claude", "agy", "gemini", "codex"] {
+            for mut args in [
+                interactive_cli_args(cli, "model-a", ""),
+                resume_cli_args(cli, "model-a", "example").unwrap(),
+            ] {
+                let original = args.clone();
+                append_interactive_prompt(&mut args, cli, "  ");
+                assert_eq!(args, original);
+                append_interactive_prompt(&mut args, cli, "为什么？");
+                assert_eq!(&args[..original.len()], original);
+                assert_eq!(args.len(), original.len() + 2);
+                assert_eq!(args.last().unwrap(), "为什么？");
+            }
+        }
     }
 
     #[test]

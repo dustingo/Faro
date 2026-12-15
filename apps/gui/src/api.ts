@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 export interface DeliveryResult {
@@ -264,15 +264,6 @@ export interface PtySpawnPayload {
   cli_name: string;
   work_dir: string;
   resumed: boolean;
-}
-
-export interface PtyOutputEvent {
-  session_id: string;
-  data: string;
-}
-
-export interface PtyExitEvent {
-  session_id: string;
 }
 
 export interface BotRunOutput {
@@ -768,6 +759,7 @@ export const api = {
     return invoke<boolean>("clear_bot_memory", { botId });
   },
   ptySpawn: async (params: {
+    runtimeId?: string;
     question?: string;
     sessionId: string;
     botId: string;
@@ -776,7 +768,7 @@ export const api = {
     model: string;
     cols: number;
     rows: number;
-  }): Promise<PtySpawnPayload> => {
+  }, receive: (bytes: ArrayBuffer) => void): Promise<PtySpawnPayload> => {
     if (!isTauriRuntime()) {
       return {
         session_id: "preview-pty",
@@ -786,7 +778,11 @@ export const api = {
         resumed: false,
       };
     }
-    return invoke<PtySpawnPayload>("pty_spawn", params);
+    return invoke<PtySpawnPayload>("pty_spawn", { ...params, output: new Channel<ArrayBuffer>(receive) });
+  },
+  ptyParsed: (sessionId: string): Promise<void> => {
+    if (!isTauriRuntime()) return Promise.resolve();
+    return invoke<void>("pty_parsed", { sessionId });
   },
   ptyWrite: async (sessionId: string, data: string): Promise<void> => {
     if (!isTauriRuntime()) return;
@@ -967,13 +963,5 @@ export const api = {
   onBotChainEvent: async (cb: (ev: ChainEvent) => void): Promise<UnlistenFn> => {
     if (!isTauriRuntime()) return () => {};
     return listen<ChainEvent>("bot-chain-event", (ev) => cb(ev.payload));
-  },
-  onPtyOutput: async (cb: (ev: PtyOutputEvent) => void): Promise<UnlistenFn> => {
-    if (!isTauriRuntime()) return () => {};
-    return listen<PtyOutputEvent>("pty-output", (ev) => cb(ev.payload));
-  },
-  onPtyExit: async (cb: (ev: PtyExitEvent) => void): Promise<UnlistenFn> => {
-    if (!isTauriRuntime()) return () => {};
-    return listen<PtyExitEvent>("pty-exit", (ev) => cb(ev.payload));
   },
 };

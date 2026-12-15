@@ -22,7 +22,6 @@ import {
   type ContextMenuItem,
   type ContextMenuState,
 } from "./state";
-import { startTerminalSession } from "./terminal";
 
 let probingAgentClis = false;
 let agentPickerRefreshers: Array<() => void> = [];
@@ -366,53 +365,6 @@ export async function runSchedule(scheduleId: string): Promise<void> {
   }
 }
 
-export async function launchDockedPty(question?:string): Promise<void> {
-  const d = state.terminalDock;
-  const mountEl = document.getElementById("terminal-mount");
-  if (!d || !mountEl) return;
-  d.status = "starting";
-  d.error = "";
-  requestRender();
-
-  const freshMount = document.getElementById("terminal-mount");
-  if (!freshMount) return;
-  try {
-    const payload = await startTerminalSession({
-      mountEl: freshMount,
-      botId: d.botId,
-      runId: d.runId,
-      question,
-      cliId: d.cliId,
-      model: d.model,
-      theme: state.theme,
-      onHint: (message) => {
-        if (state.terminalDock !== d) return;
-        d.error = message;
-        requestRender();
-      },
-      onExit: () => {
-        if (state.terminalDock === d) {
-          d.status = "exited";
-          d.sessionId = null;
-          requestRender();
-        }
-      },
-    });
-    if (state.terminalDock === d && payload && d.status === "starting") {
-      d.sessionId = payload.session_id;
-      d.resumed = payload.resumed;
-      d.status = "running";
-      requestRender();
-    }
-  } catch (err) {
-    if (state.terminalDock === d) {
-      d.status = "error";
-      d.error = String(err);
-      requestRender();
-    }
-  }
-}
-
 export function savedRunSession(run: BotRunRecord): { cli_id: string; model: string } | null {
   const obs = run.output.payload?.observations as Array<{ payload?: Record<string, unknown> }> | undefined;
   const fromObs = obs?.find((o) => {
@@ -422,25 +374,6 @@ export function savedRunSession(run: BotRunRecord): { cli_id: string; model: str
   const raw = fromObs ?? (run.output.payload?.session as { cli_id?: string; session_id?: string; model?: string } | undefined);
   if (!raw?.cli_id) return null;
   return { cli_id: raw.cli_id, model: raw.model ?? "" };
-}
-
-export async function openExploreTerminal(bot:BotRecord,run:BotRunRecord,cliId:string,model:string,question:string):Promise<void>{
-  state.terminalDock = {
-    botId: bot.id,
-    botName: bot.name,
-    runId: run.id,
-    runTime: run.finished_at.slice(5, 16).replace("T", " "),
-    cliId,
-    model: model === "default" ? "" : model,
-    sessionId: null,
-    resumed: null,
-    status: "starting",
-    error: "",
-    height: Math.max(560, state.terminalDock?.height ?? 620),
-    expanded: false,
-  };
-  requestRender();
-  await launchDockedPty(question);
 }
 
 export function openBotContextMenu(bot: BotRecord, x: number, y: number, onEdit: () => void): void {

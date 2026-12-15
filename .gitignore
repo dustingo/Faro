@@ -1,12 +1,22 @@
 target/
 data/
 .env
+.env.*
+!.env.example
 apps/gui/node_modules/
 apps/gui/dist/
 .DS_Store
 *.db
 *.db-wal
 *.db-shm
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite3
+*.log
+__pycache__/
+*.pyc
+pi-session-*.jsonl
 dist/
 
 # Local implementation checklists and release evidence

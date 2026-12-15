@@ -1,27 +1,21 @@
-import { type BotRecord, type BotRunRecord, api, specOf } from "./api";
+import { type BotRecord, specOf } from "./api";
 import {
   askDeleteBotAction,
   deleteBotRunAction,
   openContextMenu,
-  openExploreTerminal,
-  savedRunSession,
   toggleBotEnabledAction,
 } from "./actions";
 import { openCompare } from "./compare-ui";
 import { contentOf } from "./comparison";
-import { esc } from "./bot-fields";
-import { icon } from "./icons";
 import { editTask } from "./modals-ui";
-import { modelName, pickModel } from "./model-picker";
+
 import { openBotInspector } from "./rail-ui";
 import {
-  activeBot,
   currentRunFor,
   notify,
   requestRender,
   state,
   type ContextMenuItem,
-  type LocalModel,
 } from "./state";
 import { t } from "./i18n";
 
@@ -143,93 +137,4 @@ export function showMore(bot: BotRecord, button: HTMLElement) {
     headerSub: run ? run.finished_at.slice(0, 19).replace("T", " ") : "",
     items,
   });
-}
-
-const questions = new Map<number, string>();
-let choice: { id: number; runtime: LocalModel } | undefined;
-function target(bot: BotRecord, run: BotRunRecord): LocalModel | null {
-  if (choice?.id === run.id) return choice.runtime;
-  const session = savedRunSession(run);
-  return session ? { ...session, command: "" } : (bot.config.agent_runtime ?? null);
-}
-
-export function composer() {
-  const bot = activeBot();
-  const run = bot && currentRunFor(bot);
-  if (
-    !bot ||
-    !run ||
-    state.terminalDock?.runId === run.id ||
-    (!state.selectedSnapshot && state.runningBots.has(bot.id))
-  )
-    return "";
-  const runtime = target(bot, run);
-  const name = runtime ? modelName(runtime) : t("选择模型", "Choose model");
-  return `<form class="ask" data-run="${run.id}">
-    <button type="button" class="btn btn-ghost" id="ask-model" title="${esc(name)}"><span>${esc(name)}</span> ${icon("chevronDown", 13)}</button>
-    <textarea id="ask-text" title="${esc(t("问题将作为命令行参数传给本机 CLI，请勿输入密钥", "Question is passed to the local CLI as an argument; do not enter secrets"))}" aria-label="${esc(t("对本次结果提问", "Ask about this result"))}" placeholder="${esc(t("对这次结果继续提问…", "Ask about this result…"))}" rows="1" maxlength="4000">${esc(questions.get(run.id) ?? "")}</textarea>
-    <button class="icon-btn ask-send" title="${esc(t("发送到所选 CLI 并展开终端", "Send to selected CLI and open terminal"))}" aria-label="${esc(t("发送问题", "Send question"))}">↑</button>
-  </form>`;
-}
-
-export function bindComposer() {
-  const form = document.querySelector<HTMLFormElement>("form.ask");
-  const box = document.querySelector<HTMLTextAreaElement>("#ask-text");
-  const bot = activeBot();
-  const run = bot && currentRunFor(bot);
-  if (!form || !box || !bot || !run) return;
-  function resize() {
-    if (!box) return;
-    box.style.height = "auto";
-    box.style.height = Math.min(128, box.scrollHeight) + "px";
-  }
-  resize();
-  box.oninput = () => {
-    questions.set(run.id, box.value);
-    resize();
-  };
-  const choose = () =>
-    pickModel(
-      target(bot, run),
-      (m) => {
-        if (!form.isConnected) return;
-        choice = { id: run.id, runtime: m };
-        requestRender();
-        document.getElementById("ask-text")?.focus();
-      },
-      true,
-    );
-  document.getElementById("ask-model")!.onclick = choose;
-  box.onkeydown = (ev) => {
-    if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing) {
-      ev.preventDefault();
-      form.requestSubmit();
-    }
-  };
-  form.onsubmit = async (ev) => {
-    ev.preventDefault();
-    const question = box.value.trim();
-    if (!question) {
-      box.focus();
-      return;
-    }
-    const runtime = target(bot, run);
-    if (!runtime) {
-      choose();
-      return;
-    }
-    if (box.disabled) return;
-    box.disabled = true;
-    try {
-      await api.readRun(bot.id, run.id);
-      if (!form.isConnected || activeBot()?.id !== bot.id || currentRunFor(bot)?.id !== run.id) return;
-      await openExploreTerminal(bot, run, runtime.cli_id, runtime.model, question);
-      if (state.terminalDock?.runId === run.id && state.terminalDock.status !== "error")
-        questions.delete(run.id);
-    } catch (e) {
-      notify(String(e));
-    } finally {
-      box.disabled = false;
-    }
-  };
 }

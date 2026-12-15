@@ -235,7 +235,7 @@ export function renderCenterGlobalSettings(): string {
         </div>
       </section>
 
-      <section class="settings-group">
+      <section class="settings-group settings-group-general">
         <h3 class="settings-group-title">${t("通用", "General")}</h3>
         <div class="pref-row">
           <span>${t("界面语言", "Language")}</span>
@@ -246,14 +246,14 @@ export function renderCenterGlobalSettings(): string {
             <div>${t("定时计划", "Schedules")}</div>
             <div class="pref-hint">${t("管理各 Bot 的定时计划与运行时间", "Manage Bot schedules and run times")}</div>
           </div>
-          <button class="btn" id="btn-plans">${t("管理计划", "Manage schedules")} ${icon("chevronRight", 14)}</button>
+          <button class="btn" id="btn-plans">${t("管理计划", "Manage schedules")}</button>
         </div>
         <div class="pref-row">
           <div>
             <div class="pref-label">${t("SQLite 本地存储", "SQLite local storage")}</div>
             <div class="pref-hint code-id">${esc(state.status?.db_path ?? "")}</div>
           </div>
-          <button id="btn-open-reports-2" class="btn">${icon("folder", 14)}<span>${t("报告目录")}</span></button>
+          <button id="btn-open-reports-2" class="btn">${t("报告目录")}</button>
         </div>
       </section>
 
