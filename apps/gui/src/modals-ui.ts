@@ -267,6 +267,10 @@ export function ensureGlobalMenuListeners(): void {
     else if (state.scheduleModal) state.scheduleModal = null;
     else if (state.createDraft) return closeTask();
     else if (state.center.kind === "settings") state.center = { kind: "inbox" };
+    else if (state.terminalDock) {
+      disposeTerminal();
+      state.terminalDock = null;
+    }
     else if (!state.inspectorCollapsed) state.inspectorCollapsed = true;
     else return;
     requestRender();
