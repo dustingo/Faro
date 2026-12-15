@@ -2143,6 +2143,7 @@ printf '%s\n' '{"type":"result","session_id":"s-native-1","result":"native ok"}'
             cli_id: "claude".into(),
             command: stub.to_string_lossy().into_owned(),
             model: "sonnet".into(),
+            env: Default::default(),
         }),
         params: json!({ "instruction": "跑一次原生 CLI", "timeout_seconds": 1 }),
         ..BotConfig::default()
@@ -2202,6 +2203,7 @@ fn agent_runtime(id: &str, cli: &str, model: &str) -> faro_core::config::AgentRu
         cli_id: cli.into(),
         command: format!("/usr/local/bin/{cli}"),
         model: model.into(),
+        env: Default::default(),
     }
 }
 
@@ -2299,6 +2301,7 @@ printf '%s\n' '{"type":"text","text":"ok"}'
             cli_id: "claude".into(),
             command: "/usr/local/bin/claude".into(),
             model: "opus".into(),
+            env: Default::default(),
         }),
         params: json!({
             "instruction": "查点东西",
@@ -2416,6 +2419,7 @@ exit 2
                 cli_id: cli.into(),
                 command: command.to_string_lossy().into_owned(),
                 model: model.into(),
+                env: Default::default(),
             }),
             inherit_agent_runtime: false,
             ..BotConfig::default()
@@ -2901,6 +2905,7 @@ async fn delivery_targets_support_multiple_targets_per_channel_and_independent_d
                     name: "安全告警群".into(),
                     channel: "feishu".into(),
                     url: url1,
+                    app_id: String::new(), app_secret: String::new(), target_kind: String::new(), target: String::new(),
                     enabled: true,
                 },
                 DeliveryTarget {
@@ -2908,6 +2913,7 @@ async fn delivery_targets_support_multiple_targets_per_channel_and_independent_d
                     name: "运维值班群".into(),
                     channel: "feishu".into(),
                     url: url2,
+                    app_id: String::new(), app_secret: String::new(), target_kind: String::new(), target: String::new(),
                     enabled: true,
                 },
                 DeliveryTarget {
@@ -2915,6 +2921,7 @@ async fn delivery_targets_support_multiple_targets_per_channel_and_independent_d
                     name: "已暂停飞书群".into(),
                     channel: "feishu".into(),
                     url: "http://127.0.0.1:9/never".into(),
+                    app_id: String::new(), app_secret: String::new(), target_kind: String::new(), target: String::new(),
                     enabled: false,
                 },
             ],

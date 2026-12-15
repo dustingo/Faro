@@ -69,6 +69,10 @@ export interface DeliveryTarget {
   /** "feishu" | "dingtalk" | "wecom" | "generic" */
   channel: string;
   url: string;
+  app_id?: string;
+  app_secret?: string;
+  target_kind?: string;
+  target?: string;
   enabled: boolean;
 }
 
@@ -79,6 +83,7 @@ export interface AgentRuntime {
   cli_id: string;
   command: string;
   model: string;
+  env?: Record<string, string>;
 }
 
 export interface AppSettings {

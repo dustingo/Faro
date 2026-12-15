@@ -288,34 +288,52 @@ export function askDeleteBotAction(bot: BotRecord): void {
 export function askRunSchedule(scheduleId: string): void {
   const s = state.schedules.find((item) => item.id === scheduleId);
   if (!s) return;
-  if (s.bot_ids.length === 0) {
-    notify(t("该计划未选择目标 Bot", "No target Bots selected for this schedule"));
-    return;
-  }
   const targets = s.bot_ids
     .map((bid) => state.bots.find((b) => b.id === bid))
     .filter((b): b is BotRecord => Boolean(b));
+  if (targets.length === 0) {
+    notify(t("该计划尚未绑定有效 Bot", "No valid Bot assigned to this schedule"));
+    return;
+  }
   const enabledTargets = targets.filter((b) => b.enabled);
-  const pausedCount = targets.length - enabledTargets.length;
-  const previewNames = (enabledTargets.length ? enabledTargets : targets)
-    .slice(0, 5)
-    .map((b) => b.name)
-    .join(state.language === "en-US" ? ", " : "、");
-  const extraCount = (enabledTargets.length ? enabledTargets.length : targets.length) - Math.min(5, enabledTargets.length || targets.length);
-  const moreSuffix = extraCount > 0
-    ? (state.language === "en-US" ? ` and ${extraCount} more` : ` 等共 ${enabledTargets.length || targets.length} 个`)
-    : "";
-  const pausedHint = pausedCount > 0
-    ? (state.language === "en-US" ? ` (${pausedCount} paused will be skipped)` : `（另有 ${pausedCount} 个已暂停将跳过）`)
-    : "";
-  const message = state.language === "en-US"
-    ? `Run "${s.name}" now for ${enabledTargets.length} enabled Bot(s): ${previewNames}${moreSuffix}${pausedHint}.`
-    : `将立即运行计划「${s.name}」包含的 ${enabledTargets.length} 个启用 Bot：${previewNames}${moreSuffix}${pausedHint}。`;
+  if (enabledTargets.length === 0) {
+    notify(
+      targets.length === 1
+        ? state.language === "en-US"
+          ? `Bot "${targets[0].name}" is paused. Enable it before running.`
+          : `所属 Bot「${targets[0].name}」已暂停，请先启用后再运行`
+        : t("该计划关联的 Bot 均已暂停，请先启用后再运行", "All assigned Bots are paused. Enable one before running."),
+    );
+    return;
+  }
+  let message: string;
+  if (targets.length === 1) {
+    const bot = targets[0];
+    message = state.language === "en-US"
+      ? `Run Bot "${bot.name}" now for schedule "${s.name}"?`
+      : `将立即按计划「${s.name}」运行 Bot「${bot.name}」。`;
+  } else {
+    const pausedCount = targets.length - enabledTargets.length;
+    const previewNames = enabledTargets
+      .slice(0, 5)
+      .map((b) => b.name)
+      .join(state.language === "en-US" ? ", " : "、");
+    const extraCount = enabledTargets.length - Math.min(5, enabledTargets.length);
+    const moreSuffix = extraCount > 0
+      ? (state.language === "en-US" ? ` and ${extraCount} more` : ` 等共 ${enabledTargets.length} 个`)
+      : "";
+    const pausedHint = pausedCount > 0
+      ? (state.language === "en-US" ? ` (${pausedCount} paused will be skipped)` : `（另有 ${pausedCount} 个已暂停将跳过）`)
+      : "";
+    message = state.language === "en-US"
+      ? `Run "${s.name}" now for ${enabledTargets.length} enabled Bot(s): ${previewNames}${moreSuffix}${pausedHint}.`
+      : `将立即运行计划「${s.name}」包含的 ${enabledTargets.length} 个启用 Bot：${previewNames}${moreSuffix}${pausedHint}。`;
+  }
 
   state.confirmDialog = {
-    title: t("运行本组计划", "Run schedule group"),
+    title: t("立即运行计划", "Run schedule"),
     message,
-    confirmLabel: t("运行本组", "Run group"),
+    confirmLabel: t("立即运行", "Run now"),
     danger: false,
     onConfirm: () => runSchedule(scheduleId),
   };
@@ -323,7 +341,7 @@ export function askRunSchedule(scheduleId: string): void {
 }
 
 export async function runSchedule(scheduleId: string): Promise<void> {
-  notify("正在按计划执行目标 Bots...");
+  notify(t("正在执行定时计划...", "Running schedule..."));
   try {
     const res = await api.executeScheduleNow(scheduleId);
     state.bots = res.bots;
@@ -337,7 +355,12 @@ export async function runSchedule(scheduleId: string): Promise<void> {
     const status = res.schedules.find((schedule) => schedule.id === scheduleId)?.last_status;
     const label = status === "failed" ? "调度失败" : status === "partial" ? "调度部分完成" : "调度完成";
     requestRender();
-    notify(`${label}，共运行 ${res.runs.length} 个 Bot`);
+    if (res.runs.length === 1) {
+      const botName = state.bots.find((b) => b.id === res.runs[0].bot_id)?.name ?? res.runs[0].bot_id;
+      notify(`${label}：「${botName}」`);
+    } else {
+      notify(`${label}，共运行 ${res.runs.length} 个 Bot`);
+    }
   } catch (err) {
     notify(`执行失败: ${err}`);
   }
@@ -467,7 +490,7 @@ export function openBotContextMenu(bot: BotRecord, x: number, y: number, onEdit:
 
 export function openScheduleContextMenu(s: ScheduleRecord, x: number, y: number): void {
   const items: ContextMenuItem[] = [
-    { kind: "action", label: t("运行本组", "Run group"), iconName: "play", onSelect: () => askRunSchedule(s.id) },
+    { kind: "action", label: t("立即运行", "Run now"), iconName: "play", onSelect: () => askRunSchedule(s.id) },
     {
       kind: "action",
       label: t("编辑计划"),
@@ -482,6 +505,11 @@ export function openScheduleContextMenu(s: ScheduleRecord, x: number, y: number)
       label: s.enabled ? t("暂停此计划", "Pause schedule") : t("启用此计划", "Enable schedule"),
       iconName: "clock",
       onSelect: async () => {
+        if (!s.enabled && !s.bot_ids.some((bid) => state.bots.some((b) => b.id === bid))) {
+          notify(t("请先为该计划绑定一个 Bot 后再启用", "Assign a Bot before enabling this schedule"));
+          openScheduleModalFor(s);
+          return;
+        }
         if (!s.enabled && !s.recurrence && s.weekdays.length === 0) {
           notify(t("请先选择至少一个重复星期后再启用", "Select at least one weekday before enabling"));
           openScheduleModalFor(s);

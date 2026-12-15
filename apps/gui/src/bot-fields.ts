@@ -88,6 +88,72 @@ export function parseArgumentsText(
   return raw === "" ? [] : raw.split(/\r?\n/);
 }
 
+/**
+ * Parses `KEY=value` lines and also tolerates shell-style single-line pastes
+ * such as `export HTTPS_PROXY=... HTTP_PROXY=... NO_PROXY=...`.
+ */
+export function parseEnvText(raw: string, validate = false): Record<string, string> {
+  const env: Record<string, string> = Object.create(null);
+  const splitLine = (line: string): string[] => {
+    const out: string[] = [];
+    let quote: '"' | "'" | null = null;
+    let start = 0;
+    let i = 0;
+    while (i < line.length) {
+      const ch = line[i];
+      if (quote) {
+        if (ch === quote && line[i - 1] !== "\\") quote = null;
+        i += 1;
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        quote = ch;
+        i += 1;
+        continue;
+      }
+      if (ch === " " || ch === "\t" || ch === ";") {
+        let j = i;
+        while (j < line.length && (line[j] === " " || line[j] === "\t" || line[j] === ";")) j += 1;
+        const rest = line.slice(j);
+        const seg = line.slice(start, i).trim();
+        if (seg.includes("=") && /^(?:export\s+)?[A-Za-z_][A-Za-z_0-9]*=/.test(rest)) {
+          out.push(seg);
+          start = j;
+          i = j;
+          continue;
+        }
+      }
+      i += 1;
+    }
+    const tail = line.slice(start).trim();
+    if (tail) out.push(tail);
+    return out;
+  };
+  const unwrap = (val: string): string => {
+    const v = val.trim();
+    if (v.length >= 2 && ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'")))) {
+      return v.slice(1, -1);
+    }
+    return val;
+  };
+  for (const rawLine of raw.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    for (const part of splitLine(trimmed)) {
+      const cleaned = part.replace(/^export\s+/, "");
+      const pos = cleaned.indexOf("=");
+      const key = pos > 0 ? cleaned.slice(0, pos).trim() : "";
+      if (validate && (pos < 1 || !/^[A-Za-z_][A-Za-z_0-9]*$/.test(key) || key in env)) {
+        throw Error(t("环境变量需为 KEY=value，每行一个且名称不能重复", "Environment variables must be unique KEY=value lines"));
+      }
+      if (pos > 0 && /^[A-Za-z_][A-Za-z_0-9]*$/.test(key)) {
+        env[key] = unwrap(cleaned.slice(pos + 1));
+      }
+    }
+  }
+  return env;
+}
+
 function fieldMarkup(field: Field, id: string, params: Record<string, unknown>): string {
   const raw = params[field.key] ?? field.fallback;
   const name = esc(t(field.label));

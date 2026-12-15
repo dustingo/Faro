@@ -53,7 +53,10 @@ export function syncSheet(previous: string, current: string): void {
     document.getElementById(returnFocus)?.focus({ preventScroll: true });
     return;
   }
-  const sheet = document.querySelector<HTMLElement>(".sheet")!;
+  const sheet = current === "settings"
+    ? document.querySelector<HTMLElement>(".settings-sheet")
+    : document.querySelector<HTMLElement>(".sheet:not(.settings-sheet)");
+  if (!sheet) return;
   sheet.setAttribute("role", "dialog");
   sheet.setAttribute("aria-modal", "true");
   sheet.setAttribute("aria-label", sheet.querySelector(".sheet-title")?.textContent ?? "");

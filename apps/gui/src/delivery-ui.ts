@@ -16,6 +16,7 @@ export const DELIVERY_CHANNELS: DeliveryChannelMeta[] = [
   { id: "dingtalk", label: "钉钉", labelEn: "DingTalk", placeholder: "https://oapi.dingtalk.com/robot/send?access_token=..." },
   { id: "wecom", label: "企业微信", labelEn: "WeCom", placeholder: "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=..." },
   { id: "generic", label: "通用 Webhook", labelEn: "Generic Webhook", placeholder: "https://your-service.example.com/webhook" },
+  { id: "tuitui", label: "推推机器人", labelEn: "Tuitui Bot", placeholder: "账号、UID 或群组 ID" },
 ];
 
 function channelLabel(ch: DeliveryChannelMeta): string {
@@ -43,6 +44,20 @@ function channelMeta(channelId: string): DeliveryChannelMeta {
 
 export function renderDeliveryTargetRow(target: DeliveryTarget): string {
   const meta = channelMeta(target.channel);
+  if (target.channel === "tuitui") {
+    return `
+      <div class="delivery-target-row delivery-target-tuitui" data-target-id="${esc(target.id)}" data-target-channel="tuitui">
+        <input class="dt-name" type="text" value="${esc(target.name)}" placeholder="${esc(t("目标名称", "Target name"))}" aria-label="${esc(t("目标名称"))}" />
+        <input class="dt-app-id" type="text" autocomplete="off" value="${esc(target.app_id ?? "")}" placeholder="App ID" aria-label="App ID" />
+        <input class="dt-app-secret" type="password" autocomplete="off" value="${esc(target.app_secret ?? "")}" placeholder="App Secret" aria-label="App Secret" />
+        <select class="dt-target-kind" aria-label="${esc(t("目标类型", "Target type"))}">
+          ${[["account", "账号"], ["uid", "UID"], ["group", "群组"]].map(([value, label]) => `<option value="${value}" ${(target.target_kind || "account") === value ? "selected" : ""}>${label}</option>`).join("")}
+        </select>
+        <input class="dt-target" type="text" value="${esc(target.target ?? "")}" placeholder="${esc(meta.placeholder)}" aria-label="${esc(t("接收目标", "Recipient"))}" />
+        <label class="switch" title="${esc(t("启用此投递目标", "Enable this delivery target"))}"><input class="dt-enabled" type="checkbox" ${target.enabled ? "checked" : ""} /><span class="slider"></span></label>
+        <button type="button" class="icon-btn" data-del-delivery-target title="${esc(t("删除目标", "Remove target"))}">${icon("trash", 13)}</button>
+      </div>`;
+  }
   return `
     <div class="delivery-target-row" data-target-id="${esc(target.id)}" data-target-channel="${esc(meta.id)}">
       <input class="dt-name" type="text" value="${esc(target.name)}" placeholder="${esc(t("目标名称（如：安全告警群）", "Target name (e.g. Alerts)"))}" aria-label="${esc(t("目标名称"))}" />
@@ -113,6 +128,10 @@ export function bindGlobalDeliveryEvents(onChange?: () => void): void {
         name: "",
         channel: ch,
         url: "",
+        app_id: "",
+        app_secret: "",
+        target_kind: "account",
+        target: "",
         enabled: true,
       };
       listEl.insertAdjacentHTML("beforeend", renderDeliveryTargetRow(blank));
@@ -142,14 +161,22 @@ export function collectGlobalDeliveryTargets(): DeliveryTarget[] {
     const channel = row.dataset.targetChannel || "generic";
     const name = row.querySelector<HTMLInputElement>(".dt-name")?.value.trim() ?? "";
     const url = row.querySelector<HTMLInputElement>(".dt-url")?.value.trim() ?? "";
+    const appId = row.querySelector<HTMLInputElement>(".dt-app-id")?.value.trim() ?? "";
+    const appSecret = row.querySelector<HTMLInputElement>(".dt-app-secret")?.value.trim() ?? "";
+    const targetKind = row.querySelector<HTMLSelectElement>(".dt-target-kind")?.value ?? "account";
+    const target = row.querySelector<HTMLInputElement>(".dt-target")?.value.trim() ?? "";
     const enabled = row.querySelector<HTMLInputElement>(".dt-enabled")?.checked ?? true;
-    if (!name && !url) return;
+    if (!name && !url && !appId && !appSecret && !target) return;
     counters[channel] = (counters[channel] ?? 0) + 1;
     out.push({
       id,
       name: name || `${channelMeta(channel).label} 目标 ${counters[channel]}`,
       channel,
       url,
+      app_id: appId,
+      app_secret: appSecret,
+      target_kind: targetKind,
+      target,
       enabled,
     });
   });

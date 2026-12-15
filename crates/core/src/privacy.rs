@@ -1,10 +1,29 @@
-//! Configuration envelopes are authenticated against their table, column and row.
-//! Only a random key identifier is stored in SQLite. Never fall back to a blank
-//! config on a keychain or authentication error.
+//! Local configuration privacy, file-permission hardening, and output redaction.
+//!
+//! New writes are stored in a `0600`-protected SQLite database without macOS
+//! Keychain prompts; runtime secrets are injected into child processes in memory
+//! (including `${VAR}` and `op://` dynamic references) and never written to `.env`.
+//! Existing `faro-sealed-v1:` envelopes from earlier versions are decoded and
+//! migrated once on startup so user configuration is preserved.
 use anyhow::{anyhow, Result};
 use rusqlite::Connection;
 use serde_json::Value;
+use std::path::Path;
 use std::sync::OnceLock;
+
+#[cfg(unix)]
+pub fn enforce_private_file(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(meta) = std::fs::metadata(path) {
+        let mode = if meta.is_dir() { 0o700 } else { 0o600 };
+        if (meta.permissions().mode() & 0o777) != mode {
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+        }
+    }
+}
+
+#[cfg(not(unix))]
+pub fn enforce_private_file(_path: &Path) {}
 
 const PREFIX: &str = "faro-sealed-v1:";
 pub(crate) fn sensitive(key: &str) -> bool {
@@ -34,16 +53,6 @@ fn has_value(v: &Value) -> bool {
         Value::Array(a) => !a.is_empty(),
         Value::Object(m) => !m.is_empty(),
         _ => true,
-    }
-}
-fn needs_protection(v: &Value) -> bool {
-    match v {
-        Value::Object(m) => m
-            .iter()
-            .any(|(k, v)| sensitive(k) && has_value(v) || needs_protection(v)),
-        Value::Array(a) => a.iter().any(needs_protection),
-        Value::String(s) => text(s) != *s,
-        _ => false,
     }
 }
 pub fn text(input: &str) -> String {
@@ -101,25 +110,15 @@ pub fn output<'a>(value: &str, secrets: impl IntoIterator<Item = &'a str>) -> St
 mod vault {
     use super::*;
     use anyhow::{ensure, Context};
-    use ring::{
-        aead::{self, Aad, LessSafeKey, Nonce, UnboundKey},
-        rand::{SecureRandom, SystemRandom},
-    };
-    use rusqlite::OptionalExtension;
-    use security_framework::passwords::{get_generic_password, set_generic_password};
+    use ring::aead::{self, Aad, LessSafeKey, Nonce, UnboundKey};
+    use security_framework::passwords::get_generic_password;
     use std::{
         collections::HashMap,
         sync::{Arc, Mutex},
     };
     const SERVICE: &str = "io.faro.desktop.config.v1";
     type Key = Arc<LessSafeKey>;
-    fn random<const N: usize>() -> Result<[u8; N]> {
-        let mut buf = [0; N];
-        SystemRandom::new()
-            .fill(&mut buf)
-            .map_err(|_| anyhow!("无法生成加密随机数"))?;
-        Ok(buf)
-    }
+
     fn key(account: &str) -> Result<Key> {
         ensure!(
             account.len() == 32 && account.bytes().all(|b| b.is_ascii_hexdigit()),
@@ -134,50 +133,12 @@ mod vault {
             return Ok(k.clone());
         }
         let bytes = get_generic_password(SERVICE, account)
-            .context("无法读取 Faro 钥匙串密钥，请解锁原 macOS 账户的登录钥匙串")?;
+            .context("无法读取旧版 Faro 钥匙串密钥，请解锁原 macOS 账户的登录钥匙串")?;
         let k = Arc::new(LessSafeKey::new(
             UnboundKey::new(&aead::AES_256_GCM, &bytes).map_err(|_| anyhow!("配置密钥无效"))?,
         ));
         cache.insert(account.into(), k.clone());
         Ok(k)
-    }
-    fn account(db: &Connection) -> Result<String> {
-        let read = || {
-            db.query_row(
-                "SELECT value_json FROM settings WHERE key='vault_id'",
-                [],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()
-        };
-        if let Some(id) = read()? {
-            return Ok(id);
-        }
-        let id = hex::encode(random::<16>()?);
-        set_generic_password(SERVICE, &id, &random::<32>()?)
-            .context("无法写入系统钥匙串，已取消保存")?;
-        if db.execute("INSERT OR IGNORE INTO settings(key,value_json,updated_at) VALUES ('vault_id',?,datetime('now'))",[&id])?==0{
-            let _=security_framework::passwords::delete_generic_password(SERVICE,&id);
-        }
-        read()?.context("无法初始化配置密钥")
-    }
-
-    pub fn seal(db: &Connection, slot: &str, json: &str) -> Result<String> {
-        let id = account(db)?;
-        let nonce = random::<12>()?;
-        let mut data = json.as_bytes().to_vec();
-        key(&id)?
-            .seal_in_place_append_tag(
-                Nonce::assume_unique_for_key(nonce),
-                Aad::from(slot.as_bytes()),
-                &mut data,
-            )
-            .map_err(|_| anyhow!("加密配置失败"))?;
-        Ok(format!(
-            "{PREFIX}{id}:{}:{}",
-            hex::encode(nonce),
-            hex::encode(data)
-        ))
     }
 
     pub fn open(slot: &str, raw: &str) -> Result<String> {
@@ -194,14 +155,7 @@ mod vault {
     }
 }
 
-pub fn encode(db: &Connection, slot: &str, json: String) -> Result<String> {
-    #[cfg(target_os = "macos")]
-    if (slot.starts_with("tools.env_json:") && json != "[]")
-        || needs_protection(&serde_json::from_str(&json)?)
-    {
-        return vault::seal(db, slot, &json);
-    }
-    let _ = (db, slot);
+pub fn encode(_db: &Connection, _slot: &str, json: String) -> Result<String> {
     Ok(json)
 }
 
@@ -210,7 +164,7 @@ pub fn decode(slot: &str, raw: String) -> rusqlite::Result<String> {
         #[cfg(target_os = "macos")]
         let result = vault::open(slot, data);
         #[cfg(not(target_os = "macos"))]
-        let result: Result<String> = Err(anyhow!("请在原 macOS 钥匙串环境中打开加密配置"));
+        let result: Result<String> = Err(anyhow!("请在原 macOS 钥匙串环境中打开旧版加密配置"));
         let _ = (data, slot);
         return result.map_err(|e| {
             rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, e.into())
@@ -222,14 +176,15 @@ pub fn decode(slot: &str, raw: String) -> rusqlite::Result<String> {
     Ok(raw)
 }
 
+/// One-time migration: unseals legacy Keychain-encrypted envelopes back into the
+/// `0600`-protected SQLite database so subsequent launches never trigger macOS
+/// Keychain password prompts. Fresh databases never touch Keychain at all.
 pub fn migrate(db: &Connection) -> Result<()> {
-    if !cfg!(target_os = "macos")
-        || db.query_row(
-            "SELECT EXISTS (SELECT 1 FROM settings WHERE key='vault_migrated_v1')",
-            [],
-            |r| r.get::<_, bool>(0),
-        )?
-    {
+    if db.query_row(
+        "SELECT EXISTS (SELECT 1 FROM settings WHERE key='vault_unsealed_v2')",
+        [],
+        |r| r.get::<_, bool>(0),
+    )? {
         return Ok(());
     }
     for (table, col, id, condition) in [
@@ -243,21 +198,19 @@ pub fn migrate(db: &Connection) -> Result<()> {
             .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         for (record, raw) in rows {
-            if raw.starts_with(PREFIX) {
+            if !raw.starts_with(PREFIX) {
                 continue;
             }
             let slot = format!("{table}.{col}:{record}");
-            let value = encode(db, &slot, raw.clone())?;
-            if raw != value {
-                db.execute(
-                    &format!("UPDATE {table} SET {col}=? WHERE {id}=?"),
-                    [value, record],
-                )?;
-            }
+            let plain = decode(&slot, raw)?;
+            db.execute(
+                &format!("UPDATE {table} SET {col}=? WHERE {id}=?"),
+                [plain, record],
+            )?;
         }
     }
     db.execute(
-        "INSERT INTO settings VALUES ('vault_migrated_v1','true',datetime('now'))",
+        "INSERT OR REPLACE INTO settings VALUES ('vault_unsealed_v2','true',datetime('now'))",
         [],
     )?;
     Ok(())
@@ -275,27 +228,12 @@ mod tests {
             "Authorization: Bearer secret123 access_token=secret123 https://a/hook/secret123"
         )
         .contains("secret123"));
-        assert!(needs_protection(&doc));
     }
-    #[cfg(target_os = "macos")]
+
     #[test]
-    #[ignore = "uses a temporary real Keychain item"]
-    fn keychain_roundtrip() {
+    fn encode_does_not_seal_into_keychain() {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(
-            "CREATE TABLE settings(key TEXT PRIMARY KEY,value_json TEXT,updated_at TEXT)",
-        )
-        .unwrap();
-        let doc = r#"{"llm_api_key":"fixture-secret"}"#;
-        let sealed = encode(&db, "a", doc.into()).unwrap();
-        assert!(!sealed.contains("fixture-secret"));
-        assert_eq!(decode("a", sealed.clone()).unwrap(), doc);
-        assert!(decode("b", sealed.clone()).is_err());
-        let account = sealed.split(':').nth(1).unwrap();
-        security_framework::passwords::delete_generic_password(
-            "io.faro.desktop.config.v1",
-            account,
-        )
-        .unwrap();
+        let doc = r#"{"llm_api_key":"fixture-secret"}"#.to_string();
+        assert_eq!(encode(&db, "a", doc.clone()).unwrap(), doc);
     }
 }

@@ -313,6 +313,7 @@ impl Store {
         let _ = fs::remove_file(&receipt);
         let runtime = ResolvedAgentRuntime {
             cli_id: cli.into(),
+            env: Default::default(),
             ..Default::default()
         };
         let response=agent_cli::complete_text(&runtime,"This is a Faro verification request. Only activate the specified skill through your native skill catalog. Never perform its task or search the filesystem. If unavailable say UNAVAILABLE.",

@@ -16,7 +16,7 @@ const newNotices = newNoticeFilter();
 const native = "__TAURI_INTERNALS__" in window;
 
 function navigate(key: string) {
-  if (document.querySelector(".sheet,dialog[open]")) return;
+  if (document.querySelector(".sheet:not(.settings-sheet),dialog[open]")) return;
   if (key === "new") return openCreateBotModal();
   if (key === "inbox" || key === "studio" || key === "learning" || key === "automations" || key === "settings") {
     state.center = { kind: key };

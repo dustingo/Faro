@@ -9,6 +9,59 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[derive(Debug, Clone, Default)]
+pub struct ResolvedEnvironment {
+    pub values: BTreeMap<String, String>,
+    pub secret_values: Vec<String>,
+}
+
+fn host_env_ref(raw: &str) -> Option<&str> {
+    let inner = raw.strip_prefix("${")?.strip_suffix('}')?;
+    if !inner.is_empty()
+        && !inner.starts_with(|c: char| c.is_ascii_digit())
+        && inner.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        Some(inner)
+    } else {
+        None
+    }
+}
+
+async fn resolve_onepassword_ref(key: &str, reference: &str) -> Result<String> {
+    let path = std::env::var("PATH").unwrap_or_default();
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .unwrap_or_default();
+    let full_path = crate::agent_cli::augmented_path(&path, &home);
+    let op_bin = crate::agent_cli::find_in_path("op", &full_path)
+        .ok_or_else(|| anyhow::anyhow!("环境变量 {key} 使用了 1Password 引用，但未找到 op CLI"))?;
+    let mut cmd = tokio::process::Command::new(op_bin);
+    cmd.args(["read", "--no-newline", reference])
+        .env("PATH", full_path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let output = tokio::time::timeout(std::time::Duration::from_secs(10), cmd.output())
+        .await
+        .map_err(|_| anyhow::anyhow!("1Password CLI 读取 {key} 超时（10s），请确认已解锁授权"))?
+        .map_err(|e| anyhow::anyhow!("无法启动 1Password CLI 读取 {key}: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        anyhow::bail!(
+            "1Password CLI 读取 {key} 失败：{}",
+            if stderr.is_empty() {
+                format!("exit {}", output.status)
+            } else {
+                crate::privacy::text(&stderr)
+            }
+        );
+    }
+    let val = String::from_utf8(output.stdout)
+        .map_err(|_| anyhow::anyhow!("1Password CLI 返回了非 UTF-8 内容（{key}）"))?;
+    ensure!(!val.contains('\0'), "1Password CLI 返回值含非法空字符（{key}）");
+    Ok(val)
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Execution {
@@ -60,6 +113,79 @@ impl Execution {
         }
         map
     }
+    /// Resolves runtime environment variables in memory right before process spawn:
+    /// - `${HOST_VAR}` reads from the host environment without storing secrets in SQLite.
+    /// - `op://vault/item/field` resolves dynamically via the local 1Password CLI.
+    /// Never writes `.env` files to disk; resolved secret values are tracked for output redaction.
+    pub async fn resolve_environment(&self) -> Result<ResolvedEnvironment> {
+        self.resolve_environment_with(&BTreeMap::new()).await
+    }
+
+    /// Resolve shared runtime variables first, then Bot variables. Bot values win
+    /// when both layers define the same key.
+    pub async fn resolve_environment_with(
+        &self,
+        shared: &BTreeMap<String, String>,
+    ) -> Result<ResolvedEnvironment> {
+        self.validate()?;
+        let mut merged = shared.clone();
+        merged.extend(self.env.clone());
+        let mut resolved = resolve_environment_map(&merged).await?;
+        if !self.output_dir.is_empty() {
+            resolved.values.insert("FARO_OUTPUT_DIR".into(), self.output_dir.clone());
+        }
+        Ok(resolved)
+    }
+}
+
+/// Resolve an environment map without writing it to disk.
+pub async fn resolve_environment_map(
+    env: &BTreeMap<String, String>,
+) -> Result<ResolvedEnvironment> {
+    let mut values = BTreeMap::new();
+    let mut secret_values = Vec::new();
+    for (k, raw) in env {
+        validate_environment_entry(k, raw)?;
+            let trimmed = raw.trim();
+            let (resolved, is_dynamic_secret) = if let Some(var_name) = host_env_ref(trimmed) {
+                let val = std::env::var(var_name).map_err(|_| {
+                    anyhow::anyhow!("环境变量 {k} 引用的宿主机变量 {var_name} 未设置")
+                })?;
+                ensure!(!val.contains('\0'), "环境变量 {k} 解析结果含非法空字符");
+                (val, true)
+            } else if trimmed.starts_with("op://") {
+                (resolve_onepassword_ref(k, trimmed).await?, true)
+            } else {
+                (raw.clone(), false)
+            };
+            if (is_dynamic_secret || crate::privacy::sensitive(k)) && !resolved.is_empty() {
+                secret_values.push(resolved.clone());
+            }
+            values.insert(k.clone(), resolved);
+    }
+    Ok(ResolvedEnvironment { values, secret_values })
+}
+
+fn validate_environment_entry(key: &str, value: &str) -> Result<()> {
+    ensure!(
+        !key.is_empty()
+            && !key.starts_with(|c: char| c.is_ascii_digit())
+            && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            && !value.contains('\0'),
+        "无效的环境变量名或内容"
+    );
+    ensure!(
+        !matches!(
+            key.to_ascii_uppercase().as_str(),
+            "PATH" | "HOME" | "NODE_OPTIONS" | "BASH_ENV" | "ENV" | "FARO_OUTPUT_DIR"
+        ) && !key.to_ascii_uppercase().starts_with("DYLD_")
+            && !key.to_ascii_uppercase().starts_with("LD_"),
+        "不能覆盖保留变量 {key}"
+    );
+    Ok(())
+}
+
+impl Execution {
     pub fn directory<'a>(&'a self, default: &'a Path) -> &'a Path {
         if self.cwd.is_empty() {
             default
@@ -80,7 +206,9 @@ impl Execution {
         let mut data = serde_json::json!({"observations":observations,"errors":errors});
         crate::privacy::redact(&mut data);
         serde_json::to_writer_pretty(&mut file, &data)?;
-        Ok(file.keep()?.1)
+        let saved = file.keep()?.1;
+        crate::privacy::enforce_private_file(&saved);
+        Ok(saved)
     }
 }
 
@@ -144,5 +272,86 @@ pub(crate) async fn fetch(
         } else {
             delay.await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn resolve_environment_reads_host_refs_and_marks_them_secret() {
+        let var_name = "FARO_TEST_HOST_SECRET_REF";
+        std::env::set_var(var_name, "super-secret-value-99");
+        let exec = Execution {
+            env: BTreeMap::from([
+                ("PLAIN_VAR".into(), "plain-123".into()),
+                ("DYNAMIC_REF".into(), format!("${{{var_name}}}")),
+                ("API_TOKEN".into(), "inline-tok-42".into()),
+            ]),
+            ..Execution::default()
+        };
+        let resolved = exec.resolve_environment().await.unwrap();
+        std::env::remove_var(var_name);
+
+        assert_eq!(resolved.values.get("PLAIN_VAR").map(String::as_str), Some("plain-123"));
+        assert_eq!(
+            resolved.values.get("DYNAMIC_REF").map(String::as_str),
+            Some("super-secret-value-99")
+        );
+        assert!(resolved
+            .secret_values
+            .iter()
+            .any(|v| v == "super-secret-value-99"));
+        assert!(resolved.secret_values.iter().any(|v| v == "inline-tok-42"));
+        assert!(!resolved.secret_values.iter().any(|v| v == "plain-123"));
+    }
+
+    #[tokio::test]
+    async fn shared_environment_is_overridden_by_bot_environment() {
+        let mut shared = BTreeMap::new();
+        shared.insert("HTTP_PROXY".into(), "http://shared".into());
+        shared.insert("HTTPS_PROXY".into(), "http://shared-secure".into());
+        let mut execution = Execution::default();
+        execution.env.insert("HTTP_PROXY".into(), "http://bot".into());
+        execution.env.insert("AGENT_FLAG".into(), "1".into());
+        let resolved = execution.resolve_environment_with(&shared).await.unwrap();
+        assert_eq!(resolved.values.get("HTTP_PROXY"), Some(&"http://bot".to_string()));
+        assert_eq!(resolved.values.get("HTTPS_PROXY"), Some(&"http://shared-secure".to_string()));
+        assert_eq!(resolved.values.get("AGENT_FLAG"), Some(&"1".to_string()));
+    }
+
+    #[tokio::test]
+    async fn resolve_environment_errors_when_host_ref_missing() {
+        let exec = Execution {
+            env: BTreeMap::from([(
+                "MISSING_REF".into(),
+                "${FARO_DEFINITELY_UNSET_VAR_98765}".into(),
+            )]),
+            ..Execution::default()
+        };
+        let err = exec.resolve_environment().await.unwrap_err().to_string();
+        assert!(err.contains("FARO_DEFINITELY_UNSET_VAR_98765"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn database_open_sets_0600_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("private").join("faro.db");
+        let _db = crate::db::Database::open(&db_path).unwrap();
+        let dir_mode = std::fs::metadata(db_path.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        let file_mode = std::fs::metadata(&db_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        assert_eq!(file_mode, 0o600);
     }
 }

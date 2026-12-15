@@ -91,6 +91,7 @@ pub fn effective_settings_for_bot(global: &AppSettings, bot: &BotRecord) -> AppS
                 cli_id: r.cli_id.trim().to_string(),
                 command: r.command.trim().to_string(),
                 model: r.model.trim().to_string(),
+                env: r.env.clone(),
             })
         } else {
             None

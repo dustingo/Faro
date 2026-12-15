@@ -99,6 +99,14 @@ pub struct DeliveryTarget {
     /// "feishu" | "dingtalk" | "wecom" | "generic"
     pub channel: String,
     pub url: String,
+    #[serde(default)]
+    pub app_id: String,
+    #[serde(default)]
+    pub app_secret: String,
+    #[serde(default)]
+    pub target_kind: String,
+    #[serde(default)]
+    pub target: String,
     #[serde(default = "default_true")]
     pub enabled: bool,
 }
@@ -116,6 +124,9 @@ pub struct AgentRuntime {
     pub cli_id: String,
     /// 探测到的绝对路径。留空表示运行时按 PATH 找。
     pub command: String,
+    /// Environment variables shared by background Agent runs and follow-up PTYs.
+    #[serde(default)]
+    pub env: std::collections::BTreeMap<String, String>,
     /// `--model` 的取值；留空表示用该 CLI 的默认模型。
     pub model: String,
 }
@@ -126,6 +137,8 @@ pub struct ResolvedAgentRuntime {
     pub cli_id: String,
     pub command: String,
     pub model: String,
+    #[serde(default)]
+    pub env: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

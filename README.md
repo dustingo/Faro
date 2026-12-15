@@ -99,7 +99,7 @@ To run the scheduler, use `./target/release/faro --data-dir /path/to/workspace d
 
 The desktop app and CLI share a [Rust core](crates/core/) and SQLite workspace. On macOS the default directory is `~/Library/Application Support/Faro`. Settings shows the active database path.
 
-- **Local storage.** Faro protects sensitive configuration with AES-256-GCM and a key held in the macOS login Keychain. History, backups, and exported files can still contain sensitive information.
+- **Local storage.** Faro enforces owner-only permissions (`0600` on `faro.db` and `0700` on its data directory) with zero Keychain password prompts. Bot environment variables are injected in memory at process spawn (never written to `.env`), support `${VAR}` host references and `op://` 1Password CLI references, and are redacted from logs and outputs. History, backups, and exported files should still be treated as private.
 - **Model access.** AI requests may send content to the selected provider. Faro delegates Agent Bot execution and interactive sessions to the selected CLI with that CLI's native tools, network, MCP, plugins, skills, workspace trust, and permission settings. Keep secrets out of prompts and command arguments.
 
 ## Development

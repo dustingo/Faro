@@ -226,6 +226,11 @@ if [ "$NO_SIGN" -eq 0 ]; then
     codesign --force --deep --sign - "$APP_BUNDLE"
   else
     codesign --force --deep --options runtime --timestamp --sign "$CODESIGN_IDENTITY" "$APP_BUNDLE"
+    if [ "$NO_CLI" -eq 0 ] && [ -f "$OUTPUT_DIR/faro" ]; then
+      echo "==> Code-signing CLI binary ($OUTPUT_DIR/faro)..."
+      codesign --force --options runtime --timestamp --sign "$CODESIGN_IDENTITY" "$OUTPUT_DIR/faro"
+      codesign --verify --strict "$OUTPUT_DIR/faro"
+    fi
   fi
   codesign --verify --deep --strict "$APP_BUNDLE"
 fi

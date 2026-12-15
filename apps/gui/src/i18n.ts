@@ -172,7 +172,7 @@ const MESSAGES: Record<string, Message> = {
   "时间（北京时间 UTC+8）": { zh: "时间（北京时间 UTC+8）", en: "Time (China Standard Time, UTC+8)" },
   "时间（北京时间）": { zh: "时间（北京时间）", en: "Time (China Standard Time)" },
   "重复星期": { zh: "重复星期", en: "Repeat on" },
-  "目标 Bots（支持多选）": { zh: "目标 Bots（支持多选）", en: "Target Bots (multi-select)" },
+  "所属 Bot": { zh: "所属 Bot", en: "Bot" },
   "启用定时": { zh: "启用定时", en: "Enable schedule" },
   "保存计划": { zh: "保存计划", en: "Save schedule" },
   "没有注册任何能力。": { zh: "没有注册任何能力。", en: "No capabilities registered." },

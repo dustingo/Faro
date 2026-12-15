@@ -1,5 +1,5 @@
 import { api, type BotConfig } from "./api";
-import { esc } from "./bot-fields";
+import { esc, parseEnvText } from "./bot-fields";
 import { t } from "./i18n";
 import { state } from "./state";
 
@@ -16,8 +16,8 @@ export function executionFields(cfg: BotConfig): string {
       <input type="text" id="exec-output" placeholder="${esc(t("绝对路径", "Absolute path"))}" value="${esc(e?.output_dir ?? "")}">
       <div class="pref-hint">${t("每次另存一份 JSON，脚本可读取 FARO_OUTPUT_DIR。导出文件不随历史清理。", "Saves a JSON copy per run; scripts can read FARO_OUTPUT_DIR. Exported files are not pruned.")}</div></div>
     <div class="field"><label for="exec-env">${t("环境变量", "Environment variables")}</label>
-      <textarea rows="3" id="exec-env" spellcheck="false" placeholder="${esc(t("每行一个 KEY=value", "One KEY=value per line"))}">\n${esc(env)}</textarea>
-      <div class="pref-hint">${t("macOS 使用登录钥匙串保护配置。变量会传给任务进程，勿在输出或参数中打印密钥。", "Protected by macOS Keychain. Variables are passed to the task process; avoid printing secrets.")}</div></div>
+      <textarea rows="3" id="exec-env" spellcheck="false" placeholder="${esc(t("每行一个 KEY=value（支持 ${VAR} 与 op:// 引用）", "One KEY=value per line (${VAR} and op:// supported)"))}">\n${esc(env)}</textarea>
+      <div class="pref-hint">${t("仅在启动子进程时内存注入，不写入 .env 文件。可用 ${VAR} 读取宿主机变量或 op:// 调用 1Password CLI 动态注入密钥；输出自动脱敏。", "Injected into child processes in memory only (no .env on disk). Use ${VAR} or op:// for dynamic secrets; outputs are redacted.")}</div></div>
     <div class="field"><label for="exec-timeout">${t("超时秒数（0 使用默认值）", "Timeout in seconds (0 = default)")}</label>
       <input id="exec-timeout" type="number" min="0" max="1800" value="${e?.timeout ?? 0}"></div>
     <div class="field"><label for="exec-retries">${t("失败自动重试", "Auto-retry on failure")}</label>
@@ -29,15 +29,7 @@ export function executionFields(cfg: BotConfig): string {
 export function collectExecution(cfg: BotConfig, validate = false): BotConfig["execution"] {
   if (!document.getElementById("exec-cwd")) return cfg.execution;
   const value = (id: string) => document.querySelector<HTMLInputElement>("#exec-" + id)!.value;
-  const env: Record<string, string> = Object.create(null);
-  for (const line of value("env").split("\n")) {
-    if (!line.trim()) continue;
-    const pos = line.indexOf("=");
-    const key = line.slice(0, pos).trim();
-    if (validate && (pos < 1 || !/^[A-Za-z_][A-Za-z_0-9]*$/.test(key) || key in env))
-      throw Error(t("环境变量需为 KEY=value，每行一个且名称不能重复", "Environment variables must be unique KEY=value lines"));
-    if (pos > 0) env[key] = line.slice(pos + 1);
-  }
+  const env = parseEnvText(value("env"), validate);
   return {
     cwd: value("cwd").trim(),
     output_dir: value("output").trim(),

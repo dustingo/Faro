@@ -2,6 +2,7 @@ import { noticeSetting } from "./desktop";
 import {
   api,
   type AppSettings,
+  type BotRecord,
 } from "./api";
 import {
   askRunSchedule,
@@ -16,7 +17,7 @@ import {
 } from "./delivery-ui";
 import { esc } from "./bot-fields";
 import { t, languageLabel, setLanguage } from "./i18n";
-import { icon } from "./icons";
+import { icon, renderBotAvatar } from "./icons";
 import {
   DAILY_WEEKDAYS,
   scheduleLabel,
@@ -45,6 +46,22 @@ function readSettingsFromDom(base: AppSettings): AppSettings & { desktopNotice: 
   const desktopNotice =
     document.querySelector<HTMLSelectElement>("#desktop-notice")?.value ??
     (localStorage.getItem("faro_notices") ?? "off");
+  const agentRuntimes = Array.from(document.querySelectorAll<HTMLElement>("[data-agent-runtime-row]")).map((row) => {
+    const env: Record<string, string> = {};
+    const rawEnv = row.querySelector<HTMLTextAreaElement>(".agent-runtime-env")?.value ?? "";
+    for (const line of rawEnv.split(/\r?\n/)) {
+      const pos = line.indexOf("=");
+      if (pos > 0) env[line.slice(0, pos).trim()] = line.slice(pos + 1);
+    }
+    return {
+      id: row.dataset.agentRuntimeId ?? "",
+      name: row.querySelector<HTMLInputElement>(".agent-runtime-name")?.value.trim() ?? "",
+      cli_id: row.querySelector<HTMLInputElement>(".agent-runtime-cli")?.value.trim() ?? "",
+      command: row.querySelector<HTMLInputElement>(".agent-runtime-command")?.value.trim() ?? "",
+      model: row.querySelector<HTMLInputElement>(".agent-runtime-model")?.value.trim() ?? "",
+      env,
+    };
+  }).filter((runtime) => runtime.cli_id || runtime.command || runtime.name);
   return {
     ...base,
     egress_proxy_url: (document.getElementById("glob-proxy") as HTMLInputElement)?.value.trim() ?? base.egress_proxy_url,
@@ -62,6 +79,7 @@ function readSettingsFromDom(base: AppSettings): AppSettings & { desktopNotice: 
     delivery_targets: document.getElementById("delivery-channels-root")
       ? collectGlobalDeliveryTargets()
       : (base.delivery_targets ?? []),
+    agent_runtimes: agentRuntimes.length ? agentRuntimes : (base.agent_runtimes ?? []),
     desktopNotice,
   };
 }
@@ -75,6 +93,7 @@ function isSettingsDirty(draft: (AppSettings & { desktopNotice: string }) | null
   if (Boolean(draft.proxy_filters_destinations) !== Boolean(saved.proxy_filters_destinations)) return true;
   if (draft.http_timeout_seconds !== saved.http_timeout_seconds) return true;
   if ((draft.max_runs_per_bot ?? 30) !== (saved.max_runs_per_bot ?? 30)) return true;
+  if (JSON.stringify(draft.agent_runtimes ?? []) !== JSON.stringify(saved.agent_runtimes ?? [])) return true;
   if (Boolean(draft.allow_private_network) !== Boolean(saved.allow_private_network)) return true;
   if ((draft.keep_awake_while_running !== false) !== (saved.keep_awake_while_running !== false)) return true;
   if (Boolean(draft.keep_awake_on_ac_watch) !== Boolean(saved.keep_awake_on_ac_watch)) return true;
@@ -109,19 +128,14 @@ export function renderCenterAutomations(): string {
         : `<div class="sched-list">
           ${filtered
             .map((s) => {
-              const targetNames = s.bot_ids.map((bid) => state.bots.find((b) => b.id === bid)?.name ?? bid);
+              const targetBots = s.bot_ids
+                .map((bid) => state.bots.find((b) => b.id === bid))
+                .filter((b): b is BotRecord => Boolean(b));
+              const primaryBot = targetBots[0] ?? null;
+              const isLegacyMulti = s.bot_ids.length > 1;
               const sep = state.language === "en-US" ? ", " : "、";
-              const fullTargets = targetNames.join(sep);
-              const compactTargets =
-                targetNames.length > 3
-                  ? state.language === "en-US"
-                    ? `${targetNames.slice(0, 3).join(sep)} +${targetNames.length - 3}`
-                    : `${targetNames.slice(0, 3).join(sep)} 等 ${targetNames.length} 个`
-                  : fullTargets;
-              const targetCountText =
-                state.language === "en-US"
-                  ? `${s.bot_ids.length} Bot${s.bot_ids.length === 1 ? "" : "s"}`
-                  : `${s.bot_ids.length} 个目标`;
+              const targetNames = s.bot_ids.map((bid) => state.bots.find((b) => b.id === bid)?.name ?? bid);
+              const showBotPill = Boolean(primaryBot && !isLegacyMulti && s.name.trim() !== primaryBot.name.trim());
               const nextText =
                 s.enabled && s.next_run_at
                   ? `${t("下次")} <span class="num">${esc(s.next_run_at.slice(5, 16).replace("T", " "))}</span>`
@@ -130,24 +144,26 @@ export function renderCenterAutomations(): string {
                 <div class="sched-item ${s.enabled ? "" : "paused"}" data-select-sched="${esc(s.id)}">
                   <div class="sched-item-main">
                     <div class="sched-item-head">
+                      ${primaryBot ? renderBotAvatar(primaryBot.config.avatar, 24) : ""}
                       <strong class="sched-item-title" title="${esc(s.name)}">${esc(s.name)}</strong>
+                      ${showBotPill ? `<span class="mono-pill sched-bot-pill" title="${esc(primaryBot!.name)}">${esc(primaryBot!.name)}</span>` : ""}
+                      ${!primaryBot && !isLegacyMulti ? `<span class="mono-pill">${t("未绑定 Bot", "Unassigned")}</span>` : ""}
+                      ${primaryBot && !primaryBot.enabled ? `<span class="mono-pill">${t("Bot 已暂停", "Bot paused")}</span>` : ""}
                       ${s.enabled ? "" : `<span class="mono-pill">${t("已暂停")}</span>`}
                     </div>
                     <div class="sched-item-meta">
                       <span class="num">${esc(scheduleLabel(s))}</span>
                       <span aria-hidden="true">·</span>
                       <span>${nextText}</span>
-                      <span aria-hidden="true">·</span>
-                      <span class="num">${esc(targetCountText)}</span>
                     </div>
-                    <div class="sched-item-targets" title="${esc(fullTargets)}">${esc(compactTargets || t("未选择 Bot"))}</div>
+                    ${isLegacyMulti ? `<div class="sched-item-targets" title="${esc(targetNames.join(sep))}">${esc(targetNames.join(sep))}</div>` : ""}
                   </div>
                   <div class="sched-item-actions">
                     <button type="button" class="btn btn-ghost sched-action-btn" data-edit-sched="${esc(s.id)}" title="${esc(t("编辑计划"))}">
                       ${icon("sliders", 13)}<span>${t("编辑")}</span>
                     </button>
-                    <button type="button" class="btn btn-ghost sched-action-btn" data-run-sched="${esc(s.id)}" title="${esc(t("运行本组计划", "Run schedule group"))}">
-                      ${icon("play", 13)}<span>${t("运行本组", "Run group")}</span>
+                    <button type="button" class="btn btn-ghost sched-action-btn" data-run-sched="${esc(s.id)}" title="${esc(t("立即运行", "Run now"))}">
+                      ${icon("play", 13)}<span>${t("运行", "Run")}</span>
                     </button>
                     <label class="switch sched-switch-wrap" title="${esc(s.enabled ? t("暂停此计划", "Pause schedule") : t("启用此计划", "Enable schedule"))}">
                       <input type="checkbox" class="toggle-sched" data-id="${esc(s.id)}" ${s.enabled ? "checked" : ""} />
@@ -185,8 +201,39 @@ export function renderCenterGlobalSettings(): string {
   const dirty = isSettingsDirty(state.settingsDraft);
 
   return `
-    <div id="settings-form-root" class="timeline-wrap settings-page">
+    <div class="sheet-backdrop settings-backdrop">
+    <div id="settings-form-root" class="sheet settings-sheet settings-page settings-modal-page" role="dialog" aria-modal="true" aria-labelledby="settings-dialog-title">
+      <aside class="settings-sidebar" aria-label="${esc(t("设置分类", "Settings categories"))}">
+        <div class="settings-sidebar-title" id="settings-dialog-title">${t("设置", "Settings")}</div>
+        <button class="settings-nav active" type="button" data-settings-section="general">${icon("sliders", 14)}<span>${t("通用")}</span></button>
+        <button class="settings-nav" type="button" data-settings-section="runtime">${icon("plug", 14)}<span>${t("Agent CLI 与环境")}</span></button>
+        <button class="settings-nav" type="button" data-settings-section="network">${icon("globe", 14)}<span>${t("网络与安全")}</span></button>
+        <button class="settings-nav" type="button" data-settings-section="delivery">${icon("bell", 14)}<span>${t("通知与投递")}</span></button>
+        <button class="settings-nav" type="button" data-settings-section="data">${icon("history", 14)}<span>${t("数据与历史")}</span></button>
+      </aside>
+      <div class="settings-modal-main">
+      <div class="sheet-header settings-sheet-header">
+        <div><h2 class="sheet-title">${t("全局设置", "Global settings")}</h2><div class="pref-hint">${t("集中管理运行环境、网络和投递", "Manage runtime environments, networking, and delivery")}</div></div>
+        <button type="button" id="btn-close-settings" class="icon-btn" aria-label="${esc(t("关闭", "Close"))}" title="${esc(t("关闭", "Close"))}">${icon("x", 16)}</button>
+      </div>
       <p class="settings-intro">${t("在这里管理桌面提醒、网络与历史记录。模型和运行环境在各 Bot 中设置。", "Manage desktop alerts, networking, history retention, and delivery channels. Models and execution environments are configured per Bot.")}</p>
+
+      <section class="settings-group">
+        <h3 class="settings-group-title">${t("Agent CLI 与共享环境", "Agent CLI & shared environment")}</h3>
+        <p class="pref-hint">${t("这里的环境变量会同时传给后台 Agent 和 AI 追问终端，Bot 自己的环境变量优先。每行一个 KEY=VALUE。", "These variables are shared by background Agents and follow-up terminals. Bot-level values take precedence. One KEY=VALUE per line.")}</p>
+        <button type="button" class="btn btn-ghost" id="btn-add-agent-runtime">${icon("plus", 13)}<span>${t("新增共享环境", "Add shared environment")}</span></button>
+        <div class="agent-runtime-list">
+          ${(s.agent_runtimes ?? []).map((runtime) => `<div class="agent-runtime-row" data-agent-runtime-row data-agent-runtime-id="${esc(runtime.id)}">
+            <div class="agent-runtime-grid">
+              <input class="agent-runtime-name" type="text" value="${esc(runtime.name)}" placeholder="${esc(t("环境名称", "Environment name"))}" />
+              <input class="agent-runtime-cli" type="text" value="${esc(runtime.cli_id)}" placeholder="CLI ID" />
+              <input class="agent-runtime-command" type="text" value="${esc(runtime.command)}" placeholder="${esc(t("可执行文件路径（可选）", "Executable path (optional)"))}" />
+              <input class="agent-runtime-model" type="text" value="${esc(runtime.model)}" placeholder="${esc(t("默认模型（可选）", "Default model (optional)"))}" />
+            </div>
+            <textarea class="agent-runtime-env" rows="3" placeholder="HTTP_PROXY=http://127.0.0.1:7890\nHTTPS_PROXY=http://127.0.0.1:7890">${esc(Object.entries(runtime.env ?? {}).map(([k, v]) => `${k}=${v}`).join("\n"))}</textarea>
+          </div>`).join("") || `<div class="pref-hint">${t("还没有共享运行环境，请在 Bot 的本机模型配置中选择 CLI 后再添加。", "No shared runtime yet. Add one after choosing a CLI in a Bot.")}</div>`}
+        </div>
+      </section>
 
       <section class="settings-group">
         <h3 class="settings-group-title">${t("通用", "General")}</h3>
@@ -197,7 +244,7 @@ export function renderCenterGlobalSettings(): string {
         <div class="pref-row">
           <div>
             <div>${t("定时计划", "Schedules")}</div>
-            <div class="pref-hint">${t("管理共享计划和各 Bot 的运行时间", "Manage shared schedules and per-Bot run times")}</div>
+            <div class="pref-hint">${t("管理各 Bot 的定时计划与运行时间", "Manage Bot schedules and run times")}</div>
           </div>
           <button class="btn" id="btn-plans">${t("管理计划", "Manage schedules")} ${icon("chevronRight", 14)}</button>
         </div>
@@ -281,6 +328,8 @@ export function renderCenterGlobalSettings(): string {
           <button type="button" id="btn-save-global-settings" class="btn btn-primary">${t("保存设置", "Save settings")}</button>
         </div>
       </div>
+      </div>
+    </div>
     </div>
   `;
 }
@@ -305,6 +354,28 @@ export function bindViewsEvents(): void {
     settingsRoot.addEventListener("input", syncSettingsBar);
     settingsRoot.addEventListener("change", syncSettingsBar);
   }
+
+  document.getElementById("btn-close-settings")?.addEventListener("click", () => {
+    captureSettingsDraftFromDom();
+    state.center = { kind: "inbox" };
+    requestRender();
+  });
+  document.getElementById("btn-add-agent-runtime")?.addEventListener("click", () => {
+    const list = document.querySelector<HTMLElement>(".agent-runtime-list");
+    if (!list) return;
+    list.querySelector(".pref-hint")?.remove();
+    const id = `runtime_${Math.random().toString(36).slice(2, 10)}`;
+    list.insertAdjacentHTML("beforeend", `<div class="agent-runtime-row" data-agent-runtime-row data-agent-runtime-id="${id}">
+      <div class="agent-runtime-grid">
+        <input class="agent-runtime-name" type="text" placeholder="${t("环境名称", "Environment name")}" />
+        <input class="agent-runtime-cli" type="text" placeholder="CLI ID" />
+        <input class="agent-runtime-command" type="text" placeholder="${t("可执行文件路径（可选）", "Executable path (optional)")}" />
+        <input class="agent-runtime-model" type="text" placeholder="${t("默认模型（可选）", "Default model (optional)")}" />
+      </div>
+      <textarea class="agent-runtime-env" rows="3" placeholder="HTTP_PROXY=http://127.0.0.1:7890\nHTTPS_PROXY=http://127.0.0.1:7890"></textarea>
+    </div>`);
+    list.lastElementChild?.querySelector<HTMLInputElement>(".agent-runtime-name")?.focus();
+  });
 
   document.getElementById("btn-language")?.addEventListener("click", () => {
     captureSettingsDraftFromDom();
@@ -337,14 +408,19 @@ export function bindViewsEvents(): void {
   }
 
   document.getElementById("btn-new-sched")?.addEventListener("click", () => {
+    if (state.bots.length === 0) {
+      notify(t("请先创建一个 Bot，再添加定时计划", "Create a Bot before adding a schedule"));
+      return;
+    }
+    const firstBot = state.bots[0];
     state.scheduleModal = {
       id: "",
-      name: t("每日任务", "Daily schedule"),
+      name: firstBot.name,
       enabled: true,
       hour: 9,
       minute: 0,
       weekdays: [...DAILY_WEEKDAYS],
-      botIds: [],
+      botIds: [firstBot.id],
     };
     requestRender();
   });
@@ -356,12 +432,34 @@ export function bindViewsEvents(): void {
       if (s) openScheduleContextMenu(s, ev.clientX, ev.clientY);
     });
   });
+  document.querySelectorAll<HTMLButtonElement>("[data-settings-section]").forEach((button) => {
+    button.addEventListener("click", () => {
+      document.querySelectorAll("[data-settings-section]").forEach((item) => item.classList.toggle("active", item === button));
+      const sectionMap: Record<string, string> = {
+        general: "通用",
+        runtime: "Agent CLI 与共享环境",
+        network: "网络",
+        delivery: "投递",
+        data: "运行与通知",
+      };
+      const title = sectionMap[button.dataset.settingsSection ?? ""];
+      const target = Array.from(document.querySelectorAll<HTMLElement>("#settings-form-root .settings-group"))
+        .find((section) => section.querySelector(".settings-group-title")?.textContent?.includes(title ?? ""));
+      target?.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+  });
   document.querySelectorAll<HTMLElement>(".sched-switch-wrap").forEach((lbl) => {
     lbl.addEventListener("click", (ev) => ev.stopPropagation());
   });
   document.querySelectorAll<HTMLInputElement>(".toggle-sched").forEach((chk) => {
     chk.addEventListener("change", async () => {
       const s = state.schedules.find((x) => x.id === chk.dataset.id);
+      if (chk.checked && s && !s.bot_ids.some((bid) => state.bots.some((b) => b.id === bid))) {
+        chk.checked = false;
+        notify(t("请先为该计划绑定一个 Bot 后再启用", "Assign a Bot before enabling this schedule"));
+        openScheduleModalFor(s);
+        return;
+      }
       if (chk.checked && s && !s.recurrence && s.weekdays.length === 0) {
         chk.checked = false;
         notify(t("请先选择至少一个重复星期后再启用", "Select at least one weekday before enabling"));

@@ -59,13 +59,14 @@ impl Adapter for CliAdapter {
                 let home = std::env::var("HOME")
                     .or_else(|_| std::env::var("USERPROFILE"))
                     .unwrap_or_default();
+                let resolved_env = ctx.execution.resolve_environment().await?;
                 let tool = ToolRecord {
                     id: source.id.clone(),
                     env: std::iter::once((
                         "PATH".into(),
                         crate::agent_cli::augmented_path(&path, &home),
                     ))
-                    .chain(ctx.execution.environment())
+                    .chain(resolved_env.values)
                     .collect(),
                     working_dir: ctx.execution.cwd.clone(),
                     name: command.to_owned(),
@@ -82,7 +83,7 @@ impl Adapter for CliAdapter {
                     format!("执行脚本 {command}"),
                     None,
                 );
-                let invocation = invoke_tool(
+                let mut invocation = invoke_tool(
                     &tool,
                     &args,
                     ctx.run_dir,
@@ -91,6 +92,21 @@ impl Adapter for CliAdapter {
                     cp.max_output_chars,
                 )
                 .await;
+                if !resolved_env.secret_values.is_empty() {
+                    let secrets: Vec<&str> = resolved_env
+                        .secret_values
+                        .iter()
+                        .map(String::as_str)
+                        .collect();
+                    invocation.stdout =
+                        crate::privacy::output(&invocation.stdout, secrets.iter().copied());
+                    invocation.stderr =
+                        crate::privacy::output(&invocation.stderr, secrets.iter().copied());
+                    if let Some(err) = invocation.error.as_deref() {
+                        invocation.error =
+                            Some(crate::privacy::output(err, secrets.iter().copied()));
+                    }
+                }
                 emit_progress(
                     &ctx.progress,
                     ctx.bot_id,

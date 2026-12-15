@@ -490,6 +490,7 @@ async fn consult_model(
         cli_id,
         command: binary.to_string_lossy().into_owned(),
         model,
+        env: Default::default(),
     };
     let check = comparison.is_none();
     let prompt = comparison.unwrap_or_else(|| "只回复 OK".into());
@@ -562,10 +563,21 @@ async fn pty_spawn(
         .map(|b| b.name.clone())
         .unwrap_or_else(|| bot_id.clone());
     let bot_env = match bot.as_ref() {
-        Some(b) => {
-            b.config.execution.validate().map_err(|e| e.to_string())?;
-            b.config.execution.environment()
-        }
+        Some(b) => b
+            .config
+            .execution
+            .resolve_environment_with(
+                &db.get_settings()
+                    .map_err(|e| e.to_string())?
+                    .agent_runtimes
+                    .iter()
+                    .find(|runtime| runtime.cli_id == cli_id)
+                    .map(|runtime| runtime.env.clone())
+                    .unwrap_or_default(),
+            )
+            .await
+            .map_err(|e| e.to_string())?
+            .values,
         None => std::collections::BTreeMap::new(),
     };
 

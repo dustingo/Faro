@@ -2169,6 +2169,7 @@ printf '%s\n' '{"type":"result","session_id":"sess-99","result":"final answer"}'
             cli_id: "claude".into(),
             command: bin.to_string_lossy().into_owned(),
             model: "sonnet".into(),
+            env: Default::default(),
         };
         let res = execute_cli(CliExecRequest {
             env: Default::default(),
@@ -2225,6 +2226,7 @@ echo '{"event":"result","result":{"conversation_id":"conv-agy-1","status":"SUCCE
             cli_id: "agy".into(),
             command: bin.to_string_lossy().into_owned(),
             model: "gemini-4-neon-high".into(),
+            env: Default::default(),
         };
         let res = execute_cli(CliExecRequest {
             env: Default::default(),

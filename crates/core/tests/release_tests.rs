@@ -64,6 +64,7 @@ async fn stop_real_background_clis() {
             cli_id: id.into(),
             command: exe.display().to_string(),
             model: String::new(),
+            env: Default::default(),
         };
         let token = CancelToken::new();
         let stop = token.clone();

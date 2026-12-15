@@ -118,26 +118,33 @@ impl Adapter for AgentAdapter {
                     ctx.chain_context,
                     memory_enabled,
                 );
+                let resolved_env = ctx.execution.resolve_environment_with(&rt.env).await?;
                 let res = crate::agent_cli::execute_cli(crate::agent_cli::CliExecRequest {
                     runtime: rt,
                     bot_id: ctx.bot_id,
                     instruction: &effective_instruction,
                     system_prompt: &system_prompt,
                     cwd: Some(cwd),
-                    env: ctx.execution.environment(),
+                    env: resolved_env.values,
                     text_only: false,
                     timeout_seconds: Some(agent_timeout(ap.timeout_seconds)),
                     progress: ctx.progress.clone(),
                     cancel: ctx.cancel.clone(),
                 })
                 .await;
+                let secret_refs: Vec<&str> = resolved_env
+                    .secret_values
+                    .iter()
+                    .map(String::as_str)
+                    .collect();
                 return match res {
                     Ok(out) => {
+                        let clean_raw = crate::privacy::output(&out.text, secret_refs.iter().copied());
                         let parsed = if memory_enabled {
-                            crate::memory::parse_agent_memory_output(&out.text)
+                            crate::memory::parse_agent_memory_output(&clean_raw)
                         } else {
                             crate::memory::ParsedAgentMemory {
-                                clean_markdown: out.text,
+                                clean_markdown: clean_raw,
                                 delta: "changed".to_string(),
                                 next_memory: String::new(),
                             }
@@ -161,12 +168,14 @@ impl Adapter for AgentAdapter {
                         if ctx.cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
                             return Err(e);
                         }
+                        let clean_err =
+                            crate::privacy::output(&e.to_string(), secret_refs.iter().copied());
                         Ok(vec![RawObservation::new(
                             "agent_report",
                             "agent_text",
                             json!({
                                 "text": "",
-                                "error": e.to_string(),
+                                "error": clean_err,
                                 "tools_available": 0,
                                 "session": serde_json::Value::Null,
                                 "failed": 1.0,

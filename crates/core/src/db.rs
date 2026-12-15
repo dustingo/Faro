@@ -192,11 +192,24 @@ impl Database {
     pub fn open(db_path: impl AsRef<Path>) -> Result<Self> {
         let path = db_path.as_ref().to_path_buf();
         if let Some(parent) = path.parent() {
+            let existed = parent.exists();
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("failed to create db dir {}", parent.display()))?;
+            if !existed {
+                crate::privacy::enforce_private_file(parent);
+            }
         }
         let db = Self { db_path: path };
         db.init_schema()?;
+        crate::privacy::enforce_private_file(&db.db_path);
+        for suffix in ["-wal", "-shm"] {
+            let mut sidecar = db.db_path.as_os_str().to_os_string();
+            sidecar.push(suffix);
+            let sidecar_path = PathBuf::from(sidecar);
+            if sidecar_path.exists() {
+                crate::privacy::enforce_private_file(&sidecar_path);
+            }
+        }
         Ok(db)
     }
 

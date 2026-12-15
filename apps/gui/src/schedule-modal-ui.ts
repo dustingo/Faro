@@ -1,7 +1,7 @@
 import { api } from "./api";
 import { esc } from "./bot-fields";
 import { t } from "./i18n";
-import { botTypeLabel, icon } from "./icons";
+import { botTypeLabel, icon, renderBotAvatar } from "./icons";
 import {
   notify,
   pad2,
@@ -18,7 +18,11 @@ export function renderScheduleModal(): string {
   const kind = rule.split(":")[0];
   const arg = rule.slice(kind.length + 1);
   const once = kind === "once" ? arg : "";
-  const targetBots = new Set(d.botIds);
+  const ownerBot = d.botIds.length === 1 ? state.bots.find((b) => b.id === d.botIds[0]) ?? null : null;
+  const isReadonlyOwner = !d.forBot && Boolean(d.id) && ownerBot !== null;
+  const isLegacyMulti = !d.forBot && Boolean(d.id) && d.botIds.length > 1;
+  const selectedBotId =
+    d.botIds.find((id) => state.bots.some((b) => b.id === id)) ?? state.bots[0]?.id ?? "";
   const dayNames =
     state.language === "en-US"
       ? ["", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
@@ -63,36 +67,38 @@ export function renderScheduleModal(): string {
               ${[1, 2, 3, 4, 5, 6, 7].map((day) => `<button type="button" class="wd-cell ${wds.has(day) ? "active" : ""}" data-wd="${day}" aria-pressed="${wds.has(day)}">${dayNames[day]}</button>`).join("")}
             </div>
           </div>
-          ${d.forBot ? `<div class="pref-row sched-all-link-row">
-            <span class="pref-hint">${t("需要管理共享计划或批量定时？", "Need shared schedules or bulk timing?")}</span>
-            <button type="button" id="btn-sched-open-all" class="btn btn-ghost">${t("管理全部计划", "Manage all schedules")} ${icon("chevronRight", 13)}</button>
-          </div>` : `<div class="field">
-            <div class="sched-target-head">
-              <label for="sched-bot-search">${t("目标 Bots（支持多选）")}</label>
-              <div class="sched-target-tools">
-                <button type="button" id="btn-sched-select-all" class="btn btn-ghost">${t("全选", "Select all")}</button>
-                <button type="button" id="btn-sched-clear-all" class="btn btn-ghost">${t("清空", "Clear")}</button>
-              </div>
-            </div>
-            <input id="sched-bot-search" type="search" class="sched-bot-search" placeholder="${esc(t("搜索 Bot 名称…", "Filter Bots by name…"))}" />
-            <div class="check-list sched-bot-list">
-              ${state.bots
-                .map(
-                  (b) => `
-                <div class="check-option" data-sched-bot-row data-bot-name="${esc(b.name.toLowerCase())}">
-                  <div style="min-width:0;flex:1">
-                    <div style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="${esc(b.name)}">${esc(b.name)}</div>
-                    <div style="font-size:12px;color:var(--ink-muted)">${esc(botTypeLabel(b.bot_type))}${b.enabled ? "" : ` · ${t("已暂停")}`}</div>
+          ${d.forBot
+            ? `<div class="pref-row sched-all-link-row">
+                <span class="pref-hint">${t("需要查看或管理全部定时计划？", "Need to view or manage all schedules?")}</span>
+                <button type="button" id="btn-sched-open-all" class="btn btn-ghost">${t("管理全部计划", "Manage all schedules")} ${icon("chevronRight", 13)}</button>
+              </div>`
+            : isReadonlyOwner
+              ? `<div class="field">
+                  <label>${t("所属 Bot", "Bot")}</label>
+                  <div class="sched-owner-card">
+                    ${renderBotAvatar(ownerBot!.config.avatar, 26)}
+                    <div class="sched-owner-info">
+                      <div class="sched-owner-name" title="${esc(ownerBot!.name)}">${esc(ownerBot!.name)}</div>
+                      <div class="sched-owner-sub">${esc(botTypeLabel(ownerBot!.bot_type))}${ownerBot!.enabled ? "" : ` · ${t("已暂停")}`}</div>
+                    </div>
                   </div>
-                  <label class="switch">
-                    <input type="checkbox" class="sched-bot-chk" value="${esc(b.id)}" ${targetBots.has(b.id) ? "checked" : ""} />
-                    <span class="slider"></span>
-                  </label>
                 </div>`
-                )
-                .join("")}
-            </div>
-          </div>`}
+              : `<div class="field">
+                  <label for="sched-bot-select">${t("所属 Bot", "Bot")}</label>
+                  ${state.bots.length === 0
+                    ? `<div class="pref-hint">${t("暂无可用 Bot，请先创建一个 Bot。", "No Bots available yet. Create a Bot first.")}</div>`
+                    : `<select id="sched-bot-select">
+                        ${state.bots
+                          .map(
+                            (b) =>
+                              `<option value="${esc(b.id)}" ${selectedBotId === b.id ? "selected" : ""}>${esc(b.name)}${b.enabled ? "" : ` (${t("已暂停")})`}</option>`,
+                          )
+                          .join("")}
+                      </select>`}
+                  ${isLegacyMulti
+                    ? `<div class="pref-hint">${t("该历史计划原绑定了多个 Bot，保存后将转为仅绑定所选 Bot。", "This legacy schedule targeted multiple Bots. Saving will bind it to the selected Bot only.")}</div>`
+                    : ""}
+                </div>`}
           <div class="pref-row">
             <span class="pref-label">${t("启用定时")}</span>
             <label class="switch">
@@ -131,11 +137,12 @@ export function bindScheduleEvents(): void {
     const weekdays = Array.from(document.querySelectorAll<HTMLButtonElement>("[data-wd].active")).map((b) =>
       Number(b.dataset.wd),
     );
+    const selectEl = document.getElementById("sched-bot-select") as HTMLSelectElement | null;
     const botIds = state.scheduleModal?.forBot
-      ? state.scheduleModal.botIds
-      : Array.from(document.querySelectorAll<HTMLInputElement>(".sched-bot-chk"))
-          .filter((c) => c.checked)
-          .map((c) => c.value);
+      ? state.scheduleModal.botIds.slice(0, 1)
+      : selectEl
+        ? (selectEl.value ? [selectEl.value] : [])
+        : (state.scheduleModal?.botIds.slice(0, 1) ?? []);
     const val = (key: string) => document.querySelector<HTMLInputElement | HTMLSelectElement>("#rule-" + key)?.value ?? "";
     const arg =
       kind.value === "interval"
@@ -160,10 +167,9 @@ export function bindScheduleEvents(): void {
       botCount: cur.botIds.length,
     });
     const parts: string[] = [];
-    if (!state.scheduleModal?.forBot) {
-      parts.push(
-        state.language === "en-US" ? `${cur.botIds.length} selected` : `已选 ${cur.botIds.length} 个`,
-      );
+    if (!state.scheduleModal?.forBot && cur.botIds[0]) {
+      const botName = state.bots.find((b) => b.id === cur.botIds[0])?.name;
+      if (botName) parts.push(botName);
     }
     parts.push(preview.cadence);
     if (!cur.enabled) {
@@ -171,7 +177,7 @@ export function bindScheduleEvents(): void {
     } else if (preview.invalidReason) {
       parts.push(t("待完善", "Incomplete"));
     } else if (cur.botIds.length === 0) {
-      parts.push(t("未选目标将暂停", "Will save paused"));
+      parts.push(t("请先选择所属 Bot", "Select a Bot"));
     } else if (preview.nextRun) {
       parts.push(`${t("下次")} ${preview.nextRun}`);
     }
@@ -213,34 +219,23 @@ export function bindScheduleEvents(): void {
     document.getElementById(id)?.addEventListener("input", updateSummary);
     document.getElementById(id)?.addEventListener("change", updateSummary);
   }
-  document.querySelectorAll<HTMLInputElement>(".sched-bot-chk").forEach((chk) => {
-    chk.addEventListener("change", updateSummary);
-  });
 
-  const botSearch = document.getElementById("sched-bot-search") as HTMLInputElement | null;
-  botSearch?.addEventListener("input", () => {
-    const q = botSearch.value.trim().toLowerCase();
-    document.querySelectorAll<HTMLElement>("[data-sched-bot-row]").forEach((row) => {
-      const name = row.dataset.botName ?? "";
-      row.hidden = Boolean(q && !name.includes(q));
+  const botSelect = document.getElementById("sched-bot-select") as HTMLSelectElement | null;
+  if (botSelect) {
+    let lastAutoBotName = state.bots.find((b) => b.id === botSelect.value)?.name ?? "";
+    botSelect.addEventListener("change", () => {
+      const nextBotName = state.bots.find((b) => b.id === botSelect.value)?.name ?? "";
+      const nameInput = document.getElementById("sched-edit-name") as HTMLInputElement | null;
+      if (!state.scheduleModal?.id && nameInput && nextBotName) {
+        const curName = nameInput.value.trim();
+        if (!curName || curName === lastAutoBotName || curName === t("每日任务", "Daily schedule")) {
+          nameInput.value = nextBotName;
+        }
+      }
+      lastAutoBotName = nextBotName;
+      updateSummary();
     });
-  });
-  document.getElementById("btn-sched-select-all")?.addEventListener("click", () => {
-    document.querySelectorAll<HTMLElement>("[data-sched-bot-row]").forEach((row) => {
-      if (row.hidden) return;
-      const chk = row.querySelector<HTMLInputElement>(".sched-bot-chk");
-      if (chk) chk.checked = true;
-    });
-    updateSummary();
-  });
-  document.getElementById("btn-sched-clear-all")?.addEventListener("click", () => {
-    document.querySelectorAll<HTMLElement>("[data-sched-bot-row]").forEach((row) => {
-      if (row.hidden) return;
-      const chk = row.querySelector<HTMLInputElement>(".sched-bot-chk");
-      if (chk) chk.checked = false;
-    });
-    updateSummary();
-  });
+  }
 
   sync();
 
@@ -274,7 +269,17 @@ export function bindScheduleEvents(): void {
       return;
     }
 
-    const finalEnabled = cur.botIds.length > 0 && (Boolean(kind.value) || cur.weekdays.length > 0) ? cur.enabled : false;
+    if (cur.botIds.length === 0) {
+      if (errorEl) {
+        errorEl.textContent =
+          state.bots.length === 0
+            ? t("请先创建一个 Bot", "Create a Bot first")
+            : t("请选择所属 Bot", "Select a Bot");
+      }
+      return;
+    }
+
+    const finalEnabled = (Boolean(kind.value) || cur.weekdays.length > 0) ? cur.enabled : false;
     try {
       state.schedules = await api.upsertSchedule({
         recurrence: cur.recurrence,
@@ -292,13 +297,9 @@ export function bindScheduleEvents(): void {
           ? state.language === "en-US"
             ? `Saved "${name}" as paused (no weekdays selected)`
             : `未选择重复星期，计划「${name}」已保存为暂停`
-          : cur.botIds.length === 0
-            ? state.language === "en-US"
-              ? `Saved "${name}" as paused (no target Bots selected)`
-              : `未选择目标 Bot，计划「${name}」已保存并自动暂停`
-            : state.language === "en-US"
-              ? `Saved schedule "${name}"`
-              : `定时计划「${name}」已保存`,
+          : state.language === "en-US"
+            ? `Saved schedule "${name}"`
+            : `定时计划「${name}」已保存`,
       );
       requestRender();
     } catch (err) {

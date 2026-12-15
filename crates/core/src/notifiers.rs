@@ -4,6 +4,7 @@ use crate::http::HttpClient;
 use crate::models::DeliveryResult;
 use serde_json::{json, Value};
 use std::path::Path;
+use tuitui_bot::{SendImTextOptions, ToTarget, TuituiBotClient};
 
 #[allow(clippy::too_many_arguments)]
 pub async fn deliver_markdown_for_bot(
@@ -99,6 +100,31 @@ pub(crate) async fn deliver_markdown(
             continue;
         }
 
+        let is_tuitui_target = ch == "tuitui"
+            || settings.delivery_targets.iter().any(|target| {
+                target.id.trim().eq_ignore_ascii_case(&ch)
+                    && target.channel.trim().eq_ignore_ascii_case("tuitui")
+            });
+        if is_tuitui_target {
+            results.push(
+                send_tuitui(
+                    &ch,
+                    title,
+                    digest_date,
+                    summary_line,
+                    markdown,
+                    content_hash,
+                    settings,
+                    db,
+                    bot_id,
+                    dry_run,
+                    &now_iso,
+                )
+                .await?,
+            );
+            continue;
+        }
+
         let (kind, webhook_url) = match resolve_webhook_ready(
             &ch,
             settings,
@@ -163,9 +189,76 @@ fn normalize_channel_id(raw: &str) -> String {
     let trimmed = raw.trim();
     let lower = trimmed.to_ascii_lowercase();
     match lower.as_str() {
-        "file" | "feishu" | "dingtalk" | "wecom" | "generic" => lower,
+        "file" | "feishu" | "dingtalk" | "wecom" | "generic" | "tuitui" => lower,
         _ => trimmed.to_string(),
     }
+}
+
+async fn send_tuitui(
+    channel_id: &str,
+    title: &str,
+    digest_date: &str,
+    summary_line: &str,
+    markdown: &str,
+    content_hash: &str,
+    settings: &AppSettings,
+    db: &Database,
+    bot_id: &str,
+    dry_run: bool,
+    now_iso: &str,
+) -> anyhow::Result<DeliveryResult> {
+    let key = format!("{bot_id}:{channel_id}");
+    let target = settings
+        .delivery_targets
+        .iter()
+        .find(|target| target.id.trim().eq_ignore_ascii_case(channel_id) || target.channel.eq_ignore_ascii_case(channel_id));
+    let Some(target) = target else {
+        return Ok(DeliveryResult {
+            channel_id: channel_id.to_string(),
+            status: "disabled".to_string(),
+            detail: "未配置推推投递目标".to_string(),
+        });
+    };
+    if !target.enabled && !dry_run {
+        return Ok(DeliveryResult {
+            channel_id: channel_id.to_string(),
+            status: "disabled".to_string(),
+            detail: format!("投递目标「{}」已暂停", target.name),
+        });
+    }
+    if target.app_id.trim().is_empty() || target.app_secret.trim().is_empty() || target.target.trim().is_empty() {
+        return Ok(DeliveryResult {
+            channel_id: channel_id.to_string(),
+            status: "disabled".to_string(),
+            detail: "推推目标缺少 App ID、App Secret 或接收目标".to_string(),
+        });
+    }
+    let text = format!("{title} ({digest_date})\n\n{summary_line}\n\n{markdown}");
+    if dry_run {
+        return Ok(DeliveryResult {
+            channel_id: channel_id.to_string(),
+            status: "preview".to_string(),
+            detail: format!("would send to {}", target.target),
+        });
+    }
+    let to = match target.target_kind.trim().to_ascii_lowercase().as_str() {
+        "uid" => ToTarget::uid(target.target.trim())?,
+        "group" => ToTarget::group(target.target.trim())?,
+        _ => ToTarget::account(target.target.trim())?,
+    };
+    let client = TuituiBotClient::new(target.app_id.trim(), target.app_secret.trim());
+    let detail = match client.im().send_text(SendImTextOptions::new(to, text)).await {
+        Ok(_) => {
+            db.record_delivery(digest_date, &key, "sent", content_hash, "tuitui delivered", None, now_iso)?;
+            "delivered".to_string()
+        }
+        Err(err) => {
+            let detail = crate::privacy::text(&err.to_string());
+            db.record_delivery(digest_date, &key, "failed", content_hash, "tuitui failed", Some(&detail), now_iso)?;
+            return Ok(DeliveryResult { channel_id: channel_id.to_string(), status: "failed".to_string(), detail });
+        }
+    };
+    Ok(DeliveryResult { channel_id: channel_id.to_string(), status: "sent".to_string(), detail })
 }
 
 fn resolve_webhook_channel<'a>(ch: &str, settings: &'a AppSettings) -> Option<ResolvedWebhook<'a>> {

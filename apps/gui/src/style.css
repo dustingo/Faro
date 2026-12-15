@@ -1483,7 +1483,7 @@ body.is-col-resizing * {
   padding: 15px 18px;
   border-bottom: 1px solid var(--hairline);
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
   gap: 12px;
   cursor: default;
@@ -1798,6 +1798,12 @@ body.is-col-resizing * {
   .timeline-wrap { padding: 18px 14px; }
   .sheet-backdrop { align-items: flex-end; }
   .sheet:not(.confirm-sheet) { width: 100%; border-radius: 22px 22px 0 0; }
+  .settings-modal-page { display: block; }
+  .settings-sheet { width: 100%; max-height: calc(100dvh - 10px); padding: 14px; border-radius: 22px 22px 0 0; }
+  .settings-sheet-header { margin: -14px -14px 14px; padding: 14px; }
+  .settings-sidebar { position: static; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); margin-bottom: 14px; }
+  .settings-sidebar-title { grid-column: 1 / -1; }
+  .agent-runtime-grid { grid-template-columns: 1fr; }
 }
 
 /* ---- unified spec editor ---- */
@@ -2072,6 +2078,52 @@ body.is-col-resizing * {
   padding-bottom: 24px;
 }
 
+.settings-modal-page {
+  max-width: 980px;
+  display: grid;
+  grid-template-columns: 190px minmax(0, 1fr);
+  gap: 24px;
+}
+.settings-backdrop { align-items: center; }
+.settings-sheet { width: min(1040px, 94vw); max-height: min(860px, calc(100dvh - 32px)); padding: 20px; overflow-y: auto; }
+.settings-sheet-header { margin: -20px -20px 18px; padding: 16px 20px; }
+.settings-sheet-header .sheet-title { margin-bottom: 3px; }
+.settings-sidebar {
+  position: sticky;
+  top: 0;
+  align-self: start;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 4px 0;
+}
+.settings-sidebar-title {
+  padding: 6px 10px 12px;
+  font-size: 15px;
+  font-weight: 650;
+  color: var(--ink);
+}
+.settings-nav {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 34px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--ink-secondary);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.settings-nav:hover, .settings-nav.active { background: var(--active-bg); color: var(--ink); }
+.settings-modal-main { min-width: 0; }
+.agent-runtime-list { display: flex; flex-direction: column; gap: 10px; }
+.agent-runtime-row { padding: 10px; border: 1px solid var(--hairline); border-radius: 8px; background: var(--well-bg); }
+.agent-runtime-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.agent-runtime-row textarea { width: 100%; margin-top: 8px; font-family: var(--font-mono); font-size: 12px; }
+
 .settings-intro {
   margin: 0 0 18px;
   font-size: var(--fs-sm);
@@ -2218,44 +2270,41 @@ body.is-col-resizing * {
   font-size: var(--fs-sm);
 }
 
-.sched-target-head {
+.sched-bot-pill {
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sched-owner-card {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  margin-bottom: 6px;
-}
-
-.sched-target-head label {
-  margin: 0;
-}
-
-.sched-target-tools {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-}
-
-.sched-target-tools .btn {
-  height: 24px;
-  padding: 0 8px;
-  font-size: 12px;
-}
-
-.sched-bot-search {
-  margin-bottom: 8px;
-}
-
-.sched-bot-list {
-  max-height: 196px;
-  overflow-y: auto;
+  gap: 10px;
+  padding: 8px 12px;
   border: 1px solid var(--hairline);
   border-radius: 10px;
-  padding: 4px 8px;
+  background: var(--well-bg);
 }
 
-.sched-bot-list [hidden] {
-  display: none;
+.sched-owner-info {
+  min-width: 0;
+  flex: 1;
+}
+
+.sched-owner-name {
+  font-size: var(--fs-base);
+  font-weight: 500;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sched-owner-sub {
+  font-size: 12px;
+  color: var(--ink-muted);
+  margin-top: 1px;
 }
 
 .sched-all-link-row {

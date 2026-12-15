@@ -122,6 +122,9 @@ function renderContent(): string {
     bodyHtml = bot ? renderBotTimeline(bot) : `<div class="empty-state">${t("点击左上角 + 新建第一个 Bot。")}</div>`;
   } else if (state.center.kind === "automations") {
     bodyHtml = renderCenterAutomations();
+  } else if (state.center.kind === "settings") {
+    // Settings is a modal sheet. Keep the existing canvas mounted underneath it.
+    bodyHtml = "";
   } else {
     bodyHtml = renderCenterGlobalSettings();
   }
@@ -293,10 +296,11 @@ function render(): void {
   if (updateRegion("toolbar", renderToolbar(), navigating)) bindToolbar();
 
   content.className = studio ? "canvas-studio-host" : "canvas-scroll";
-  if ((!studio || navigating) && updateRegion("content", renderContent(), navigating)) {
+  const settingsOpen = state.center.kind === "settings";
+  if ((!studio || navigating) && updateRegion("content", settingsOpen ? "" : renderContent(), navigating)) {
     if (previousPage === "studio") unmountStudio();
     if (studio) mountStudio();
-    else {
+    else if (!settingsOpen) {
       bindContent(content);
       if (state.center.kind === "learning") bindLearningCenter();
     }
@@ -324,14 +328,23 @@ function render(): void {
     const mountEl = document.getElementById("terminal-mount");
     if (mountEl) attachTerminal(mountEl, state.theme, focusedTerminal);
   }
-  const sheet = state.createDraft ? "create" : state.scheduleModal ? "schedule"
+  const sheet = settingsOpen ? "settings" : state.createDraft ? "create" : state.scheduleModal ? "schedule"
     : state.confirmDialog ? "confirm" : "";
   const draft = state.createDraft;
-  const formState = draft ? JSON.stringify([draft.editing,draft.mode, draft.daily, draft.customSchedule, draft.pending, draft.error]) : "";
+  const formState = JSON.stringify([
+    sheet,
+    draft?.editing,
+    draft?.mode,
+    draft?.daily,
+    draft?.customSchedule,
+    draft?.pending,
+    draft?.error,
+  ]);
   if ((!draft || formState !== previousForm) &&
-      updateRegion("sheets", renderCreateBotModal() + renderScheduleModal() + renderConfirmDialog())) {
+      updateRegion("sheets", (settingsOpen ? renderCenterGlobalSettings() : "") + renderCreateBotModal() + renderScheduleModal() + renderConfirmDialog())) {
     bindModalEvents();
     bindScheduleEvents();
+    if (settingsOpen) bindViewsEvents();
     syncSheet(previousSheet, sheet);
   }
   if (updateRegion("menu", renderContextMenu())) {
