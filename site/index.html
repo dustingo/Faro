@@ -1,0 +1,263 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Faro · 定时跑脚本，出事再叫 AI</title>
+    <meta
+      name="description"
+      content="Faro 是面向 macOS 的本地任务与 AI Bot 工作台：日常巡检交给脚本与规则，触发告警或需要追问时再唤醒本机 AI CLI。"
+    />
+    <link rel="icon" type="image/svg+xml" href="assets/app-icon.svg" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <header class="site-header" id="site-header">
+      <div class="nav-inner">
+        <a class="brand" href="#top" aria-label="Faro">
+          <img src="assets/app-icon.svg" width="28" height="28" alt="" />
+          <span>Faro</span>
+        </a>
+        <nav class="nav-links" aria-label="Primary navigation">
+          <a href="#demo" data-i18n="navDemo">互动演示</a>
+          <a href="#flow" data-i18n="navFlow">工作方式</a>
+          <a href="#clis" data-i18n="navClis">本机 CLI</a>
+          <a href="#install" data-i18n="navInstall">安装</a>
+        </nav>
+        <div class="nav-actions">
+          <div class="lang-switch" role="group" aria-label="Language">
+            <button type="button" class="lang-btn is-active" data-lang="zh">中文</button>
+            <button type="button" class="lang-btn" data-lang="en">EN</button>
+          </div>
+          <a
+            class="nav-github"
+            href="https://github.com/dustingo/Faro"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            GitHub
+          </a>
+        </div>
+      </div>
+    </header>
+
+    <main id="top">
+      <section class="hero">
+        <div class="hero-copy">
+          <h1 data-i18n="heroTitle">定时跑脚本，出事再叫 AI</h1>
+          <p class="hero-sub" data-i18n="heroSub">
+            日常巡检由本地脚本与规则把关，零 Token 消耗。规则命中或追问旧记录时，再唤醒你的本机 AI CLI。
+          </p>
+          <div class="hero-cta-row">
+            <a
+              class="cta-primary"
+              href="https://github.com/dustingo/Faro"
+              target="_blank"
+              rel="noopener noreferrer"
+              data-i18n="heroCta"
+            >
+              前往 GitHub
+            </a>
+          </div>
+        </div>
+
+        <section class="demo-stage" id="demo" aria-label="Interactive Faro workspace">
+          <div class="app-window" id="faro-app-window" data-app-theme="dark">
+            <aside class="app-rail" aria-label="Workspace sidebar">
+              <div class="rail-top">
+                <div class="traffic-lights" aria-hidden="true">
+                  <span class="tl tl-red"></span>
+                  <span class="tl tl-amber"></span>
+                  <span class="tl tl-green"></span>
+                </div>
+                <span class="rail-brand">Faro</span>
+                <div class="rail-tools">
+                  <button
+                    type="button"
+                    class="rail-icon-btn"
+                    id="app-btn-search"
+                    title="⌘K"
+                    aria-label="Search runs and Bots"
+                  >
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <circle cx="11" cy="11" r="7" />
+                      <path d="m20 20-3.5-3.5" />
+                    </svg>
+                  </button>
+                  <button
+                    type="button"
+                    class="rail-icon-btn"
+                    id="app-btn-theme"
+                    aria-label="Toggle app theme"
+                  >
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M19.5 14.5A8 8 0 0 1 9.5 4.5a8 8 0 1 0 10 10z" />
+                    </svg>
+                  </button>
+                </div>
+              </div>
+
+              <div class="rail-nav">
+                <button type="button" class="rail-nav-btn" id="nav-inbox">
+                  <span class="rail-nav-left">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M3 13 6 5h12l3 8v6H3z" />
+                      <path d="M3 13h5l2 3h4l2-3h5" />
+                    </svg>
+                    <span data-i18n="appInbox">收件箱</span>
+                  </span>
+                  <span class="rail-count" id="rail-unread-count">2</span>
+                </button>
+                <button type="button" class="rail-nav-btn" id="nav-watchroom">
+                  <span class="rail-nav-left">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <circle cx="12" cy="12" r="9" />
+                      <path d="M12 12 17.5 6.5" />
+                      <circle cx="12" cy="12" r="4.2" />
+                    </svg>
+                    <span data-i18n="appWatchroom">值班室</span>
+                  </span>
+                </button>
+              </div>
+
+              <div class="rail-section-head">
+                <span>Bots</span>
+                <span class="rail-hint" data-i18n="appClickSwitch">点击切换</span>
+              </div>
+
+              <div class="rail-bot-list" id="rail-bot-list"></div>
+
+              <div class="rail-footer">
+                <span class="rail-db-hint">~/Library/Application Support/Faro</span>
+              </div>
+            </aside>
+
+            <div class="app-main">
+              <div class="app-toolbar" id="app-toolbar"></div>
+              <div class="app-body" id="app-body"></div>
+              <div class="app-followup" id="app-followup"></div>
+            </div>
+
+            <div class="app-overlay" id="app-overlay" hidden></div>
+            <div class="app-toast" id="app-toast" role="status" aria-live="polite" hidden></div>
+          </div>
+          <p class="demo-caption" data-i18n="demoHint">
+            可直接在上方窗口中切换 Bot、点「立即运行」触发告警联动、查看值班室，或在底部输入问题体验续接追问。
+          </p>
+        </section>
+      </section>
+
+      <section class="section" id="flow">
+        <div class="section-head">
+          <h2 data-i18n="flowTitle">先用规则筛选，再决定要不要叫模型</h2>
+          <p class="section-sub" data-i18n="flowSub">
+            每次执行都拆成「观察、判定、投递」三步。切换下面三种常见场景，看 Faro 在本地如何流转数据。
+          </p>
+        </div>
+
+        <div class="segmented-bar" id="flow-tabs" role="tablist" aria-label="Pipeline scenarios">
+          <button type="button" class="seg-btn is-active" role="tab" aria-selected="true" data-flow="normal" data-i18n="flowTabNormal">
+            正常巡检 · 0 Token
+          </button>
+          <button type="button" class="seg-btn" role="tab" aria-selected="false" data-flow="alert" data-i18n="flowTabAlert">
+            规则告警 · 唤醒 AI
+          </button>
+          <button type="button" class="seg-btn" role="tab" aria-selected="false" data-flow="followup" data-i18n="flowTabFollowup">
+            事后追问 · 续接现场
+          </button>
+        </div>
+
+        <div class="flow-grid" id="flow-grid"></div>
+      </section>
+
+      <section class="section" id="clis">
+        <div class="section-head">
+          <h2 data-i18n="clisTitle">直接复用你本机已登录的 15 种 AI CLI</h2>
+          <p class="section-sub" data-i18n="clisSub">
+            每个 Bot 各自保存要用的 CLI 和模型，沿用终端里现有的登录态、工具、MCP 和 Skill，无需另填 API Key。
+          </p>
+        </div>
+        <div class="cli-grid" id="cli-grid"></div>
+      </section>
+
+      <section class="section" id="architecture">
+        <div class="editorial-split">
+          <div class="editorial-col">
+            <h2 data-i18n="archLeftTitle">按北京时间值守，只发值得看的消息</h2>
+            <p data-i18n="archLeftBody">
+              定时计划支持指定星期、固定间隔、每月日期、单次执行和五段 Cron。关掉主窗口后 Faro 会留在菜单栏继续调度，服务器或无头环境也可以运行 faro daemon。
+            </p>
+            <p data-i18n="archLeftBody2">
+              飞书、钉钉、企业微信、通用 Webhook 和本地 Markdown 报告各自配置最低触发级别，并按内容指纹去重，避免同一条故障每五分钟刷一次屏。
+            </p>
+          </div>
+          <div class="editorial-col">
+            <h2 data-i18n="archRightTitle">数据全在本地，不写 .env 明文</h2>
+            <p data-i18n="archRightBody">
+              桌面端与命令行共用同一个 Rust 核心和 SQLite 工作区。数据目录收紧为 0700、数据库文件收紧为 0600，启动时不会反复弹出钥匙串密码框。
+            </p>
+            <p data-i18n="archRightBody2">
+              Bot 环境变量只在拉起子进程时注入内存，支持 ${VAR} 宿主机变量和 op:// 1Password 引用，并在输出日志与导出记录中自动脱敏。
+            </p>
+          </div>
+        </div>
+      </section>
+
+      <section class="section" id="install">
+        <div class="section-head">
+          <h2 data-i18n="installTitle">几条命令即可运行</h2>
+          <p class="section-sub" data-i18n="installSub">
+            面向 Apple Silicon Mac。构建桌面端需要 Xcode 命令行工具、Rust 1.85+ 和 Node.js 24。
+          </p>
+        </div>
+
+        <div class="segmented-bar" id="install-tabs" role="tablist" aria-label="Install options">
+          <button type="button" class="seg-btn is-active" role="tab" aria-selected="true" data-install="desktop" data-i18n="installTabDesktop">
+            桌面端源码启动
+          </button>
+          <button type="button" class="seg-btn" role="tab" aria-selected="false" data-install="cli" data-i18n="installTabCli">
+            命令行与守护进程
+          </button>
+        </div>
+
+        <div class="code-panel">
+          <div class="code-panel-head">
+            <span class="code-panel-label" id="install-label">macOS Apple Silicon · faro-gui</span>
+            <button type="button" class="copy-btn" id="install-copy-btn" data-i18n="copyBtn">复制命令</button>
+          </div>
+          <pre><code id="install-code"></code></pre>
+        </div>
+
+        <div class="doc-links">
+          <a href="https://github.com/dustingo/Faro/blob/main/docs/product-direction.md" target="_blank" rel="noopener noreferrer" data-i18n="docProduct">产品设计</a>
+          <a href="https://github.com/dustingo/Faro/blob/main/docs/10-architecture-overview.md" target="_blank" rel="noopener noreferrer" data-i18n="docArch">架构说明</a>
+          <a href="https://github.com/dustingo/Faro/blob/main/docs/metrics-and-rules.md" target="_blank" rel="noopener noreferrer" data-i18n="docMetrics">指标与告警</a>
+          <a href="https://github.com/dustingo/Faro/blob/main/docs/operations.md" target="_blank" rel="noopener noreferrer" data-i18n="docOps">安装与维护</a>
+        </div>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <div class="footer-inner">
+        <div class="footer-brand">
+          <img src="assets/app-icon.svg" width="22" height="22" alt="" />
+          <span>Faro</span>
+          <span class="footer-meta">MIT License · v0.3.0-beta.1</span>
+        </div>
+        <div class="footer-links">
+          <a href="https://github.com/dustingo/Faro" target="_blank" rel="noopener noreferrer">GitHub</a>
+          <a href="https://github.com/dustingo/Faro/blob/main/README.zh-CN.md" target="_blank" rel="noopener noreferrer">README (中文)</a>
+          <a href="https://github.com/dustingo/Faro/blob/main/README.md" target="_blank" rel="noopener noreferrer">README (EN)</a>
+        </div>
+      </div>
+    </footer>
+
+    <script src="app.js"></script>
+  </body>
+</html>
