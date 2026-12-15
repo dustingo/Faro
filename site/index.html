@@ -52,7 +52,7 @@
         <div class="hero-copy">
           <h1 data-i18n="heroTitle">让本地脚本和 AI 组队值守</h1>
           <p class="hero-sub" data-i18n="heroSub">
-            定时执行、多 Bot 联动编排、随时对照分屏追问，还能把日常经验沉淀为本机 Skill。
+            平时跑轻量脚本巡检，发现异常再自动拉起 AI 排查，随时分屏追问，还能把常用套路存成 Skill。
           </p>
           <div class="hero-cta-row">
             <a
@@ -167,16 +167,16 @@
             <div class="app-toast" id="app-toast" role="status" aria-live="polite" hidden></div>
           </div>
           <p class="demo-caption" data-i18n="demoHint">
-            可在上方窗口切换编排树里的 Bot、调整联动触发条件并点「立即运行」、在底部提问拉起左右对照分屏终端，或进入值班室与学习中心体验 Skill 提炼。
+            试试在上方点选联动节点与「立即运行」，在底部提问拉起左右分屏终端，或切到值班室与学习中心。
           </p>
         </section>
       </section>
 
       <section class="section" id="flow">
         <div class="section-head">
-          <h2 data-i18n="flowTitle">从定时值守到经验沉淀的完整闭环</h2>
+          <h2 data-i18n="flowTitle">把巡检、追问和经验复用串起来</h2>
           <p class="section-sub" data-i18n="flowSub">
-            切换下面三种工作流，看 Faro 如何把多 Bot 联动编排、对照分屏追问与 Skill 学习串成一条线。
+            切换下面三个场景，看看 Faro 怎么把单次脚本变成会协作的值守小队。
           </p>
         </div>
 
@@ -198,21 +198,21 @@
       <section class="section" id="clis">
         <div class="editorial-split">
           <div class="editorial-col">
-            <h2 data-i18n="clisTitle">完全调用你本机环境的 AI CLI</h2>
+            <h2 data-i18n="clisTitle">直接复用你本机装好的 AI CLI</h2>
             <p data-i18n="clisBody">
-              Faro 不要求额外填 API Key，也不限制 CLI 权限。它直接调用你终端里已登录的本地 AI CLI，完整沿用你现有的账号体系、本地工具、MCP 服务、工作区信任和 Skills。
+              不用再填一遍 API Key。Faro 直接拉起你终端里已经登录的本地 AI CLI，原有账号、工具、MCP 和 Skills 都能接着用。
             </p>
             <p data-i18n="clisCommon">
-              常见可直接配合使用的本机工具包括 Claude Code、Codex、Gemini CLI、Cursor Agent、Pi 等。
+              常见支持：Claude Code、Codex、Gemini CLI、Cursor Agent、Pi 等。
             </p>
           </div>
           <div class="editorial-col">
-            <h2 data-i18n="clisRightTitle">每个 Bot 独立选模型、互不干扰</h2>
+            <h2 data-i18n="clisRightTitle">每个 Bot 各自选模型，互不打架</h2>
             <p data-i18n="clisRightBody">
-              你可以让上游巡检跑零 Token 的本地脚本，让根因分析走 Claude Code，让晨报摘要走 Codex，也可以在「全局设置」里为多个 Bot 共享同一套代理或运行环境变量。
+              前置巡检跑不花钱的本地脚本，根因排查交给 Claude Code，日报整理交给 Codex；需要统一代理或环境变量，在全局设置里配一次就行。
             </p>
             <p data-i18n="clisRightBody2">
-              对着任意历史记录追问时，还能随时切换另一个本地 CLI 或模型继续对话。
+              对着历史记录继续追问时，随时可以换另一个本地 CLI 或模型接着聊。
             </p>
           </div>
         </div>
@@ -221,21 +221,21 @@
       <section class="section" id="architecture">
         <div class="editorial-split">
           <div class="editorial-col">
-            <h2 data-i18n="archLeftTitle">按北京时间值守，只发值得看的消息</h2>
+            <h2 data-i18n="archLeftTitle">静默值守，只在真有事时打扰你</h2>
             <p data-i18n="archLeftBody">
-              定时计划支持指定星期、固定间隔、每月日期、单次执行和五段 Cron。关掉主窗口后 Faro 会留在菜单栏继续调度，服务器或无头环境也可以运行 faro daemon。
+              按你的计划自动在后台值班，关掉窗口也留在菜单栏继续跑，服务器无桌面环境也能常驻。
             </p>
             <p data-i18n="archLeftBody2">
-              飞书、钉钉、企业微信、通用 Webhook 和本地 Markdown 报告各自配置最低触发级别，并按内容指纹去重，避免同一条故障连续刷屏。
+              飞书、钉钉、企业微信和 Webhook 各管各的通知门槛，同一条异常自动去重，不把群聊刷屏。
             </p>
           </div>
           <div class="editorial-col">
-            <h2 data-i18n="archRightTitle">数据全在本地，不写 .env 明文</h2>
+            <h2 data-i18n="archRightTitle">数据不出本机，零遥测</h2>
             <p data-i18n="archRightBody">
-              桌面端与命令行共用同一个 Rust 核心和 SQLite 工作区。数据目录收紧为 0700、数据库文件收紧为 0600，启动时不会反复弹出钥匙串密码框。
+              没有云端中转，不收集任何遥测。所有运行记录、配置和历史会话都安安静静留在你自己的设备里。
             </p>
             <p data-i18n="archRightBody2">
-              Bot 环境变量只在拉起子进程时注入内存，支持 ${VAR} 宿主机变量和 op:// 1Password 引用，并在输出日志与导出记录中自动脱敏。
+              用到的密钥只在运行前注入内存，日志和导出内容自动打码，不把明文留在磁盘上。
             </p>
           </div>
         </div>
@@ -245,7 +245,7 @@
         <div class="section-head">
           <h2 data-i18n="installTitle">几条命令即可运行</h2>
           <p class="section-sub" data-i18n="installSub">
-            桌面端面向 Apple Silicon Mac。从源码构建需要 Xcode 命令行工具、Rust 1.85+ 和 Node.js 24。
+            桌面端面向 Apple Silicon Mac，从源码构建需要 Xcode 命令行工具、Rust 1.85+ 和 Node.js 24。
           </p>
         </div>
 
