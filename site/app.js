@@ -27,6 +27,20 @@ const AVATARS = {
       "..OCCCCCCCCCCCCO..", "..OOcCCCCCCCCcOO..",
     ],
   },
+  shiba: {
+    bg: "#422b31",
+    pal: {
+      O: "#161412", C: "#d89c52", c: "#af7835", W: "#f2ece1", I: "#f2d6b6",
+      B: "#261d18", E: "#141214", e: "#ffffff", K: "#ea8f9a",
+      S: "#c96879", s: "#944553",
+    },
+    rows: [
+      "..OO..........OO..", ".OCcO........OcCO.", ".OCIOOOOOOOOOOICO.",
+      ".OCcCCCCCCCCCCcCO.", ".OCCWWCCCCCCWWCCO.", ".OCCeEOCCCCeEOCCO.",
+      ".OCCEECCCCCCEECCO.", ".OCWWCKWBBWKCWWCO.", ".OCWWWWWWWWWWWWCO.",
+      "..OOWWWWWWWWWWOO..", "...OOcCCCCCCcOO...",
+    ],
+  },
   cat: {
     bg: "#213336",
     pal: {
@@ -53,20 +67,6 @@ const AVATARS = {
       ".OCcCCCCCCCCCCcCO.", ".OCCCCCCCCCCCCCCO.", ".OCCeEOCCCCeEOCCO.",
       ".OCCEECCCCCCEECCO.", ".OCKCCWWBBWWCCKCO.", ".OCCCCWWWWWWCCCCO.",
       "..OCCcWWWWWWcCCO..", "...OOCCCCCCCCOO...",
-    ],
-  },
-  shiba: {
-    bg: "#422b31",
-    pal: {
-      O: "#161412", C: "#d89c52", c: "#af7835", W: "#f2ece1", I: "#f2d6b6",
-      B: "#261d18", E: "#141214", e: "#ffffff", K: "#ea8f9a",
-      S: "#c96879", s: "#944553",
-    },
-    rows: [
-      "..OO..........OO..", ".OCcO........OcCO.", ".OCIOOOOOOOOOOICO.",
-      ".OCcCCCCCCCCCCcCO.", ".OCCWWCCCCCCWWCCO.", ".OCCeEOCCCCeEOCCO.",
-      ".OCCEECCCCCCEECCO.", ".OCWWCKWBBWKCWWCO.", ".OCWWWWWWWWWWWWCO.",
-      "..OOWWWWWWWWWWOO..", "...OOcCCCCCCcOO...",
     ],
   },
   panda: {
@@ -113,31 +113,36 @@ function renderAvatarSvg(key) {
 const UI_TEXT = {
   zh: {
     navDemo: "互动演示",
-    navFlow: "工作方式",
-    navClis: "本机 CLI",
+    navFlow: "核心能力",
+    navClis: "本机环境",
     navInstall: "安装",
-    heroTitle: "定时跑脚本，出事再叫 AI",
-    heroSub: "日常巡检由本地脚本与规则把关，零 Token 消耗。规则命中或追问旧记录时，再唤醒你的本机 AI CLI。",
+    heroTitle: "让本地脚本和 AI 组队值守",
+    heroSub: "定时执行、多 Bot 联动编排、随时对照分屏追问，还能把日常经验沉淀为本机 Skill。",
     heroCta: "前往 GitHub",
     appInbox: "收件箱",
     appWatchroom: "值班室",
-    appClickSwitch: "点击切换",
-    demoHint: "可直接在上方窗口中切换 Bot、点「立即运行」触发告警联动、查看值班室，或在底部输入问题体验续接追问。",
-    flowTitle: "先用规则筛选，再决定要不要叫模型",
-    flowSub: "每次执行都拆成「观察、判定、投递」三步。切换下面三种常见场景，看 Faro 在本地如何流转数据。",
-    flowTabNormal: "正常巡检 · 0 Token",
-    flowTabAlert: "规则告警 · 唤醒 AI",
-    flowTabFollowup: "事后追问 · 续接现场",
-    clisTitle: "直接复用你本机已登录的 15 种 AI CLI",
-    clisSub: "每个 Bot 各自保存要用的 CLI 和模型，沿用终端里现有的登录态、工具、MCP 和 Skill，无需另填 API Key。",
+    appLearning: "学习中心",
+    appChainTree: "含联动编排",
+    demoHint: "可在上方窗口切换编排树里的 Bot、调整联动触发条件并点「立即运行」、在底部提问拉起左右对照分屏终端，或进入值班室与学习中心体验 Skill 提炼。",
+    flowTitle: "从定时值守到经验沉淀的完整闭环",
+    flowSub: "切换下面三种工作流，看 Faro 如何把多 Bot 联动编排、对照分屏追问与 Skill 学习串成一条线。",
+    flowTabChain: "多 Bot 联动编排",
+    flowTabSplit: "左右对照分屏追问",
+    flowTabSkill: "学习中心沉淀 Skill",
+    clisTitle: "完全调用你本机环境的 AI CLI",
+    clisBody: "Faro 不要求额外填 API Key，也不限制 CLI 权限。它直接调用你终端里已登录的本地 AI CLI，完整沿用你现有的账号体系、本地工具、MCP 服务、工作区信任和 Skills。",
+    clisCommon: "常见可直接配合使用的本机工具包括 Claude Code、Codex、Gemini CLI、Cursor Agent、Pi 等。",
+    clisRightTitle: "每个 Bot 独立选模型、互不干扰",
+    clisRightBody: "你可以让上游巡检跑零 Token 的本地脚本，让根因分析走 Claude Code，让晨报摘要走 Codex，也可以在「全局设置」里为多个 Bot 共享同一套代理或运行环境变量。",
+    clisRightBody2: "对着任意历史记录追问时，还能随时切换另一个本地 CLI 或模型继续对话。",
     archLeftTitle: "按北京时间值守，只发值得看的消息",
     archLeftBody: "定时计划支持指定星期、固定间隔、每月日期、单次执行和五段 Cron。关掉主窗口后 Faro 会留在菜单栏继续调度，服务器或无头环境也可以运行 faro daemon。",
-    archLeftBody2: "飞书、钉钉、企业微信、通用 Webhook 和本地 Markdown 报告各自配置最低触发级别，并按内容指纹去重，避免同一条故障每五分钟刷一次屏。",
+    archLeftBody2: "飞书、钉钉、企业微信、通用 Webhook 和本地 Markdown 报告各自配置最低触发级别，并按内容指纹去重，避免同一条故障连续刷屏。",
     archRightTitle: "数据全在本地，不写 .env 明文",
     archRightBody: "桌面端与命令行共用同一个 Rust 核心和 SQLite 工作区。数据目录收紧为 0700、数据库文件收紧为 0600，启动时不会反复弹出钥匙串密码框。",
     archRightBody2: "Bot 环境变量只在拉起子进程时注入内存，支持 ${VAR} 宿主机变量和 op:// 1Password 引用，并在输出日志与导出记录中自动脱敏。",
     installTitle: "几条命令即可运行",
-    installSub: "面向 Apple Silicon Mac。构建桌面端需要 Xcode 命令行工具、Rust 1.85+ 和 Node.js 24。",
+    installSub: "桌面端面向 Apple Silicon Mac。从源码构建需要 Xcode 命令行工具、Rust 1.85+ 和 Node.js 24。",
     installTabDesktop: "桌面端源码启动",
     installTabCli: "命令行与守护进程",
     copyBtn: "复制命令",
@@ -147,16 +152,15 @@ const UI_TEXT = {
     docMetrics: "指标与告警",
     docOps: "安装与维护",
     runNow: "立即运行",
-    running: "运行中...",
+    running: "联动执行中...",
     compareBtn: "对比记录",
-    jumpAnalyst: "查看故障分析",
     filterAll: "全部",
     filterUnread: "未读",
     filterAlert: "异常",
     filterStarred: "收藏",
-    simulateEscalation: "模拟告警联动",
-    watchroomHint: "点击小动物直接进入对应 Bot 详情，黄色虚线表示上游告警正在联动下游 AI Bot。",
-    followupPlaceholder: "针对当前运行记录继续提问，按 Enter 发送...",
+    simulateEscalation: "回放链式联动",
+    watchroomHint: "点击小动物直接进入对应 Bot 详情，黄色虚线表示「磁盘巡检 -> 故障分析 -> 值班汇总」正在联动交接。",
+    followupPlaceholder: "对这次结果继续提问…",
     compareTitle: "对比两次运行",
     analyzeDiffBtn: "用 AI 分析差异",
     searchPlaceholder: "搜索 Bot 名称、输出或日志...",
@@ -167,31 +171,36 @@ const UI_TEXT = {
   },
   en: {
     navDemo: "Demo",
-    navFlow: "Flow",
-    navClis: "Local CLIs",
+    navFlow: "Workflows",
+    navClis: "Local CLI",
     navInstall: "Install",
-    heroTitle: "Scripts on schedule. AI when it matters.",
-    heroSub: "Routine checks run as local scripts with alert rules at zero token cost. Call your local AI CLI only when a rule fires or you follow up.",
+    heroTitle: "Your local crew of Bots, always on watch.",
+    heroSub: "Schedule scripts and local AI CLIs, chain them into workflows, follow up side by side, and turn runs into reusable Skills.",
     heroCta: "View on GitHub",
     appInbox: "Inbox",
     appWatchroom: "Watchroom",
-    appClickSwitch: "Click to open",
-    demoHint: "Switch Bots inside the window, click Run now to trigger a chained AI escalation, open Watchroom, or ask a follow-up question below.",
-    flowTitle: "Filter with rules first, call a model only when needed",
-    flowSub: "Every run follows three stages: observe, judge, and notify. Switch scenarios below to see how data moves locally.",
-    flowTabNormal: "Healthy check · 0 tokens",
-    flowTabAlert: "Alert fires · AI wakes",
-    flowTabFollowup: "Follow-up · Resume context",
-    clisTitle: "Reuses 15 local AI CLIs already signed in on your Mac",
-    clisSub: "Each Bot keeps its own CLI and model and inherits your existing terminal login, tools, MCP servers, and skills with no extra API key.",
+    appLearning: "Learning",
+    appChainTree: "Chained tree",
+    demoHint: "Switch Bots in the chain tree, tweak the trigger condition and click Run now, ask a follow-up to open the side-by-side split terminal, or inspect Learning Center and Watchroom.",
+    flowTitle: "One local loop from scheduled runs to reusable Skills",
+    flowSub: "Switch workflows below to see how chained orchestration, side-by-side follow-ups, and Skill distillation fit together.",
+    flowTabChain: "Chained Bot orchestration",
+    flowTabSplit: "Side-by-side follow-up",
+    flowTabSkill: "Distill into Skills",
+    clisTitle: "Runs directly on your local AI CLI environment",
+    clisBody: "Faro needs no separate API keys and never restricts CLI permissions. It invokes the AI CLIs already signed in on your machine, keeping your account, local tools, MCP servers, workspace trust, and skills intact.",
+    clisCommon: "Common local CLIs include Claude Code, Codex, Gemini CLI, Cursor Agent, Pi, and more.",
+    clisRightTitle: "Each Bot picks its own CLI and model",
+    clisRightBody: "Keep upstream checks as local scripts, route root-cause analysis to Claude Code, summarize digests with Codex, or share proxy and environment profiles across Bots in Settings.",
+    clisRightBody2: "When following up on any past run, you can switch to another local CLI or model at any time.",
     archLeftTitle: "Scheduled in UTC+8, delivered without noise",
-    archLeftBody: "Run tasks on weekdays, fixed intervals, monthly dates, one-off times, or five-field cron. Closing the window leaves Faro in the menu bar, or run faro daemon headless.",
+    archLeftBody: "Run tasks on weekdays, fixed intervals, monthly dates, one-off times, or five-field cron. Closing the window leaves Faro active in the menu bar, or run faro daemon headless.",
     archLeftBody2: "Route alerts by minimum severity and content fingerprint deduplication to Feishu, DingTalk, WeCom, generic webhooks, or Markdown files.",
     archRightTitle: "Local SQLite workspace, zero plaintext .env",
     archRightBody: "Both desktop and CLI share one Rust core and SQLite store with 0700 directory and 0600 database permissions and zero Keychain password prompts.",
     archRightBody2: "Bot environment variables stay in memory only at child spawn, support ${VAR} and op:// 1Password lookups, and are redacted from logs and exports.",
     installTitle: "Run from source in three commands",
-    installSub: "Targets Apple Silicon Macs. Building from source requires Xcode Command Line Tools, Rust 1.85+, and Node.js 24.",
+    installSub: "Desktop app targets Apple Silicon Macs. Building from source requires Xcode Command Line Tools, Rust 1.85+, and Node.js 24.",
     installTabDesktop: "Desktop app",
     installTabCli: "CLI & daemon",
     copyBtn: "Copy",
@@ -201,16 +210,15 @@ const UI_TEXT = {
     docMetrics: "Metrics & rules",
     docOps: "Operations",
     runNow: "Run now",
-    running: "Running...",
+    running: "Running chain...",
     compareBtn: "Compare runs",
-    jumpAnalyst: "Open Incident Analyst",
     filterAll: "All",
     filterUnread: "Unread",
-    filterAlert: "Alerts",
+    filterAlert: "Issues",
     filterStarred: "Starred",
-    simulateEscalation: "Simulate escalation",
-    watchroomHint: "Click any animal to inspect its Bot. The dashed gold path shows an active upstream alert waking an AI Bot.",
-    followupPlaceholder: "Ask a follow-up about this exact run and press Enter...",
+    simulateEscalation: "Replay chain",
+    watchroomHint: "Click any animal to inspect its Bot. Dashed gold paths show the live Disk Watch -> Incident Analyst -> Ops Digest chain.",
+    followupPlaceholder: "Ask about this result…",
     compareTitle: "Compare runs",
     analyzeDiffBtn: "Analyze diff with AI",
     searchPlaceholder: "Search Bots, reports, or logs...",
@@ -221,139 +229,132 @@ const UI_TEXT = {
   },
 };
 
-const CLIS = [
-  { name: "Claude Code", cmd: "claude" },
-  { name: "Codex", cmd: "codex" },
-  { name: "Gemini CLI", cmd: "gemini" },
-  { name: "Antigravity", cmd: "agy" },
-  { name: "Pi", cmd: "pi" },
-  { name: "OpenCode", cmd: "opencode" },
-  { name: "Qwen Code", cmd: "qwen" },
-  { name: "Cursor Agent", cmd: "cursor-agent" },
-  { name: "GitHub Copilot", cmd: "copilot" },
-  { name: "Grok CLI", cmd: "grok" },
-  { name: "Kimi Code", cmd: "kimi" },
-  { name: "Amp", cmd: "amp" },
-  { name: "Droid", cmd: "droid" },
-  { name: "Crush", cmd: "crush" },
-  { name: "Goose", cmd: "goose" },
-];
+const WHEN_LABELS = {
+  on_attention: { zh: "异常时", en: "On alert" },
+  on_findings: { zh: "有新发现", en: "On findings" },
+  on_failure: { zh: "失败时", en: "On failure" },
+  always: { zh: "完成后", en: "Always" },
+};
 
 const FLOW_SCENARIOS = {
-  normal: {
+  chain: {
     zh: [
       {
-        title: "1. 观察（脚本 / 探测）",
-        desc: "cron 每 15 分钟执行一次本地脚本，原样保存退出码与指标，不调用任何大模型。",
-        code: "$ /usr/local/bin/check-disk.sh\nFARO_METRIC disk_pct=62\nexit_code=0 · 42ms",
-      },
-      {
-        title: "2. 判定（确定性规则）",
-        desc: "检查已保存的观察值。disk_pct=62 未命中规则 disk_pct > 85（连续 2 次），本次判定全部正常。",
-        code: "rule: disk_pct > 85 (x2)\nobserved: 62 -> pass\nfindings: 0 · tokens: 0",
-      },
-      {
-        title: "3. 投递与沉淀",
-        desc: "仅静默写入 SQLite 历史记录。没有误报，也不打扰飞书群或桌面通知。",
-        code: "notify: skipped (below min severity)\nupstream_trigger: idle\nwritten: faro.db#run_418",
-      },
-    ],
-    en: [
-      {
-        title: "1. Observe (script or probe)",
-        desc: "A local script runs on schedule and stores its exit code and metrics verbatim, without touching an LLM.",
-        code: "$ /usr/local/bin/check-disk.sh\nFARO_METRIC disk_pct=62\nexit_code=0 · 42ms",
-      },
-      {
-        title: "2. Judge (deterministic rules)",
-        desc: "Rules evaluate the stored metrics. disk_pct=62 does not match disk_pct > 85 twice in a row.",
-        code: "rule: disk_pct > 85 (x2)\nobserved: 62 -> pass\nfindings: 0 · tokens: 0",
-      },
-      {
-        title: "3. Store without noise",
-        desc: "The record is saved to SQLite for later trends and diffs, while Feishu and desktop alerts stay quiet.",
-        code: "notify: skipped (below min severity)\nupstream_trigger: idle\nwritten: faro.db#run_418",
-      },
-    ],
-  },
-  alert: {
-    zh: [
-      {
-        title: "1. 观察（连续异常样本）",
-        desc: "磁盘巡检连续两次输出超过阈值，Faro 将原始日志与指标落盘。",
-        code: "$ /usr/local/bin/check-disk.sh\nFARO_METRIC disk_pct=89\nWARN /var/log/nginx +14.2 GB",
+        title: "1. 上游节点执行并打标",
+        desc: "上游 Bot 可以是脚本、HTTP 探测或另一个 AI 任务，原样保存输出、指标和严重级别。",
+        code: "disk-watch (cli_task)\nFARO_METRIC disk_pct=89\njudge: disk_pct > 85 -> HIGH",
         tone: "gold",
       },
       {
-        title: "2. 判定（命中高危结论）",
-        desc: "规则连续两次命中，生成「高」级别结论，满足下游 AI Bot 的触发条件。",
-        code: "rule: disk_pct > 85 (2/2)\nseverity: HIGH\ntrigger: on_attention -> analyst",
+        title: "2. 按条件自动交接",
+        desc: "下游 Bot 声明上游与触发条件（异常时 / 有新发现 / 失败时 / 完成后），保存时自动检查成环。",
+        code: "chain: disk -> analyst\nwhen: on_attention\npayload: reason + latest delta",
         tone: "gold",
       },
       {
-        title: "3. 唤醒本机 AI 并投递",
-        desc: "仅把本次摘要与变化传给 Claude Code 定位大文件，并将根因与清理建议推送到飞书。",
-        code: "claude -p --model sonnet\ncause: nginx access.log (+14.2G)\nfeishu: delivered (dedupe ok)",
+        title: "3. 多级联动与去重送达",
+        desc: "「故障分析」用本机 Claude Code 查完根因后，再交接给「值班汇总」整理并发往飞书群。",
+        code: "analyst -> ops-digest\nwhen: always (depth 2/5)\nfeishu: sent (deduped)",
         tone: "emerald",
       },
     ],
     en: [
       {
-        title: "1. Observe (consecutive spike)",
-        desc: "The disk check prints two consecutive samples over 85% and persists raw stdout and metrics.",
-        code: "$ /usr/local/bin/check-disk.sh\nFARO_METRIC disk_pct=89\nWARN /var/log/nginx +14.2 GB",
+        title: "1. Upstream Bot runs and scores",
+        desc: "An upstream Bot can be a script, HTTP probe, or AI task. Outputs, metrics, and findings are stored verbatim.",
+        code: "disk-watch (cli_task)\nFARO_METRIC disk_pct=89\njudge: disk_pct > 85 -> HIGH",
         tone: "gold",
       },
       {
-        title: "2. Judge (HIGH finding)",
-        desc: "Matching twice in a row raises a HIGH finding and satisfies the downstream AI Bot trigger.",
-        code: "rule: disk_pct > 85 (2/2)\nseverity: HIGH\ntrigger: on_attention -> analyst",
+        title: "2. Conditional handoff",
+        desc: "Downstream Bots pick an upstream Bot and trigger rule (on alert, on findings, on failure, or always) with cycle checks.",
+        code: "chain: disk -> analyst\nwhen: on_attention\npayload: reason + latest delta",
         tone: "gold",
       },
       {
-        title: "3. Wake local AI & notify",
-        desc: "Faro passes only the alert summary and delta to Claude Code, then sends root cause and fix steps to Feishu.",
-        code: "claude -p --model sonnet\ncause: nginx access.log (+14.2G)\nfeishu: delivered (dedupe ok)",
+        title: "3. Multi-hop chain and delivery",
+        desc: "Incident Analyst investigates via local Claude Code, then hands off to Ops Digest for Feishu delivery.",
+        code: "analyst -> ops-digest\nwhen: always (depth 2/5)\nfeishu: sent (deduped)",
         tone: "emerald",
       },
     ],
   },
-  followup: {
+  split: {
     zh: [
       {
-        title: "1. 打开任意一条旧记录",
-        desc: "不管是凌晨 2 点的备份报错，还是两周前的构建变慢，原始输出和指标都完整保留。",
-        code: "run: #2 · 2026-12-15 02:00:14\nexit_code=1 · pg_dump timeout\nartifacts: run.md, run.json",
+        title: "1. 挑中任意一条运行记录",
+        desc: "收件箱与历史列表保存每次执行的完整正文和原始输出，哪怕是凌晨两点的失败记录。",
+        code: "run #102 · incident-analyst\nparent: disk-watch #101\nsession: sess_84a1 (resumable)",
       },
       {
-        title: "2. 原地选择模型并提问",
-        desc: "在结果底部选中本机 CLI（例如 codex / gpt-5），输入问题后按 Enter。",
-        code: "model: codex / gpt-5\nprompt: 为什么凌晨两点超时，三点重试却成功了？",
+        title: "2. 左报告、右终端对照分屏",
+        desc: "输入问题后自动展开左右分屏：左边保留原始结论与指标，右边拉起本机 CLI 交互终端。",
+        code: "$ claude --resume sess_84a1\ncontext: run.md + run.json mounted\nlayout: split (46% report | 54% pty)",
         tone: "emerald",
       },
       {
-        title: "3. 续接原会话或载入现场",
-        desc: "Faro 优先恢复原 session_id，或打开已写入当次 run.md 与 run.json 的临时终端继续对话。",
-        code: "$ codex --resume sess_9a3f\ncontext: run.md + run.json mounted\nready in interactive terminal",
+        title: "3. 专注 / 收起随时切换",
+        desc: "支持拖拽分割线、切到专注全屏，或按 Esc 收起到底部保留会话条，切换回来继续聊。",
+        code: "Esc -> fold & keep session alive\nFocus -> 100% terminal width\nSwitch model -> relaunch on run.json",
         tone: "emerald",
       },
     ],
     en: [
       {
-        title: "1. Pick any past run",
-        desc: "Whether it is a 02:00 backup failure or last week's build regression, logs and metrics stay intact.",
-        code: "run: #2 · 2026-12-15 02:00:14\nexit_code=1 · pg_dump timeout\nartifacts: run.md, run.json",
+        title: "1. Open any saved record",
+        desc: "Inbox and run history retain every execution report and raw output, including earlier failures.",
+        code: "run #102 · incident-analyst\nparent: disk-watch #101\nsession: sess_84a1 (resumable)",
       },
       {
-        title: "2. Ask right below the report",
-        desc: "Choose a local CLI and model at the bottom of the result view and press Enter.",
-        code: "model: codex / gpt-5\nprompt: Why did the 02:00 dump time out while 03:00 succeeded?",
+        title: "2. Side-by-side split terminal",
+        desc: "Ask a question to open a split view: original report on the left, live local CLI PTY on the right.",
+        code: "$ claude --resume sess_84a1\ncontext: run.md + run.json mounted\nlayout: split (46% report | 54% pty)",
         tone: "emerald",
       },
       {
-        title: "3. Resume session or scratch dir",
-        desc: "Faro resumes the original session ID when present, or opens a terminal seeded with run.md and run.json.",
-        code: "$ codex --resume sess_9a3f\ncontext: run.md + run.json mounted\nready in interactive terminal",
+        title: "3. Resize, focus, or fold",
+        desc: "Drag the divider, switch to full-width Focus mode, or press Esc to fold while keeping the session alive.",
+        code: "Esc -> fold & keep session alive\nFocus -> 100% terminal width\nSwitch model -> relaunch on run.json",
+        tone: "emerald",
+      },
+    ],
+  },
+  skill: {
+    zh: [
+      {
+        title: "1. 追踪近 30 天运行稳定性",
+        desc: "学习中心自动统计每个 Bot 的当前版本执行次数、覆盖天数与成功率，达标后标为「建议学习」。",
+        code: "daily-brief · v1\nruns: 12 · days: 6 · success: 100%\nstatus: 建议学习",
+      },
+      {
+        title: "2. 挑选样本提炼 SKILL.md",
+        desc: "选取 1 至 10 条历史记录检查并编辑节选，交给选定本机模型生成结构化 Skill 草案。",
+        code: "selected: #102, #98, #94\ngenerate: nginx-disk-triage/SKILL.md\nreview & edit before saving",
+        tone: "emerald",
+      },
+      {
+        title: "3. 版本管理并分发到本机 CLI",
+        desc: "确认保存后以工作区为主副本，可一键链接或回滚到本机 Claude Code 及通用 Agent Skill 目录。",
+        code: "version: v2 saved in workspace\nlinked: ~/.agents/skills/nginx-disk-triage\nlinked: ~/.claude/skills/nginx-disk-triage",
+        tone: "emerald",
+      },
+    ],
+    en: [
+      {
+        title: "1. Track 30-day reliability",
+        desc: "Learning Center scores runs, active days, and pass rates on the current task version and flags candidates.",
+        code: "daily-brief · v1\nruns: 12 · days: 6 · success: 100%\nstatus: Ready to learn",
+      },
+      {
+        title: "2. Distill proven runs into SKILL.md",
+        desc: "Select 1 to 10 runs, review redacted excerpts, and draft a transferable Skill using your chosen local CLI.",
+        code: "selected: #102, #98, #94\ngenerate: nginx-disk-triage/SKILL.md\nreview & edit before saving",
+        tone: "emerald",
+      },
+      {
+        title: "3. Version and link to local CLIs",
+        desc: "Keep the master Skill in Faro with revision history, and link or unlink it to local CLI skill folders.",
+        code: "version: v2 saved in workspace\nlinked: ~/.agents/skills/nginx-disk-triage\nlinked: ~/.claude/skills/nginx-disk-triage",
         tone: "emerald",
       },
     ],
@@ -376,47 +377,44 @@ function createInitialBots() {
     {
       id: "disk-watch",
       avatar: "fox",
-      seat: { x: 43, y: 58 },
+      seat: { x: 40, y: 58 },
       name: { zh: "磁盘巡检", en: "Disk Watch" },
-      sub: { zh: "disk_pct 89% · 已触发告警", en: "disk_pct 89% · Alert fired" },
+      sub: { zh: "当前 2 项异常", en: "2 current issues" },
       schedule: { zh: "每 15 分钟", en: "Every 15m" },
-      kind: "cli_task",
+      upstreamId: null,
+      when: null,
       hasCompare: true,
       runs: [
         {
           id: "dw-2",
+          numId: 101,
           time: "2026-12-15 08:45:02",
           status: "alert",
-          statusLabel: { zh: "高危告警 · 已联动 AI", en: "HIGH Alert · Escalated" },
+          statusLabel: { zh: "部分完成", en: "Partial" },
           triggerLabel: { zh: "定时执行 · 规则连续命中 2/2", en: "Scheduled · Rule matched 2/2" },
           unread: true,
-          starred: true,
+          starred: false,
           metrics: [
             { label: { zh: "根分区占用", en: "Root disk" }, value: "89%", delta: { zh: "阈值 > 85%", en: "Rule > 85%" }, tone: "alert" },
             { label: { zh: "退出码", en: "Exit code" }, value: "0", delta: { zh: "脚本正常退出", en: "Script exited 0" }, tone: "ok" },
-            { label: { zh: "执行耗时", en: "Duration" }, value: "48 ms", delta: { zh: "Token 消耗 0", en: "0 model tokens" }, tone: "ok" },
+            { label: { zh: "执行耗时", en: "Duration" }, value: "48 ms", delta: { zh: "无模型调用", en: "Local script" }, tone: "ok" },
           ],
           heading: { zh: "磁盘占用连续两次超过 85%", en: "Disk usage exceeded 85% twice in a row" },
           bullets: {
             zh: [
-              "触发告警规则：disk_pct > 85（要求连续 2 次，当前第 2 次命中）。",
-              "自动唤醒下游 AI Bot「故障分析」，并推送告警摘要到飞书群。",
+              "触发告警规则：disk_pct > 85（连续命中 2 次），已自动交接给下游「故障分析」。",
             ],
             en: [
-              "Alert rule fired: disk_pct > 85 (2 consecutive hits, 2/2 matched).",
-              "Automatically woke chained AI Bot 'Incident Analyst' and sent alert to Feishu.",
+              "Rule disk_pct > 85 matched twice in a row and automatically triggered Incident Analyst.",
             ],
           },
           stdout: `$ /usr/local/bin/check-disk.sh
 /dev/disk3s1s1   460Gi  409Gi   51Gi    89%  /
-TOP_GROWTH /var/log/nginx/access.log (+14.2 GiB since 02:00)
-FARO_METRIC disk_pct=89
-[judge] rule "disk_pct > 85" matched (2/2) -> HIGH
-[chain] triggered downstream Bot: incident-analyst`,
-          chainedTo: "incident-analyst",
+TOP_GROWTH /var/log/nginx/access.log (+14.2 GiB)
+FARO_METRIC disk_pct=89`,
           compareData: {
-            baseLabel: "#1 · 08:30:02",
-            currLabel: "#2 · 08:45:02",
+            baseLabel: "#98 · 08:30:02",
+            currLabel: "#101 · 08:45:02",
             rows: [
               { metric: "disk_pct", base: "86", curr: "89", delta: "+3" },
               { metric: "duration_ms", base: "44", curr: "48", delta: "+4" },
@@ -425,72 +423,109 @@ FARO_METRIC disk_pct=89
             diffDel: "- FARO_METRIC disk_pct=86",
             diffAdd: "+ FARO_METRIC disk_pct=89\n+ TOP_GROWTH /var/log/nginx/access.log (+14.2 GiB)",
             aiSummary: {
-              zh: "3 小时内 /var/log/nginx/access.log 增长 14.2 GiB 导致占用从 86% 升至 89%，建议检查 logrotate 配置。",
-              en: "Growth in /var/log/nginx/access.log (+14.2 GiB) pushed root disk from 86% to 89%. Check logrotate status.",
+              zh: "15 分钟内 /var/log/nginx/access.log 继续增长，占用从 86% 升至 89%。",
+              en: "Root disk rose from 86% to 89% due to ongoing writes in /var/log/nginx/access.log.",
             },
           },
         },
         {
           id: "dw-1",
+          numId: 98,
           time: "2026-12-15 08:30:02",
           status: "alert",
-          statusLabel: { zh: "高危告警 · 待复核", en: "HIGH Alert" },
+          statusLabel: { zh: "部分完成", en: "Partial" },
           triggerLabel: { zh: "定时执行 · 第 1/2 次命中", en: "Scheduled · Match 1/2" },
           unread: false,
           starred: false,
           metrics: [
             { label: { zh: "根分区占用", en: "Root disk" }, value: "86%", delta: { zh: "首次超阈值", en: "First breach" }, tone: "alert" },
             { label: { zh: "退出码", en: "Exit code" }, value: "0", delta: { zh: "正常", en: "Clean" }, tone: "ok" },
-            { label: { zh: "执行耗时", en: "Duration" }, value: "44 ms", delta: { zh: "Token 消耗 0", en: "0 tokens" }, tone: "ok" },
+            { label: { zh: "执行耗时", en: "Duration" }, value: "44 ms", delta: { zh: "本地脚本", en: "Local script" }, tone: "ok" },
           ],
           heading: { zh: "首次检测到磁盘占用 86%", en: "First sample above 85% threshold" },
           bullets: {
-            zh: ["规则要求连续两次命中，本次仅保存观察数据，未重复唤醒下游 AI。"],
-            en: ["Rule requires 2 consecutive hits; stored observation without waking downstream AI."],
+            zh: ["规则要求连续两次命中，本次仅落盘观察数据，未提前触发下游。"],
+            en: ["Requires 2 consecutive hits; stored observation without triggering downstream yet."],
           },
-          stdout: `$ /usr/local/bin/check-disk.sh\n/dev/disk3s1s1   460Gi  395Gi   65Gi    86%  /\nFARO_METRIC disk_pct=86`,
+          stdout: `$ /usr/local/bin/check-disk.sh\nFARO_METRIC disk_pct=86`,
         },
       ],
     },
     {
       id: "incident-analyst",
       avatar: "owl",
-      seat: { x: 64, y: 58 },
+      seat: { x: 60, y: 58 },
       name: { zh: "故障分析", en: "Incident Analyst" },
-      sub: { zh: "已定位 access.log 膨胀", en: "Located access.log spike" },
-      schedule: { zh: "由磁盘巡检触发", en: "Chained from Disk Watch" },
-      kind: "agent_task",
+      sub: { zh: "已定位 /var/log/nginx/access...", en: "Located access.log spike" },
+      schedule: { zh: "上游联动", en: "Chained" },
+      upstreamId: "disk-watch",
+      when: "on_attention",
       hasCompare: false,
       runs: [
         {
           id: "ia-1",
+          numId: 102,
+          parentBotId: "disk-watch",
+          parentRunNum: 101,
           time: "2026-12-15 08:45:09",
           status: "ok",
-          statusLabel: { zh: "联动分析完成", en: "Escalation complete" },
-          triggerLabel: { zh: "上游联动 · claude / claude-sonnet-4", en: "Upstream chain · claude / claude-sonnet-4" },
+          statusLabel: { zh: "成功", en: "Succeeded" },
+          triggerLabel: { zh: "协同触发 · Claude Code / Sonnet", en: "Chained · Claude Code / Sonnet" },
           unread: true,
-          starred: false,
+          starred: true,
           metrics: [
-            { label: { zh: "定位耗时", en: "Analysis time" }, value: "6.4 s", delta: { zh: "仅传递摘要上下文", en: "Delta context only" }, tone: "ok" },
-            { label: { zh: "可回收空间", en: "Reclaimable" }, value: "14.2 GB", delta: { zh: "未自动删文件", en: "Read-only check" }, tone: "ok" },
-            { label: { zh: "投递状态", en: "Delivery" }, value: "Feishu", delta: { zh: "指纹去重已发送", en: "Sent (deduped)" }, tone: "ok" },
+            { label: { zh: "根分区占用", en: "Root disk" }, value: "89%", delta: { zh: "阈值 > 85%", en: "Rule > 85%" }, tone: "alert" },
+            { label: { zh: "可回收空间", en: "Reclaimable" }, value: "14.2 GiB", delta: { zh: "/var/log/nginx", en: "/var/log/nginx" }, tone: "ok" },
+            { label: { zh: "排查耗时", en: "Duration" }, value: "6.4 s", delta: { zh: "claude / sonnet", en: "claude / sonnet" }, tone: "ok" },
           ],
-          heading: { zh: "根因：Nginx 昨晚起打印重复 502 重试日志", en: "Root cause: Nginx retry loop filling access.log" },
+          heading: { zh: "根因定位 · Nginx 502 重试导致日志暴涨", en: "Root cause: Nginx 502 retry loop" },
           bullets: {
             zh: [
-              "仅接收上游「磁盘巡检」的触发摘要与增量变化，未加载历史全量日志。",
-              "确认 02:10 后本地网关重放导致 /var/log/nginx/access.log 写入 14.2 GiB。",
-              "建议：先停掉重放脚本，再执行 sudo nginx -s reopen 轮转日志。",
+              "仅接收上游「磁盘巡检」的触发摘要与变化增量，通过本机 Claude Code 只读排查确认 02:10 起的压测重放写入了 14.2 GiB 错误日志。",
+              "建议：先停掉 127.0.0.1 的重放进程，再执行 sudo nginx -s reopen 安全轮转。",
             ],
             en: [
-              "Received only Disk Watch trigger reason and latest delta rather than full run history.",
-              "Found a local gateway replay loop writing 14.2 GiB to /var/log/nginx/access.log since 02:10.",
+              "Received Disk Watch trigger summary and delta; local Claude Code traced 14.2 GiB of writes in access.log to a replay worker.",
               "Next step: stop the replay worker and run sudo nginx -s reopen to rotate safely.",
             ],
           },
-          stdout: `[upstream] disk-watch -> HIGH (disk_pct=89, delta=+3%)
-[claude-sonnet-4] inspected /var/log/nginx/access.log (read-only)
-[summary] 14.2 GiB from 127.0.0.1 upstream 502 retries`,
+          stdout: `$ claude -p --model sonnet\n[upstream] disk-watch #101 -> HIGH (disk_pct=89)\n[summary] 14.2 GiB from 127.0.0.1 upstream 502 retries`,
+        },
+      ],
+    },
+    {
+      id: "ops-digest",
+      avatar: "shiba",
+      seat: { x: 77, y: 58 },
+      name: { zh: "值班汇总", en: "Ops Digest" },
+      sub: { zh: "已将根因摘要同步至飞书值班群", en: "Sent summary to Feishu" },
+      schedule: { zh: "上游联动", en: "Chained" },
+      upstreamId: "incident-analyst",
+      when: "always",
+      hasCompare: false,
+      runs: [
+        {
+          id: "od-1",
+          numId: 103,
+          parentBotId: "incident-analyst",
+          parentRunNum: 102,
+          time: "2026-12-15 08:45:14",
+          status: "ok",
+          statusLabel: { zh: "成功", en: "Succeeded" },
+          triggerLabel: { zh: "协同触发 · Codex / GPT-5", en: "Chained · Codex / GPT-5" },
+          unread: false,
+          starred: false,
+          metrics: [
+            { label: { zh: "联动深度", en: "Chain depth" }, value: "第 3 级", delta: { zh: "最多支持 5 级", en: "Max 5 hops" }, tone: "ok" },
+            { label: { zh: "投递渠道", en: "Channel" }, value: "飞书", delta: { zh: "内容指纹去重", en: "Deduped" }, tone: "ok" },
+            { label: { zh: "执行耗时", en: "Duration" }, value: "3.1 s", delta: { zh: "codex / gpt-5", en: "codex / gpt-5" }, tone: "ok" },
+          ],
+          heading: { zh: "值班通报已送达飞书值班群", en: "On-call digest delivered to Feishu" },
+          bullets: {
+            zh: ["已把上游「故障分析」定位的 Nginx 日志异常与恢复命令合并推送到值班群。"],
+            en: ["Consolidated Incident Analyst findings and recovery commands into a Feishu on-call message."],
+          },
+          stdout: `[chain] triggered by incident-analyst #102\n[notify] feishu -> delivered`,
         },
       ],
     },
@@ -499,13 +534,15 @@ FARO_METRIC disk_pct=89
       avatar: "cat",
       seat: { x: 31, y: 80 },
       name: { zh: "构建性能", en: "Build Perf" },
-      sub: { zh: "前端构建耗时 38 秒", en: "Frontend build 38s (-14s)" },
+      sub: { zh: "前端构建耗时 38 秒，比前一天...", en: "Build 38s (-14s)" },
       schedule: { zh: "每天 08:45", en: "Daily 08:45" },
-      kind: "cli_task",
+      upstreamId: null,
+      when: null,
       hasCompare: true,
       runs: [
         {
           id: "bp-2",
+          numId: 106,
           time: "2026-12-15 08:45:12",
           status: "ok",
           statusLabel: { zh: "成功", en: "Succeeded" },
@@ -513,44 +550,39 @@ FARO_METRIC disk_pct=89
           unread: false,
           starred: false,
           metrics: [
-            { label: { zh: "build_seconds", en: "build_seconds" }, value: "38 s", delta: { zh: "比上次快 14 秒", en: "14s faster vs #1" }, tone: "ok" },
-            { label: { zh: "退出码", en: "Exit code" }, value: "0", delta: { zh: "全部产物通过", en: "All bundles ok" }, tone: "ok" },
+            { label: { zh: "build_seconds", en: "build_seconds" }, value: "38 s", delta: { zh: "比上次快 14 秒", en: "14s faster" }, tone: "ok" },
+            { label: { zh: "退出码", en: "Exit code" }, value: "0", delta: { zh: "构建通过", en: "Clean" }, tone: "ok" },
             { label: { zh: "产物体积", en: "Bundle gzip" }, value: "184 kB", delta: { zh: "-3 kB", en: "-3 kB" }, tone: "ok" },
           ],
-          heading: { zh: "Vite + Rust 构建耗时从 52 秒降到 38 秒", en: "Build duration dropped from 52s to 38s" },
+          heading: { zh: "前端构建耗时从 52 秒降到 38 秒", en: "Frontend build dropped from 52s to 38s" },
           bullets: {
-            zh: [
-              "脚本 stdout 打印 FARO_METRIC build_seconds=38，自动纳入历史趋势与对比。",
-              "点击右上角「对比记录」可直接查看两次运行的指标差值与输出 diff。",
-            ],
-            en: [
-              "Stdout emitted FARO_METRIC build_seconds=38 for trends and comparisons.",
-              "Click Compare runs in the toolbar to inspect metric deltas and stdout diffs.",
-            ],
+            zh: ["点击右上角「对比记录」可直接查看两次运行的指标差值、stdout diff 与 AI 差异分析。"],
+            en: ["Click Compare runs in the toolbar to inspect metric deltas, stdout diffs, and AI diff summary."],
           },
           stdout: `$ npm --prefix apps/gui run build\n✓ 58 modules transformed.\n耗时 38 秒\nFARO_METRIC build_seconds=38`,
           compareData: {
-            baseLabel: "#1 · 2026-12-14 08:45:12",
-            currLabel: "#6 · 2026-12-15 08:45:12",
+            baseLabel: "#99 · 2026-12-14 08:45:12",
+            currLabel: "#106 · 2026-12-15 08:45:12",
             rows: [
               { metric: "exit_code", base: "0", curr: "0", delta: "0" },
-              { metric: "duration_ms", base: "52000", curr: "38000", delta: "-14000" },
+              { metric: "duration_ms", base: "52000 ms", curr: "38000 ms", delta: "-14000 ms" },
               { metric: "build_seconds", base: "52", curr: "38", delta: "-14" },
             ],
             diffDel: "- 耗时 52 秒\n- FARO_METRIC build_seconds=52",
             diffAdd: "+ 耗时 38 秒\n+ FARO_METRIC build_seconds=38",
             aiSummary: {
-              zh: "缓存命中并拆除了旧模板打包步骤后，构建耗时下降 26.9%（52s -> 38s），产物体积同步微降。",
-              en: "Build time fell 26.9% (52s -> 38s) with zero regressions after removing unused template chunks.",
+              zh: "缓存命中并拆除了旧模板打包步骤后，构建耗时从 52 秒降至 38 秒（缩短 26.9%），无错误输出。",
+              en: "Build duration dropped 26.9% (52s -> 38s) with zero regressions.",
             },
           },
         },
         {
           id: "bp-1",
+          numId: 99,
           time: "2026-12-14 08:45:12",
           status: "ok",
           statusLabel: { zh: "成功", en: "Succeeded" },
-          triggerLabel: { zh: "定时执行 · 基准版本", en: "Scheduled · Baseline" },
+          triggerLabel: { zh: "定时执行 · 基准记录", en: "Scheduled · Baseline" },
           unread: false,
           starred: false,
           metrics: [
@@ -560,8 +592,8 @@ FARO_METRIC disk_pct=89
           ],
           heading: { zh: "基准构建记录（52 秒）", en: "Baseline build record (52s)" },
           bullets: {
-            zh: ["上一期构建完成，所有单元测试通过。"],
-            en: ["Baseline build finished cleanly with all unit tests passing."],
+            zh: ["上一期构建完成。"],
+            en: ["Baseline build finished cleanly."],
           },
           stdout: `$ npm --prefix apps/gui run build\n耗时 52 秒\nFARO_METRIC build_seconds=52`,
         },
@@ -570,92 +602,90 @@ FARO_METRIC disk_pct=89
     {
       id: "backup-check",
       avatar: "bear",
-      seat: { x: 58, y: 41 },
+      seat: { x: 56, y: 40 },
       name: { zh: "备份检查", en: "Nightly Backup" },
-      sub: { zh: "03:00 成功 · 保留 02:00 失败", en: "03:00 OK · 02:00 error kept" },
+      sub: { zh: "1 条历史异常未读", en: "1 unread past error" },
       schedule: { zh: "每天 02:00 / 03:00", en: "Daily 02:00 & 03:00" },
-      kind: "cli_task",
+      upstreamId: null,
+      when: null,
       hasCompare: true,
       runs: [
         {
           id: "bc-2",
+          numId: 104,
           time: "2026-12-15 03:00:18",
           status: "ok",
-          statusLabel: { zh: "重试成功", en: "Succeeded" },
-          triggerLabel: { zh: "定时执行 · 02:00 记录仍保留", en: "Scheduled · 02:00 preserved" },
+          statusLabel: { zh: "成功", en: "Succeeded" },
+          triggerLabel: { zh: "定时执行 · 02:00 失败仍保留", en: "Scheduled · 02:00 kept" },
           unread: false,
           starred: false,
           metrics: [
-            { label: { zh: "快照大小", en: "Snapshot size" }, value: "1.84 GB", delta: { zh: "SHA-256 已校验", en: "SHA-256 verified" }, tone: "ok" },
+            { label: { zh: "快照大小", en: "Snapshot" }, value: "1.84 GB", delta: { zh: "SHA-256 已校验", en: "SHA-256 verified" }, tone: "ok" },
             { label: { zh: "退出码", en: "Exit code" }, value: "0", delta: { zh: "正常完成", en: "Clean" }, tone: "ok" },
-            { label: { zh: "保留失败记录", en: "Preserved error" }, value: "1", delta: { zh: "切换日期可查", en: "Select date above" }, tone: "ok" },
+            { label: { zh: "历史失败未读", en: "Unread error" }, value: "1", delta: { zh: "切换日期查看", en: "Pick 02:00 above" }, tone: "alert" },
           ],
           heading: { zh: "03:00 全量备份校验通过", en: "03:00 backup snapshot verified" },
           bullets: {
-            zh: [
-              "在上方日期下拉框切换到 02:00:14，即可查看凌晨两点失败时的完整 stderr 现场。",
-              "后续成功不会覆盖之前的未读失败，也不用重新跑一遍备份来复现报错。",
-            ],
-            en: [
-              "Switch the date dropdown above to 02:00:14 to inspect the preserved stderr log.",
-              "Later successes never overwrite earlier failures in your history.",
-            ],
+            zh: ["后来的成功不会擦除之前的未读失败，在上方日期选择框切到 02:00:14 即可直接复盘并追问原因。"],
+            en: ["Later successes never erase earlier unread failures. Switch to 02:00:14 above to inspect and follow up."],
           },
           stdout: `$ /usr/local/bin/verify-backup.sh\nbackup_ok snapshot=2026-12-15T03:00Z sha256=8d91...4e2f`,
           compareData: {
-            baseLabel: "#1 · 02:00:14 (Failed)",
-            currLabel: "#2 · 03:00:18 (OK)",
+            baseLabel: "#100 · 02:00:14 (Failed)",
+            currLabel: "#104 · 03:00:18 (OK)",
             rows: [
               { metric: "exit_code", base: "1", curr: "0", delta: "-1" },
-              { metric: "duration_ms", base: "30012", curr: "4180", delta: "-25832" },
-              { metric: "snapshot_gb", base: "0", curr: "1.84", delta: "+1.84" },
+              { metric: "duration_ms", base: "30012 ms", curr: "4180 ms", delta: "-25832 ms" },
             ],
             diffDel: "- stderr: pg_dump: connection to server at 10.0.4.12 timed out",
             diffAdd: "+ backup_ok snapshot=2026-12-15T03:00Z sha256=8d91...4e2f",
             aiSummary: {
-              zh: "02:00 备份因内网库连接超时（30s）失败，03:00 避开夜间批处理窗口后 4.18 秒顺利完成。",
-              en: "The 02:00 run timed out connecting to 10.0.4.12 after 30s; 03:00 succeeded in 4.18s after batch traffic cleared.",
+              zh: "02:00 因连接 10.0.4.12 超时（30s）失败，03:00 避开夜间批处理窗口后 4.18 秒成功。",
+              en: "02:00 timed out after 30s; 03:00 succeeded in 4.18s.",
             },
           },
         },
         {
           id: "bc-1",
+          numId: 100,
           time: "2026-12-15 02:00:14",
           status: "alert",
-          statusLabel: { zh: "运行失败 · 已保存现场", en: "Failed · Preserved" },
+          statusLabel: { zh: "失败", en: "Failed" },
           triggerLabel: { zh: "定时执行 · exit_code=1", en: "Scheduled · exit_code=1" },
-          unread: false,
+          unread: true,
           starred: true,
           metrics: [
             { label: { zh: "退出码", en: "Exit code" }, value: "1", delta: { zh: "连接超时", en: "Timed out" }, tone: "alert" },
-            { label: { zh: "耗时", en: "Duration" }, value: "30.0 s", delta: { zh: "达到超时上限", en: "Hit 30s limit" }, tone: "alert" },
-            { label: { zh: "收藏保留", en: "Starred" }, value: "★", delta: { zh: "不自动清理", en: "Never pruned" }, tone: "ok" },
+            { label: { zh: "耗时", en: "Duration" }, value: "30.0 s", delta: { zh: "达到超时上限", en: "Hit limit" }, tone: "alert" },
+            { label: { zh: "星标保留", en: "Starred" }, value: "★", delta: { zh: "不自动清理", en: "Never pruned" }, tone: "ok" },
           ],
-          heading: { zh: "凌晨 02:00 备份连接超时（已星标保留）", en: "02:00 backup timed out (starred)" },
+          heading: { zh: "02:00 数据库备份连接超时", en: "02:00 backup timed out" },
           bullets: {
-            zh: ["可在底部直接选模型追问这条失败记录，Faro 会挂载当次 run.md 和 run.json。"],
-            en: ["Ask a follow-up below to inspect this failed run with run.md and run.json mounted."],
+            zh: ["可在下方输入问题直接拉起左右对照分屏终端排查这次超时原因。"],
+            en: ["Ask a question below to launch a split terminal grounded on this failed run."],
           },
-          stdout: `$ /usr/local/bin/verify-backup.sh\nstderr: pg_dump: error: connection to server at "10.0.4.12", port 5432 failed: Operation timed out`,
+          stdout: `$ /usr/local/bin/verify-backup.sh\nstderr: pg_dump: error: connection to server at 10.0.4.12 timed out`,
         },
       ],
     },
     {
       id: "daily-brief",
-      avatar: "shiba",
-      seat: { x: 75, y: 80 },
+      avatar: "panda",
+      seat: { x: 76, y: 40 },
       name: { zh: "研发晨报", en: "Daily Brief" },
-      sub: { zh: "订单导出提速，回归通过", en: "Export 46% faster, 124/124 pass" },
+      sub: { zh: "昨天合并了 8 个改动，回归通过", en: "8 PRs merged, 124/124 pass" },
       schedule: { zh: "工作日 09:00", en: "Weekdays 09:00" },
-      kind: "agent_task",
+      upstreamId: null,
+      when: null,
       hasCompare: false,
       runs: [
         {
           id: "db-1",
+          numId: 107,
           time: "2026-12-15 09:00:16",
           status: "ok",
           statusLabel: { zh: "成功", en: "Succeeded" },
-          triggerLabel: { zh: "定时执行 · codex / gpt-5", en: "Scheduled · codex / gpt-5" },
+          triggerLabel: { zh: "定时执行 · Codex / GPT-5", en: "Scheduled · Codex / GPT-5" },
           unread: false,
           starred: true,
           metrics: [
@@ -666,66 +696,45 @@ FARO_METRIC disk_pct=89
           heading: { zh: "研发晨报 · 订单导出完成回归验证", en: "Morning brief: Order export verified" },
           bullets: {
             zh: [
-              "订单导出改用分批读取，十万行订单导出耗时从 5.9 秒降到 3.2 秒。",
-              "移动端修复了离线恢复后重复提交的问题，新增 6 个回归用例。",
+              "近 30 天已稳定运行 12 次（成功率 100%），可在左侧「学习中心」一键提炼为 Skill。",
             ],
             en: [
-              "Batched reader cut 100k-row order export latency from 5.9s to 3.2s.",
-              "Mobile fixed duplicate submission on reconnect with 6 new regression tests.",
+              "12 successful runs across 6 days in the last 30 days. Open Learning Center on the left to turn this Bot into a Skill.",
             ],
           },
-          stdout: `[codex / gpt-5] summarized 8 merged PRs and nightly CI metrics`,
-        },
-      ],
-    },
-    {
-      id: "endpoint-probe",
-      avatar: "panda",
-      seat: { x: 78, y: 41 },
-      name: { zh: "站点巡检", en: "Endpoint Probe" },
-      sub: { zh: "5 个站点全部正常", en: "5/5 endpoints 200 OK" },
-      schedule: { zh: "每 5 分钟", en: "Every 5m" },
-      kind: "http_probe",
-      hasCompare: false,
-      runs: [
-        {
-          id: "ep-1",
-          time: "2026-12-15 08:50:00",
-          status: "ok",
-          statusLabel: { zh: "全部正常", en: "Healthy" },
-          triggerLabel: { zh: "HTTP 探测 · 0 Token", en: "HTTP probe · 0 tokens" },
-          unread: false,
-          starred: false,
-          metrics: [
-            { label: { zh: "在线节点", en: "Endpoints" }, value: "5 / 5", delta: { zh: "全部 200 OK", en: "All 200 OK" }, tone: "ok" },
-            { label: { zh: "平均延迟", en: "Avg latency" }, value: "118 ms", delta: { zh: "正常范围", en: "Nominal" }, tone: "ok" },
-            { label: { zh: "Token 消耗", en: "Tokens" }, value: "0", delta: { zh: "确定性探测", en: "Deterministic" }, tone: "ok" },
-          ],
-          heading: { zh: "5 个核心接口与文档站响应正常", en: "All 5 production endpoints returned 200 OK" },
-          bullets: {
-            zh: ["纯 Rust HTTP 客户端探测，默认禁止访问内网环回地址（防 SSRF）。"],
-            en: ["Pure Rust HTTP probe with SSRF private-network guard enabled by default."],
-          },
-          stdout: `GET https://api.example.com/health -> 200 (94ms)\nGET https://docs.example.com/ -> 200 (118ms)`,
+          stdout: `[codex / gpt-5] summarized 8 merged PRs and nightly CI results`,
         },
       ],
     },
   ];
 }
 
+const LEARNING_STATS = [
+  { id: "daily-brief", name: { zh: "研发晨报", en: "Daily Brief" }, kind: { zh: "AI 任务", en: "AI task" }, runs: "12 次", runsEn: "12 runs", rate: "100%", avg: "14.2s", status: { zh: "建议学习", en: "Ready to learn" }, ready: true },
+  { id: "incident-analyst", name: { zh: "故障分析", en: "Incident Analyst" }, kind: { zh: "AI 任务", en: "AI task" }, runs: "8 次", runsEn: "8 runs", rate: "100%", avg: "6.4s", status: { zh: "已生成 Skill", en: "Skill created" }, ready: false },
+  { id: "ops-digest", name: { zh: "值班汇总", en: "Ops Digest" }, kind: { zh: "AI 任务", en: "AI task" }, runs: "8 次", runsEn: "8 runs", rate: "100%", avg: "3.1s", status: { zh: "当前版本样本不足", en: "Needs more runs" }, ready: false },
+  { id: "disk-watch", name: { zh: "磁盘巡检", en: "Disk Watch" }, kind: { zh: "脚本任务", en: "Script task" }, runs: "28 次", runsEn: "28 runs", rate: "93%", avg: "0.1s", status: { zh: "已脚本化", en: "Already scripted" }, ready: false },
+  { id: "build-perf", name: { zh: "构建性能", en: "Build Perf" }, kind: { zh: "脚本任务", en: "Script task" }, runs: "14 次", runsEn: "14 runs", rate: "100%", avg: "41.5s", status: { zh: "已脚本化", en: "Already scripted" }, ready: false },
+];
+
 const state = {
   lang: "zh",
   appTheme: "dark",
-  view: "bot", // bot | inbox | watchroom
-  selectedBotId: "disk-watch",
+  view: "bot", // bot | inbox | watchroom | learning
+  selectedBotId: "incident-analyst",
   selectedRunIndex: 0,
   inboxFilter: "all",
-  flowScenario: "normal",
+  learningTab: "stats", // stats | skills
+  skillTargets: { agents: true, claude: true },
+  flowScenario: "chain",
   installTab: "desktop",
-  isRunningBot: false,
+  isRunningChain: false,
+  chainPhase: "idle", // idle | step1 | relay1 | step2 | relay2 | step3 | done
   relayActive: true,
-  terminalOpen: false,
-  terminalLog: "",
+  dockLayout: "", // "" | "split" | "focus" | "fold"
+  dockQuestion: "",
+  dockModel: "Claude Code / Sonnet",
+  dockLog: "",
   bots: createInitialBots(),
 };
 
@@ -752,7 +761,7 @@ function showToast(msg) {
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => {
     el.hidden = true;
-  }, 3400);
+  }, 3600);
 }
 
 function escapeHtml(str) {
@@ -774,6 +783,40 @@ function renderStaticI18n() {
   });
 }
 
+function renderRailBotNode(bot) {
+  const latest = bot.runs[0];
+  const children = state.bots.filter((b) => b.upstreamId === bot.id);
+  const active = state.view === "bot" && state.selectedBotId === bot.id;
+  const isPulsing =
+    (state.chainPhase === "step1" && bot.id === "disk-watch") ||
+    ((state.chainPhase === "relay1" || state.chainPhase === "step2") && bot.id === "incident-analyst") ||
+    ((state.chainPhase === "relay2" || state.chainPhase === "step3") && bot.id === "ops-digest");
+  const dotClass = isPulsing ? "running" : latest.status === "alert" ? "alert" : "ok";
+  const whenText = bot.when ? (WHEN_LABELS[bot.when]?.[state.lang] ?? bot.when) : "";
+
+  const childrenHtml = children.length
+    ? `<div class="bot-chain-children ${state.isRunningChain ? "is-active-chain" : ""}">
+        ${children.map((c) => renderRailBotNode(c)).join("")}
+      </div>`
+    : "";
+
+  return `
+    <div class="bot-chain-node">
+      <button type="button" class="rail-bot-item ${active ? "is-active" : ""} ${isPulsing ? "is-pulsing" : ""}" data-select-bot="${bot.id}">
+        <span class="bot-avatar">${renderAvatarSvg(bot.avatar)}</span>
+        <span class="rail-bot-meta">
+          <span class="rail-bot-title-row">
+            <span class="rail-bot-name">${escapeHtml(bot.name[state.lang])}</span>
+            ${whenText ? `<span class="chain-when-text">${escapeHtml(whenText)}</span>` : ""}
+            <span class="status-dot ${dotClass}"></span>
+          </span>
+          <span class="rail-bot-sub">${escapeHtml(bot.sub[state.lang])}</span>
+        </span>
+      </button>
+      ${childrenHtml}
+    </div>`;
+}
+
 function renderRail() {
   const unread = state.bots.reduce(
     (sum, bot) => sum + bot.runs.filter((r) => r.unread).length,
@@ -782,38 +825,18 @@ function renderRail() {
   document.getElementById("rail-unread-count").textContent = String(unread);
   document.getElementById("nav-inbox").classList.toggle("is-active", state.view === "inbox");
   document.getElementById("nav-watchroom").classList.toggle("is-active", state.view === "watchroom");
+  document.getElementById("nav-learning").classList.toggle("is-active", state.view === "learning");
 
+  const roots = state.bots.filter((b) => !b.upstreamId);
   const listEl = document.getElementById("rail-bot-list");
-  listEl.innerHTML = state.bots
-    .map((bot) => {
-      const latest = bot.runs[0];
-      const dotClass =
-        state.isRunningBot && state.selectedBotId === bot.id
-          ? "running"
-          : latest.status === "alert"
-            ? "alert"
-            : "ok";
-      const active = state.view === "bot" && state.selectedBotId === bot.id;
-      return `
-        <button type="button" class="rail-bot-item ${active ? "is-active" : ""}" data-select-bot="${bot.id}">
-          <span class="bot-avatar">${renderAvatarSvg(bot.avatar)}</span>
-          <span class="rail-bot-meta">
-            <span class="rail-bot-title-row">
-              <span class="rail-bot-name">${escapeHtml(bot.name[state.lang])}</span>
-              <span class="status-dot ${dotClass}"></span>
-            </span>
-            <span class="rail-bot-sub">${escapeHtml(bot.sub[state.lang])}</span>
-          </span>
-        </button>`;
-    })
-    .join("");
+  listEl.innerHTML = roots.map((b) => renderRailBotNode(b)).join("");
 
   listEl.querySelectorAll("[data-select-bot]").forEach((btn) => {
     btn.addEventListener("click", () => {
       state.view = "bot";
       state.selectedBotId = btn.dataset.selectBot;
       state.selectedRunIndex = 0;
-      state.terminalOpen = false;
+      state.dockLayout = "";
       renderApp();
     });
   });
@@ -837,11 +860,10 @@ function renderToolbar() {
   }
 
   if (state.view === "watchroom") {
-    const runningCount = state.bots.length;
     bar.innerHTML = `
       <div class="toolbar-left">
         <h2 class="toolbar-title">${tr("appWatchroom")}</h2>
-        <span class="toolbar-sub num">${state.lang === "zh" ? `${runningCount} 个 Bot 在岗` : `${runningCount} Bots active`}</span>
+        <span class="toolbar-sub num">${state.lang === "zh" ? "6 在岗" : "6 on duty"}</span>
       </div>
       <div class="toolbar-actions">
         <button type="button" class="app-btn app-btn-primary" id="btn-sim-relay">${tr("simulateEscalation")}</button>
@@ -852,11 +874,21 @@ function renderToolbar() {
       if (state.relayActive) {
         showToast(
           state.lang === "zh"
-            ? "磁盘巡检触发 HIGH 告警，已唤醒「故障分析」"
-            : "Disk Watch fired HIGH alert -> woke Incident Analyst",
+            ? "已回放 3 级链式协同：磁盘巡检 -> 故障分析 -> 值班汇总"
+            : "Replayed 3-Bot chain: Disk Watch -> Incident Analyst -> Ops Digest",
         );
       }
     });
+    return;
+  }
+
+  if (state.view === "learning") {
+    bar.innerHTML = `
+      <div class="toolbar-left">
+        <h2 class="toolbar-title">${tr("appLearning")}</h2>
+        <span class="toolbar-sub">${state.lang === "zh" ? "近 30 天运行分析与 Skill 分发" : "30-day stats & Skill distribution"}</span>
+      </div>
+      <div class="toolbar-actions"></div>`;
     return;
   }
 
@@ -870,13 +902,102 @@ function renderToolbar() {
     </div>
     <div class="toolbar-actions">
       ${bot.hasCompare && run.compareData ? `<button type="button" class="app-btn" id="btn-open-compare">${tr("compareBtn")}</button>` : ""}
-      <button type="button" class="app-btn app-btn-primary" id="btn-run-now" ${state.isRunningBot ? "disabled" : ""}>
-        ${state.isRunningBot ? tr("running") : tr("runNow")}
+      <button type="button" class="app-btn app-btn-primary" id="btn-run-now" ${state.isRunningChain ? "disabled" : ""}>
+        ${state.isRunningChain ? tr("running") : tr("runNow")}
       </button>
     </div>`;
 
   document.getElementById("btn-open-compare")?.addEventListener("click", openCompareOverlay);
   document.getElementById("btn-run-now")?.addEventListener("click", simulateRunNow);
+}
+
+function renderChainStageHtml(bot) {
+  if (!["disk-watch", "incident-analyst", "ops-digest"].includes(bot.id)) return "";
+  const disk = getBot("disk-watch");
+  const analyst = getBot("incident-analyst");
+  const digest = getBot("ops-digest");
+
+  const nodeState = (id) => {
+    if (state.chainPhase === "step1" && id === "disk-watch") return state.lang === "zh" ? "正在执行" : "Running";
+    if (state.chainPhase === "relay1" && id === "disk-watch") return state.lang === "zh" ? "传递信号" : "Sending";
+    if ((state.chainPhase === "relay1" || state.chainPhase === "step2") && id === "incident-analyst")
+      return state.lang === "zh" ? "接收协同" : "Receiving";
+    if ((state.chainPhase === "relay2" || state.chainPhase === "step3") && id === "ops-digest")
+      return state.lang === "zh" ? "接收协同" : "Receiving";
+    if (state.chainPhase === "done") return state.lang === "zh" ? "已协同完成" : "Synced";
+    return id === "disk-watch"
+      ? (state.lang === "zh" ? "部分完成" : "Partial")
+      : (state.lang === "zh" ? "已协同完成" : "Synced");
+  };
+
+  const e1Class = state.chainPhase === "relay1" ? "is-relaying" : state.chainPhase === "done" ? "is-done" : "";
+  const e2Class = state.chainPhase === "relay2" ? "is-relaying" : state.chainPhase === "done" ? "is-done" : "";
+  const e1Label =
+    state.chainPhase === "relay1"
+      ? (state.lang === "zh" ? "⚡ 传递信号" : "⚡ Relaying")
+      : (WHEN_LABELS[analyst.when]?.[state.lang] ?? analyst.when);
+  const e2Label =
+    state.chainPhase === "relay2"
+      ? (state.lang === "zh" ? "⚡ 传递信号" : "⚡ Relaying")
+      : (WHEN_LABELS[digest.when]?.[state.lang] ?? digest.when);
+
+  const whenOptions = Object.entries(WHEN_LABELS)
+    .map(
+      ([val, lbl]) =>
+        `<option value="${val}" ${analyst.when === val ? "selected" : ""}>${state.lang === "zh" ? `联动条件：${lbl.zh}` : `Trigger: ${lbl.en}`}</option>`,
+    )
+    .join("");
+
+  return `
+    <section class="chain-stage ${state.isRunningChain ? "is-live" : ""}">
+      <div class="chain-stage-head">
+        <span class="chain-stage-title">${state.lang === "zh" ? "协作链路 · 3 个 Bot 编排" : "Chain orchestration · 3 Bots"}</span>
+        <div class="chain-stage-controls">
+          <select class="chain-select" id="chain-when-select" aria-label="Trigger condition">${whenOptions}</select>
+        </div>
+      </div>
+      <div class="chain-flow-row">
+        <button type="button" class="chain-node-btn ${bot.id === disk.id ? "is-current" : ""} ${state.chainPhase === "step1" ? "is-active-node" : ""}" data-chain-jump="disk-watch">
+          <span class="bot-avatar">${renderAvatarSvg(disk.avatar)}</span>
+          <span>
+            <span class="chain-node-name">${escapeHtml(disk.name[state.lang])}</span>
+            <span class="chain-node-state">${escapeHtml(nodeState("disk-watch"))}</span>
+          </span>
+        </button>
+
+        <div class="chain-edge ${e1Class}">
+          <span class="chain-edge-label">${escapeHtml(e1Label)}</span>
+          <svg class="chain-edge-line" viewBox="0 0 80 14" aria-hidden="true">
+            <path class="conduit-track" d="M 2 7 L 72 7" />
+            <polygon points="70,3 78,7 70,11" fill="currentColor" opacity="0.6" />
+          </svg>
+        </div>
+
+        <button type="button" class="chain-node-btn ${bot.id === analyst.id ? "is-current" : ""} ${state.chainPhase === "step2" ? "is-active-node" : ""}" data-chain-jump="incident-analyst">
+          <span class="bot-avatar">${renderAvatarSvg(analyst.avatar)}</span>
+          <span>
+            <span class="chain-node-name">${escapeHtml(analyst.name[state.lang])}</span>
+            <span class="chain-node-state">${escapeHtml(nodeState("incident-analyst"))}</span>
+          </span>
+        </button>
+
+        <div class="chain-edge ${e2Class}">
+          <span class="chain-edge-label">${escapeHtml(e2Label)}</span>
+          <svg class="chain-edge-line" viewBox="0 0 80 14" aria-hidden="true">
+            <path class="conduit-track" d="M 2 7 L 72 7" />
+            <polygon points="70,3 78,7 70,11" fill="currentColor" opacity="0.6" />
+          </svg>
+        </div>
+
+        <button type="button" class="chain-node-btn ${bot.id === digest.id ? "is-current" : ""} ${state.chainPhase === "step3" ? "is-active-node" : ""}" data-chain-jump="ops-digest">
+          <span class="bot-avatar">${renderAvatarSvg(digest.avatar)}</span>
+          <span>
+            <span class="chain-node-name">${escapeHtml(digest.name[state.lang])}</span>
+            <span class="chain-node-state">${escapeHtml(nodeState("ops-digest"))}</span>
+          </span>
+        </button>
+      </div>
+    </section>`;
 }
 
 function renderBotBody() {
@@ -885,6 +1006,16 @@ function renderBotBody() {
   const optionsHtml = bot.runs
     .map((r, i) => `<option value="${i}" ${i === state.selectedRunIndex ? "selected" : ""}>${escapeHtml(r.time)}</option>`)
     .join("");
+
+  const provenanceHtml = run.parentBotId
+    ? `<button type="button" class="provenance-link" id="btn-jump-parent">
+        ↳ ${escapeHtml(
+          state.lang === "zh"
+            ? `由「${getBot(run.parentBotId).name.zh}」#${run.parentRunNum} 协同触发`
+            : `Triggered by ${getBot(run.parentBotId).name.en} #${run.parentRunNum}`,
+        )}
+      </button>`
+    : "";
 
   const metricsHtml = run.metrics
     .map(
@@ -901,15 +1032,9 @@ function renderBotBody() {
     .map((item) => `<li>${escapeHtml(item)}</li>`)
     .join("");
 
-  const chainHtml = run.chainedTo
-    ? `<div class="chain-callout">
-        <span>${state.lang === "zh" ? "规则已触发下游 AI Bot「故障分析」并带去本次摘要。" : "Rule triggered chained AI Bot 'Incident Analyst' with this run's delta."}</span>
-        <button type="button" class="app-btn" id="btn-jump-chained">${tr("jumpAnalyst")}</button>
-      </div>`
-    : "";
-
   const body = document.getElementById("app-body");
   body.innerHTML = `
+    ${renderChainStageHtml(bot)}
     <div class="run-meta-bar">
       <div class="run-meta-left">
         <select class="history-select" id="history-select" aria-label="Run history">${optionsHtml}</select>
@@ -920,30 +1045,45 @@ function renderBotBody() {
         ${run.starred ? "★" : "☆"}
       </button>
     </div>
-
+    ${provenanceHtml}
     <div class="report-block">
       <h3>${escapeHtml(run.heading[state.lang])}</h3>
       <div class="metric-row">${metricsHtml}</div>
       <ul>${bulletsHtml}</ul>
       <pre class="log-box">${escapeHtml(run.stdout)}</pre>
-      ${chainHtml}
     </div>`;
+
+  document.getElementById("chain-when-select")?.addEventListener("change", (ev) => {
+    const analyst = getBot("incident-analyst");
+    analyst.when = ev.target.value;
+    renderRail();
+    renderBotBody();
+  });
+
+  body.querySelectorAll("[data-chain-jump]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.selectedBotId = btn.dataset.chainJump;
+      state.selectedRunIndex = 0;
+      state.dockLayout = "";
+      renderApp();
+    });
+  });
+
+  document.getElementById("btn-jump-parent")?.addEventListener("click", () => {
+    state.selectedBotId = run.parentBotId;
+    state.selectedRunIndex = 0;
+    state.dockLayout = "";
+    renderApp();
+  });
 
   document.getElementById("history-select")?.addEventListener("change", (ev) => {
     state.selectedRunIndex = Number(ev.target.value) || 0;
-    state.terminalOpen = false;
+    state.dockLayout = "";
     renderApp();
   });
 
   document.getElementById("btn-toggle-run-star")?.addEventListener("click", () => {
     run.starred = !run.starred;
-    renderApp();
-  });
-
-  document.getElementById("btn-jump-chained")?.addEventListener("click", () => {
-    state.selectedBotId = run.chainedTo;
-    state.selectedRunIndex = 0;
-    state.terminalOpen = false;
     renderApp();
   });
 }
@@ -958,6 +1098,7 @@ function renderInboxBody() {
       rows.push({ bot, run, runIndex });
     });
   });
+  rows.sort((a, b) => b.run.numId - a.run.numId);
 
   const filters = [
     ["all", tr("filterAll")],
@@ -1031,12 +1172,114 @@ function renderInboxBody() {
   });
 }
 
+function renderLearningBody() {
+  const body = document.getElementById("app-body");
+  const tabsHtml = `
+    <div class="inbox-filter-row">
+      <div class="inbox-tabs">
+        <button type="button" class="inbox-tab ${state.learningTab === "stats" ? "is-active" : ""}" data-learn-tab="stats">
+          ${state.lang === "zh" ? "任务分析" : "Run stats"}
+        </button>
+        <button type="button" class="inbox-tab ${state.learningTab === "skills" ? "is-active" : ""}" data-learn-tab="skills">
+          ${state.lang === "zh" ? "我的 Skills 1" : "My Skills 1"}
+        </button>
+      </div>
+      <span class="toolbar-sub">${state.lang === "zh" ? "近 30 天 · 满足 ≥5 次且成功率 ≥80% 推荐提炼" : "Last 30d · ≥5 runs & ≥80% pass rate"}</span>
+    </div>`;
+
+  if (state.learningTab === "skills") {
+    body.innerHTML = `
+      ${tabsHtml}
+      <div class="skill-panel">
+        <div class="skill-panel-head">
+          <strong>nginx-disk-triage · v2</strong>
+          <span class="toolbar-sub">${state.lang === "zh" ? "来源：故障分析" : "Source: Incident Analyst"}</span>
+        </div>
+        <p class="watchroom-caption">${state.lang === "zh" ? "遇到磁盘 85%+ 告警时只读定位大日志并给出安全轮转建议。" : "Inspects /var/log spikes read-only when disk_pct exceeds 85% and suggests safe rotation."}</p>
+        <div class="skill-dist-row">
+          <div>
+            <div>${state.lang === "zh" ? "通用 Agent 目录（Codex / Gemini / Pi）" : "Shared Agents (~/.agents/skills)"}</div>
+            <div class="toolbar-sub">${state.skillTargets.agents ? (state.lang === "zh" ? "已分发" : "Linked") : (state.lang === "zh" ? "未分发" : "Not linked")}</div>
+          </div>
+          <button type="button" class="app-btn" data-toggle-dist="agents">
+            ${state.skillTargets.agents ? (state.lang === "zh" ? "取消分发" : "Unlink") : (state.lang === "zh" ? "分发" : "Link")}
+          </button>
+        </div>
+        <div class="skill-dist-row">
+          <div>
+            <div>${state.lang === "zh" ? "Claude Code 目录" : "Claude Code (~/.claude/skills)"}</div>
+            <div class="toolbar-sub">${state.skillTargets.claude ? (state.lang === "zh" ? "已分发" : "Linked") : (state.lang === "zh" ? "未分发" : "Not linked")}</div>
+          </div>
+          <button type="button" class="app-btn" data-toggle-dist="claude">
+            ${state.skillTargets.claude ? (state.lang === "zh" ? "取消分发" : "Unlink") : (state.lang === "zh" ? "分发" : "Link")}
+          </button>
+        </div>
+      </div>`;
+
+    body.querySelectorAll("[data-toggle-dist]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const key = btn.dataset.toggleDist;
+        state.skillTargets[key] = !state.skillTargets[key];
+        renderLearningBody();
+      });
+    });
+  } else {
+    body.innerHTML = `
+      ${tabsHtml}
+      <table class="learn-table">
+        <thead>
+          <tr>
+            <th>Bot</th>
+            <th>${state.lang === "zh" ? "执行" : "Runs"}</th>
+            <th>${state.lang === "zh" ? "成功率" : "Success"}</th>
+            <th>${state.lang === "zh" ? "平均耗时" : "Avg"}</th>
+            <th>${state.lang === "zh" ? "学习状态" : "Status"}</th>
+            <th></th>
+          </tr>
+        </thead>
+        <tbody>
+          ${LEARNING_STATS.map(
+            (row) => `
+            <tr>
+              <td>
+                <div class="learn-bot-cell">
+                  <span class="bot-avatar">${renderAvatarSvg(getBot(row.id).avatar)}</span>
+                  <span>${escapeHtml(row.name[state.lang])}</span>
+                </div>
+              </td>
+              <td>${escapeHtml(state.lang === "zh" ? row.runs : row.runsEn)}</td>
+              <td>${escapeHtml(row.rate)}</td>
+              <td>${escapeHtml(row.avg)}</td>
+              <td class="${row.ready ? "learn-status-ready" : ""}">${escapeHtml(row.status[state.lang])}</td>
+              <td style="text-align:right">
+                <button type="button" class="app-btn ${row.ready ? "app-btn-primary" : ""}" data-learn-bot="${row.id}">
+                  ${state.lang === "zh" ? "开始学习" : "Learn"}
+                </button>
+              </td>
+            </tr>`,
+          ).join("")}
+        </tbody>
+      </table>`;
+
+    body.querySelectorAll("[data-learn-bot]").forEach((btn) => {
+      btn.addEventListener("click", () => openSkillDraftOverlay(btn.dataset.learnBot));
+    });
+  }
+
+  body.querySelectorAll("[data-learn-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.learningTab = btn.dataset.learnTab;
+      renderLearningBody();
+    });
+  });
+}
+
 function renderWatchroomBody() {
   const imgSrc = state.appTheme === "light" ? "assets/office-light.webp" : "assets/office-dark.webp";
   const actorsHtml = state.bots
     .map((bot) => {
       const latest = bot.runs[0];
-      const cls = latest.status === "alert" ? "is-alert" : state.relayActive && bot.id === "incident-analyst" ? "is-running" : "";
+      const cls = latest.status === "alert" ? "is-alert" : state.relayActive && ["incident-analyst", "ops-digest"].includes(bot.id) ? "is-running" : "";
       return `
         <button
           type="button"
@@ -1058,15 +1301,14 @@ function renderWatchroomBody() {
         ${
           state.relayActive
             ? `<svg class="watchroom-relay-svg" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
-                <path class="relay-arc" d="M 43 56 Q 53.5 47 64 56" vector-effect="non-scaling-stroke" />
+                <path class="relay-arc" d="M 40 56 Q 50 47 60 56" vector-effect="non-scaling-stroke" />
+                <path class="relay-arc" d="M 60 56 Q 68.5 47 77 56" vector-effect="non-scaling-stroke" />
               </svg>`
             : ""
         }
         ${actorsHtml}
       </div>
-      <div class="watchroom-bar">
-        <span class="watchroom-caption">${tr("watchroomHint")}</span>
-      </div>
+      <span class="watchroom-caption">${tr("watchroomHint")}</span>
     </div>`;
 
   body.querySelectorAll("[data-watch-bot]").forEach((btn) => {
@@ -1079,31 +1321,86 @@ function renderWatchroomBody() {
   });
 }
 
-function renderFollowupDock() {
-  const dock = document.getElementById("app-followup");
+function renderFollowupWorkspace() {
+  const ws = document.getElementById("app-workspace");
+  const dock = document.getElementById("app-dock");
+  const composer = document.getElementById("app-composer");
+
   if (state.view !== "bot") {
+    ws.dataset.layout = "";
+    dock.hidden = true;
     dock.innerHTML = "";
+    composer.hidden = true;
+    composer.innerHTML = "";
     return;
   }
 
-  const bot = getBot();
+  const showDock = state.dockLayout === "split" || state.dockLayout === "focus";
+  ws.dataset.layout = showDock ? state.dockLayout : "";
+  dock.hidden = !showDock;
+
+  if (showDock) {
+    dock.innerHTML = `
+      <div class="dock-head">
+        <div class="dock-head-left">
+          <span class="dock-title">${state.lang === "zh" ? "AI 追问" : "Follow-up"}</span>
+          <span class="dock-status">${state.lang === "zh" ? "已衔接原会话" : "Resumed"} · ${escapeHtml(state.dockModel)}</span>
+        </div>
+        <div class="dock-tools">
+          <button type="button" class="dock-tool-btn ${state.dockLayout === "split" ? "is-active" : ""}" id="dock-btn-split">${state.lang === "zh" ? "对照" : "Split"}</button>
+          <button type="button" class="dock-tool-btn ${state.dockLayout === "focus" ? "is-active" : ""}" id="dock-btn-focus">${state.lang === "zh" ? "专注" : "Focus"}</button>
+          <button type="button" class="dock-tool-btn" id="dock-btn-fold">${state.lang === "zh" ? "收起" : "Fold"}</button>
+          <button type="button" class="dock-tool-btn" id="dock-btn-end">×</button>
+        </div>
+      </div>
+      <div class="dock-question">${escapeHtml(state.dockQuestion)}</div>
+      <pre class="dock-terminal" id="dock-terminal-log">${escapeHtml(state.dockLog)}</pre>`;
+
+    document.getElementById("dock-btn-split")?.addEventListener("click", () => {
+      state.dockLayout = "split";
+      renderFollowupWorkspace();
+    });
+    document.getElementById("dock-btn-focus")?.addEventListener("click", () => {
+      state.dockLayout = "focus";
+      renderFollowupWorkspace();
+    });
+    document.getElementById("dock-btn-fold")?.addEventListener("click", () => {
+      state.dockLayout = "fold";
+      renderFollowupWorkspace();
+    });
+    document.getElementById("dock-btn-end")?.addEventListener("click", () => {
+      state.dockLayout = "";
+      renderFollowupWorkspace();
+    });
+  } else {
+    dock.innerHTML = "";
+  }
+
+  composer.hidden = showDock;
+  if (showDock) {
+    composer.innerHTML = "";
+    return;
+  }
+
+  if (state.dockLayout === "fold") {
+    composer.innerHTML = `
+      <button type="button" class="resume-dock-btn" id="btn-resume-dock">
+        <span><strong>${state.lang === "zh" ? "AI 追问" : "Follow-up"}</strong> · ${escapeHtml(state.dockQuestion)}</span>
+        <span>${state.lang === "zh" ? "展开分屏" : "Resume split"}</span>
+      </button>`;
+    document.getElementById("btn-resume-dock")?.addEventListener("click", () => {
+      state.dockLayout = "split";
+      renderFollowupWorkspace();
+    });
+    return;
+  }
+
   const suggestions =
     state.lang === "zh"
-      ? ["这次变化的原因是什么？", "对比上次执行有什么异常？"]
-      : ["What caused this change?", "What is different from last run?"];
+      ? ["这次 access.log 为什么突然暴涨？", "对比上次执行有什么异常？"]
+      : ["Why did access.log spike?", "What changed since the last run?"];
 
-  const termHtml = state.terminalOpen
-    ? `<div class="followup-terminal">
-        <div class="followup-term-head">
-          <span class="followup-term-cmd">faro explore ${escapeHtml(bot.id)} · run.md + run.json mounted</span>
-          <button type="button" class="followup-term-close" id="btn-close-term" aria-label="Close terminal">×</button>
-        </div>
-        <pre class="followup-term-log" id="followup-term-log">${escapeHtml(state.terminalLog)}</pre>
-      </div>`
-    : "";
-
-  dock.innerHTML = `
-    ${termHtml}
+  composer.innerHTML = `
     <div class="followup-bar">
       <div class="followup-suggestions">
         ${suggestions
@@ -1111,10 +1408,10 @@ function renderFollowupDock() {
           .join("")}
       </div>
       <form class="followup-form" id="followup-form">
-        <select class="followup-model" id="followup-model" aria-label="Follow-up model">
-          <option value="claude / claude-sonnet-4">claude / sonnet</option>
-          <option value="codex / gpt-5">codex / gpt-5</option>
-          <option value="gemini / gemini-2.5-pro">gemini / pro</option>
+        <select class="followup-model" id="followup-model" aria-label="Local CLI model">
+          <option value="Claude Code / Sonnet">Claude Code / Sonnet</option>
+          <option value="Codex / GPT-5">Codex / GPT-5</option>
+          <option value="Gemini CLI / Pro">Gemini CLI / Pro</option>
         </select>
         <input
           type="text"
@@ -1126,15 +1423,8 @@ function renderFollowupDock() {
       </form>
     </div>`;
 
-  document.getElementById("btn-close-term")?.addEventListener("click", () => {
-    state.terminalOpen = false;
-    renderFollowupDock();
-  });
-
-  dock.querySelectorAll("[data-suggest-q]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      submitFollowup(btn.dataset.suggestQ);
-    });
+  composer.querySelectorAll("[data-suggest-q]").forEach((btn) => {
+    btn.addEventListener("click", () => submitFollowup(btn.dataset.suggestQ));
   });
 
   document.getElementById("followup-form")?.addEventListener("submit", (ev) => {
@@ -1149,105 +1439,120 @@ function renderFollowupDock() {
 function submitFollowup(question) {
   const bot = getBot();
   const run = getCurrentRun(bot);
-  const model = document.getElementById("followup-model")?.value || "claude / claude-sonnet-4";
-  state.terminalOpen = true;
-  state.terminalLog =
+  const model = document.getElementById("followup-model")?.value || state.dockModel;
+  state.dockModel = model;
+  state.dockQuestion = question;
+  state.dockLayout = "split";
+  state.dockLog =
     state.lang === "zh"
-      ? `> [${model}] 已载入「${bot.name.zh}」(${run.time}) 的 run.md 与 run.json\n> 问题: ${question}\n\n正在基于当次记录输出分析...\n`
-      : `> [${model}] loaded run.md and run.json for "${bot.name.en}" (${run.time})\n> prompt: ${question}\n\nAnalyzing saved record...\n`;
-  renderFollowupDock();
+      ? `$ ${model.toLowerCase().split(" ")[0]} --resume sess_84a1\n已挂载 run.md 与 run.json（${bot.name.zh} #${run.numId}）\n\n正在基于当次运行证据分析...\n`
+      : `$ ${model.toLowerCase().split(" ")[0]} --resume sess_84a1\nMounted run.md and run.json (${bot.name.en} #${run.numId})\n\nAnalyzing saved run...\n`;
+  renderFollowupWorkspace();
 
   setTimeout(() => {
     const answer =
       state.lang === "zh"
-        ? `结论：${run.heading.zh}。\n依据：${run.bullets.zh[0] || run.stdout.split("\n")[0]}\n建议：此结论仅基于 ${run.time} 的本地快照，未修改现有定时配置。`
-        : `Finding: ${run.heading.en}.\nEvidence: ${run.bullets.en[0] || run.stdout.split("\n")[0]}\nNote: Answer grounded strictly on the ${run.time} snapshot.`;
-    state.terminalLog += answer;
-    const logEl = document.getElementById("followup-term-log");
-    if (logEl) logEl.textContent = state.terminalLog;
-  }, 420);
+        ? `结论：${run.heading.zh}。\n依据：${run.bullets.zh[0] || run.stdout.split("\n")[0]}\n\n可按右上角「专注」全屏查看终端，或按 Esc 收起并保留会话。`
+        : `Finding: ${run.heading.en}.\nEvidence: ${run.bullets.en[0] || run.stdout.split("\n")[0]}\n\nUse Focus for full-width terminal or press Esc to fold and keep this session.`;
+    state.dockLog += answer;
+    const logEl = document.getElementById("dock-terminal-log");
+    if (logEl) logEl.textContent = state.dockLog;
+  }, 360);
 }
 
 function simulateRunNow() {
-  if (state.isRunningBot) return;
+  if (state.isRunningChain) return;
   const bot = getBot();
-  state.isRunningBot = true;
-  renderToolbar();
-  renderRail();
+  const isChain = ["disk-watch", "incident-analyst", "ops-digest"].includes(bot.id);
 
-  const body = document.getElementById("app-body");
-  const isDisk = bot.id === "disk-watch";
-  const streamLines = isDisk
-    ? [
-        "$ /usr/local/bin/check-disk.sh",
-        "/dev/disk3s1s1   460Gi  418Gi   42Gi    91%  /",
-        "FARO_METRIC disk_pct=91",
-        "[judge] rule disk_pct > 85 matched -> HIGH",
-        "[chain] waking Incident Analyst (claude-sonnet-4)...",
-      ]
-    : [
-        `$ executing ${bot.name[state.lang]}...`,
-        "collecting latest observations...",
-        "exit_code=0 · rules passed (0 alerts)",
-      ];
-
-  body.innerHTML = `
-    <div class="report-block">
-      <h3>${state.lang === "zh" ? `正在执行「${bot.name.zh}」...` : `Running ${bot.name.en}...`}</h3>
-      <pre class="log-box" id="live-run-log"></pre>
-    </div>`;
-
-  const logEl = document.getElementById("live-run-log");
-  streamLines.forEach((line, idx) => {
+  if (!isChain) {
+    state.isRunningChain = true;
+    renderToolbar();
     setTimeout(() => {
-      if (logEl) logEl.textContent += (idx > 0 ? "\n" : "") + line;
-    }, 280 * (idx + 1));
-  });
-
-  setTimeout(() => {
-    state.isRunningBot = false;
-    const nowTime = "2026-12-15 09:05:00";
-    if (isDisk) {
-      bot.sub = { zh: "disk_pct 91% · 已触发告警", en: "disk_pct 91% · Alert fired" };
-      bot.runs.unshift({
-        ...bot.runs[0],
-        id: `dw-${Date.now()}`,
-        time: nowTime,
-        unread: true,
-        metrics: [
-          { label: { zh: "根分区占用", en: "Root disk" }, value: "91%", delta: { zh: "较上次 +2%", en: "+2% vs last" }, tone: "alert" },
-          { label: { zh: "退出码", en: "Exit code" }, value: "0", delta: { zh: "脚本正常退出", en: "Script exited 0" }, tone: "ok" },
-          { label: { zh: "执行耗时", en: "Duration" }, value: "46 ms", delta: { zh: "Token 消耗 0", en: "0 model tokens" }, tone: "ok" },
-        ],
-        stdout: streamLines.join("\n"),
-      });
-      const analyst = getBot("incident-analyst");
-      analyst.sub = { zh: "已更新 91% 告警分析", en: "Updated for 91% spike" };
-      analyst.runs[0].unread = true;
-      analyst.runs[0].time = "2026-12-15 09:05:07";
-      state.relayActive = true;
-      showToast(
-        state.lang === "zh"
-          ? "磁盘巡检命中规则 (91%)，已联动唤醒「故障分析」"
-          : "Disk Watch hit 91% -> triggered Incident Analyst",
-      );
-    } else {
+      state.isRunningChain = false;
       bot.runs.unshift({
         ...bot.runs[0],
         id: `${bot.id}-${Date.now()}`,
-        time: nowTime,
+        numId: 108,
+        time: "2026-12-15 09:10:00",
         unread: true,
         triggerLabel: { zh: "手动立即执行 · 刚完成", en: "Manual run · Just finished" },
       });
-      showToast(
-        state.lang === "zh"
-          ? `「${bot.name.zh}」运行完成并已存入收件箱`
-          : `${bot.name.en} finished and saved to Inbox`,
-      );
-    }
-    state.selectedRunIndex = 0;
+      state.selectedRunIndex = 0;
+      showToast(state.lang === "zh" ? `「${bot.name.zh}」运行完成` : `${bot.name.en} finished`);
+      renderApp();
+    }, 650);
+    return;
+  }
+
+  state.isRunningChain = true;
+  state.selectedBotId = "disk-watch";
+  state.chainPhase = "step1";
+  renderApp();
+
+  setTimeout(() => {
+    state.chainPhase = "relay1";
+    showToast(state.lang === "zh" ? "⚡ 「磁盘巡检」->「故障分析」：连续命中阈值" : "⚡ Disk Watch -> Incident Analyst: threshold breached");
     renderApp();
-  }, 1650);
+  }, 550);
+
+  setTimeout(() => {
+    state.selectedBotId = "incident-analyst";
+    state.chainPhase = "step2";
+    renderApp();
+  }, 1150);
+
+  setTimeout(() => {
+    state.chainPhase = "relay2";
+    showToast(state.lang === "zh" ? "⚡ 「故障分析」->「值班汇总」：交付根因摘要" : "⚡ Incident Analyst -> Ops Digest: handing off summary");
+    renderApp();
+  }, 1750);
+
+  setTimeout(() => {
+    state.selectedBotId = "ops-digest";
+    state.chainPhase = "step3";
+    renderApp();
+  }, 2250);
+
+  setTimeout(() => {
+    state.isRunningChain = false;
+    state.chainPhase = "done";
+    state.relayActive = true;
+    showToast(state.lang === "zh" ? "✓ 3 级链式协同完成，结果已推送飞书" : "✓ 3-Bot chain completed and delivered to Feishu");
+    renderApp();
+  }, 2800);
+}
+
+function openSkillDraftOverlay(botId) {
+  const bot = getBot(botId);
+  const overlay = document.getElementById("app-overlay");
+  overlay.hidden = false;
+  overlay.innerHTML = `
+    <div class="overlay-card" role="dialog" aria-modal="true" aria-label="Skill draft">
+      <div class="overlay-head">
+        <h3>${state.lang === "zh" ? `从「${bot.name.zh}」提炼 SKILL.md` : `Draft SKILL.md from ${bot.name.en}`}</h3>
+        <button type="button" class="app-btn" id="btn-close-overlay">${tr("close")}</button>
+      </div>
+      <div class="diff-box"># ${escapeHtml(bot.id)}-workflow
+
+## 适用条件
+- 自动汇总最近一次运行指标、异常日志与上游状态。
+
+## 稳定步骤
+1. 读取结构化运行记录并核对指标变化。
+2. 输出可执行结论与下一步建议。</div>
+      <button type="button" class="app-btn app-btn-primary" id="btn-save-skill">
+        ${state.lang === "zh" ? "保存并切换到「我的 Skills」" : "Save and view My Skills"}
+      </button>
+    </div>`;
+
+  document.getElementById("btn-close-overlay")?.addEventListener("click", closeOverlay);
+  document.getElementById("btn-save-skill")?.addEventListener("click", () => {
+    closeOverlay();
+    state.learningTab = "skills";
+    renderLearningBody();
+    showToast(state.lang === "zh" ? "已保存 Skill 并可在我的 Skills 中分发到本机 CLI" : "Skill saved. Link it to local CLI directories below.");
+  });
 }
 
 function openCompareOverlay() {
@@ -1288,10 +1593,7 @@ function openCompareOverlay() {
             .join("")}
         </tbody>
       </table>
-      <div class="diff-box">
-        <div class="diff-del">${escapeHtml(cmp.diffDel)}</div>
-        <div class="diff-add">${escapeHtml(cmp.diffAdd)}</div>
-      </div>
+      <div class="diff-box"><div class="diff-del">${escapeHtml(cmp.diffDel)}</div><div class="diff-add">${escapeHtml(cmp.diffAdd)}</div></div>
       <button type="button" class="app-btn app-btn-primary" id="btn-ai-diff">${tr("analyzeDiffBtn")}</button>
       <div class="ai-diff-box" id="ai-diff-output" hidden></div>
     </div>`;
@@ -1343,6 +1645,7 @@ function openSearchOverlay() {
         state.view = "bot";
         state.selectedBotId = botId;
         state.selectedRunIndex = Number(idx);
+        state.dockLayout = "";
         closeOverlay();
         renderApp();
       });
@@ -1368,8 +1671,9 @@ function renderApp() {
   renderToolbar();
   if (state.view === "inbox") renderInboxBody();
   else if (state.view === "watchroom") renderWatchroomBody();
+  else if (state.view === "learning") renderLearningBody();
   else renderBotBody();
-  renderFollowupDock();
+  renderFollowupWorkspace();
 }
 
 function renderFlowSection() {
@@ -1393,16 +1697,6 @@ function renderFlowSection() {
   });
 }
 
-function renderCliGrid() {
-  document.getElementById("cli-grid").innerHTML = CLIS.map(
-    (cli) => `
-    <div class="cli-cell">
-      <div class="cli-name">${escapeHtml(cli.name)}</div>
-      <div class="cli-cmd">${escapeHtml(cli.cmd)}</div>
-    </div>`,
-  ).join("");
-}
-
 function renderInstallPanel() {
   const snippet = INSTALL_SNIPPETS[state.installTab];
   document.getElementById("install-label").textContent = snippet.label;
@@ -1419,7 +1713,6 @@ function renderAll() {
   renderStaticI18n();
   renderApp();
   renderFlowSection();
-  renderCliGrid();
   renderInstallPanel();
 }
 
@@ -1437,13 +1730,19 @@ function initEvents() {
 
   document.getElementById("nav-inbox")?.addEventListener("click", () => {
     state.view = "inbox";
-    state.terminalOpen = false;
+    state.dockLayout = "";
     renderApp();
   });
 
   document.getElementById("nav-watchroom")?.addEventListener("click", () => {
     state.view = "watchroom";
-    state.terminalOpen = false;
+    state.dockLayout = "";
+    renderApp();
+  });
+
+  document.getElementById("nav-learning")?.addEventListener("click", () => {
+    state.view = "learning";
+    state.dockLayout = "";
     renderApp();
   });
 
@@ -1461,9 +1760,9 @@ function initEvents() {
   document.addEventListener("keydown", (ev) => {
     if (ev.key === "Escape") {
       if (!document.getElementById("app-overlay").hidden) closeOverlay();
-      else if (state.terminalOpen) {
-        state.terminalOpen = false;
-        renderFollowupDock();
+      else if (state.dockLayout === "split" || state.dockLayout === "focus") {
+        state.dockLayout = "fold";
+        renderFollowupWorkspace();
       }
     }
     if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "k") {

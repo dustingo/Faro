@@ -3,10 +3,10 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Faro · 定时跑脚本，出事再叫 AI</title>
+    <title>Faro · 让本地脚本和 AI 组队值守</title>
     <meta
       name="description"
-      content="Faro 是面向 macOS 的本地任务与 AI Bot 工作台：日常巡检交给脚本与规则，触发告警或需要追问时再唤醒本机 AI CLI。"
+      content="Faro 是面向 macOS 的本地 Bot 协同工作台：定时执行脚本与本机 AI CLI、多 Bot 联动编排、左右分屏追问，并把日常经验沉淀为 Skill。"
     />
     <link rel="icon" type="image/svg+xml" href="assets/app-icon.svg" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -26,8 +26,8 @@
         </a>
         <nav class="nav-links" aria-label="Primary navigation">
           <a href="#demo" data-i18n="navDemo">互动演示</a>
-          <a href="#flow" data-i18n="navFlow">工作方式</a>
-          <a href="#clis" data-i18n="navClis">本机 CLI</a>
+          <a href="#flow" data-i18n="navFlow">核心能力</a>
+          <a href="#clis" data-i18n="navClis">本机环境</a>
           <a href="#install" data-i18n="navInstall">安装</a>
         </nav>
         <div class="nav-actions">
@@ -50,9 +50,9 @@
     <main id="top">
       <section class="hero">
         <div class="hero-copy">
-          <h1 data-i18n="heroTitle">定时跑脚本，出事再叫 AI</h1>
+          <h1 data-i18n="heroTitle">让本地脚本和 AI 组队值守</h1>
           <p class="hero-sub" data-i18n="heroSub">
-            日常巡检由本地脚本与规则把关，零 Token 消耗。规则命中或追问旧记录时，再唤醒你的本机 AI CLI。
+            定时执行、多 Bot 联动编排、随时对照分屏追问，还能把日常经验沉淀为本机 Skill。
           </p>
           <div class="hero-cta-row">
             <a
@@ -112,7 +112,7 @@
                     </svg>
                     <span data-i18n="appInbox">收件箱</span>
                   </span>
-                  <span class="rail-count" id="rail-unread-count">2</span>
+                  <span class="rail-count" id="rail-unread-count">3</span>
                 </button>
                 <button type="button" class="rail-nav-btn" id="nav-watchroom">
                   <span class="rail-nav-left">
@@ -124,11 +124,19 @@
                     <span data-i18n="appWatchroom">值班室</span>
                   </span>
                 </button>
+                <button type="button" class="rail-nav-btn" id="nav-learning">
+                  <span class="rail-nav-left">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z" />
+                    </svg>
+                    <span data-i18n="appLearning">学习中心</span>
+                  </span>
+                </button>
               </div>
 
               <div class="rail-section-head">
                 <span>Bots</span>
-                <span class="rail-hint" data-i18n="appClickSwitch">点击切换</span>
+                <span class="rail-hint" data-i18n="appChainTree">含联动编排</span>
               </div>
 
               <div class="rail-bot-list" id="rail-bot-list"></div>
@@ -140,36 +148,39 @@
 
             <div class="app-main">
               <div class="app-toolbar" id="app-toolbar"></div>
-              <div class="app-body" id="app-body"></div>
-              <div class="app-followup" id="app-followup"></div>
+              <div class="app-workspace" id="app-workspace" data-layout="">
+                <div class="app-body" id="app-body"></div>
+                <div class="app-dock" id="app-dock" hidden></div>
+              </div>
+              <div class="app-composer" id="app-composer"></div>
             </div>
 
             <div class="app-overlay" id="app-overlay" hidden></div>
             <div class="app-toast" id="app-toast" role="status" aria-live="polite" hidden></div>
           </div>
           <p class="demo-caption" data-i18n="demoHint">
-            可直接在上方窗口中切换 Bot、点「立即运行」触发告警联动、查看值班室，或在底部输入问题体验续接追问。
+            可在上方窗口切换编排树里的 Bot、调整联动触发条件并点「立即运行」、在底部提问拉起左右对照分屏终端，或进入值班室与学习中心体验 Skill 提炼。
           </p>
         </section>
       </section>
 
       <section class="section" id="flow">
         <div class="section-head">
-          <h2 data-i18n="flowTitle">先用规则筛选，再决定要不要叫模型</h2>
+          <h2 data-i18n="flowTitle">从定时值守到经验沉淀的完整闭环</h2>
           <p class="section-sub" data-i18n="flowSub">
-            每次执行都拆成「观察、判定、投递」三步。切换下面三种常见场景，看 Faro 在本地如何流转数据。
+            切换下面三种工作流，看 Faro 如何把多 Bot 联动编排、对照分屏追问与 Skill 学习串成一条线。
           </p>
         </div>
 
-        <div class="segmented-bar" id="flow-tabs" role="tablist" aria-label="Pipeline scenarios">
-          <button type="button" class="seg-btn is-active" role="tab" aria-selected="true" data-flow="normal" data-i18n="flowTabNormal">
-            正常巡检 · 0 Token
+        <div class="segmented-bar" id="flow-tabs" role="tablist" aria-label="Workflow scenarios">
+          <button type="button" class="seg-btn is-active" role="tab" aria-selected="true" data-flow="chain" data-i18n="flowTabChain">
+            多 Bot 联动编排
           </button>
-          <button type="button" class="seg-btn" role="tab" aria-selected="false" data-flow="alert" data-i18n="flowTabAlert">
-            规则告警 · 唤醒 AI
+          <button type="button" class="seg-btn" role="tab" aria-selected="false" data-flow="split" data-i18n="flowTabSplit">
+            左右对照分屏追问
           </button>
-          <button type="button" class="seg-btn" role="tab" aria-selected="false" data-flow="followup" data-i18n="flowTabFollowup">
-            事后追问 · 续接现场
+          <button type="button" class="seg-btn" role="tab" aria-selected="false" data-flow="skill" data-i18n="flowTabSkill">
+            学习中心沉淀 Skill
           </button>
         </div>
 
@@ -177,13 +188,26 @@
       </section>
 
       <section class="section" id="clis">
-        <div class="section-head">
-          <h2 data-i18n="clisTitle">直接复用你本机已登录的 15 种 AI CLI</h2>
-          <p class="section-sub" data-i18n="clisSub">
-            每个 Bot 各自保存要用的 CLI 和模型，沿用终端里现有的登录态、工具、MCP 和 Skill，无需另填 API Key。
-          </p>
+        <div class="editorial-split">
+          <div class="editorial-col">
+            <h2 data-i18n="clisTitle">完全调用你本机环境的 AI CLI</h2>
+            <p data-i18n="clisBody">
+              Faro 不要求额外填 API Key，也不限制 CLI 权限。它直接调用你终端里已登录的本地 AI CLI，完整沿用你现有的账号体系、本地工具、MCP 服务、工作区信任和 Skills。
+            </p>
+            <p data-i18n="clisCommon">
+              常见可直接配合使用的本机工具包括 Claude Code、Codex、Gemini CLI、Cursor Agent、Pi 等。
+            </p>
+          </div>
+          <div class="editorial-col">
+            <h2 data-i18n="clisRightTitle">每个 Bot 独立选模型、互不干扰</h2>
+            <p data-i18n="clisRightBody">
+              你可以让上游巡检跑零 Token 的本地脚本，让根因分析走 Claude Code，让晨报摘要走 Codex，也可以在「全局设置」里为多个 Bot 共享同一套代理或运行环境变量。
+            </p>
+            <p data-i18n="clisRightBody2">
+              对着任意历史记录追问时，还能随时切换另一个本地 CLI 或模型继续对话。
+            </p>
+          </div>
         </div>
-        <div class="cli-grid" id="cli-grid"></div>
       </section>
 
       <section class="section" id="architecture">
@@ -194,7 +218,7 @@
               定时计划支持指定星期、固定间隔、每月日期、单次执行和五段 Cron。关掉主窗口后 Faro 会留在菜单栏继续调度，服务器或无头环境也可以运行 faro daemon。
             </p>
             <p data-i18n="archLeftBody2">
-              飞书、钉钉、企业微信、通用 Webhook 和本地 Markdown 报告各自配置最低触发级别，并按内容指纹去重，避免同一条故障每五分钟刷一次屏。
+              飞书、钉钉、企业微信、通用 Webhook 和本地 Markdown 报告各自配置最低触发级别，并按内容指纹去重，避免同一条故障连续刷屏。
             </p>
           </div>
           <div class="editorial-col">
@@ -213,7 +237,7 @@
         <div class="section-head">
           <h2 data-i18n="installTitle">几条命令即可运行</h2>
           <p class="section-sub" data-i18n="installSub">
-            面向 Apple Silicon Mac。构建桌面端需要 Xcode 命令行工具、Rust 1.85+ 和 Node.js 24。
+            桌面端面向 Apple Silicon Mac。从源码构建需要 Xcode 命令行工具、Rust 1.85+ 和 Node.js 24。
           </p>
         </div>
 

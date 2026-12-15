@@ -8,13 +8,13 @@
     <a href="https://dustingo.github.io/Faro/"><img src="https://img.shields.io/badge/demo-Interactive%20Site-4FB286?style=flat" alt="Interactive Demo" /></a>
   </p>
   <p><strong>English</strong> · <a href="README.zh-CN.md">简体中文</a></p>
-  <p><strong>Scheduled scripts and AI Bots on your Mac. Call AI only when a run needs it.</strong></p>
-  <p>Routine checks, backups, and HTTP probes run as local scripts with alert rules, spending zero tokens when everything is green.<br/>When a rule fires or you want to dig into a past run, Faro brings in your local Claude Code, Codex, or Gemini CLI.</p>
-  <p><a href="https://dustingo.github.io/Faro/"><strong>Try the interactive demo →</strong></a> &nbsp;·&nbsp; <a href="#quick-start">Quick start</a> &nbsp;·&nbsp; <a href="docs/product-direction.md">Docs</a></p>
+  <p><strong>Your local crew of Bots, always on watch.</strong></p>
+  <p>Schedule scripts, HTTP probes, and local AI CLIs as unified Bots.<br/>Chain them into workflows, follow up side by side in a split terminal, and distill proven runs into local Skills.</p>
+  <p><a href="https://dustingo.github.io/Faro/"><strong>Try the interactive demo →</strong></a> &nbsp;·&nbsp; <a href="#install-and-quick-start">Quick start</a> &nbsp;·&nbsp; <a href="docs/product-direction.md">Docs</a></p>
 </div>
 
 <p align="center">
-  <img src="docs/images/brief.png" alt="Faro showing a daily engineering brief, date history selector, and follow-up prompt bar" width="880" />
+  <img src="docs/images/brief.png" alt="Faro showing a 3-Bot orchestration tree, incident report, and side-by-side split follow-up terminal" width="900" />
 </p>
 
 ## Features
@@ -23,37 +23,37 @@
 <tr>
 <td width="50%" valign="middle">
 
-### Scripts first, AI on escalation
+### Chained Bot orchestration and metric diffs
 
-Save shell scripts, HTTP probes, or stdout metrics (`FARO_METRIC`) as scheduled Bots, and match them against threshold or consecutive-hit rules. Healthy runs cost zero model tokens; when a rule fires, Faro automatically triggers a chained AI Bot with the failure summary and delta already attached.
+Any Bot can trigger a downstream Bot on alert, findings, failure, or completion (up to 5 hops with cycle checks on save). Scripts emitting `FARO_METRIC` feed into trend tracking and side-by-side comparisons of metrics and stdout diffs.
 
 </td>
 <td width="50%">
-  <img src="docs/images/compare.png" alt="Build comparison view showing metric deltas and stdout diff" width="100%" />
+  <img src="docs/images/compare.png" alt="Faro run comparison showing metric deltas and stdout diff" width="100%" />
 </td>
 </tr>
 <tr>
 <td width="50%" valign="middle">
 
-### An inbox that keeps every run
+### Keep every run, follow up side by side
 
-Every run records its exit code, stdout/stderr, metrics, and delivery history. A retry that succeeds at 03:00 never erases the failed run from 02:00. Search across reports and logs with `⌘K`, and star important runs to keep them out of automatic pruning.
+Every run preserves its exit code, logs, metrics, and delivery status so a 03:00 recovery never erases a 02:00 failure. Open any saved record and ask a question at the bottom to launch a **side-by-side split terminal** seeded with `run.md` and `run.json`.
 
 </td>
 <td width="50%">
-  <img src="docs/images/inbox.png" alt="Inbox view grouping Bot runs by date with status filters" width="100%" />
+  <img src="docs/images/inbox.png" alt="Faro Inbox grouping Bot runs by date with unread failures preserved" width="100%" />
 </td>
 </tr>
 <tr>
 <td width="50%" valign="middle">
 
-### Follow up on any past run
+### Learning Center: turn runs into Skills
 
-Open any stored record, pick a local CLI and model at the bottom, and ask a question. Faro resumes the original session when available, or opens an interactive terminal in a scratch workspace seeded with that run's `run.md` and `run.json`.
+Learning Center scores each Bot's last 30 days of reliability and flags stable workflows as ready to learn. Select sample runs to draft a versioned `SKILL.md`, then distribute it straight into your local CLI skill directories.
 
 </td>
 <td width="50%">
-  <img src="docs/images/brief.png" alt="Asking a follow-up question directly below a saved Bot report" width="100%" />
+  <img src="docs/images/learning.png" alt="Faro Learning Center showing 30-day Bot statistics and Skill readiness" width="100%" />
 </td>
 </tr>
 <tr>
@@ -61,7 +61,7 @@ Open any stored record, pick a local CLI and model at the bottom, and ask a ques
 
 ### Pixel Watchroom
 
-Every Bot sits at a desk as a pixel-art companion so you can spot what is running, idle, or flagged at a glance. Click an animal to inspect its Bot, or right-click to customize its name, avatar, and seat.
+Every Bot sits at a desk as a pixel-art companion so you can spot active runs, idle workers, and chained handoffs at a glance. Click an animal to inspect its Bot, or right-click to rename and customize it.
 
 </td>
 <td width="50%">
@@ -70,35 +70,19 @@ Every Bot sits at a desk as a pixel-art companion so you can spot what is runnin
 </tr>
 </table>
 
-## Works with 15 local AI CLIs
+## Runs directly on your local AI CLIs
 
-Each Bot saves its own CLI and model and reuses your terminal login, tools, MCP servers, and skills without separate API key setup.
+Faro needs no separate API keys and never strips CLI permissions. It invokes the AI CLIs already signed in on your machine, keeping your terminal account, local tools, MCP servers, workspace trust, and skills intact.
 
-<p>
-  <kbd>Claude Code</kbd>
-  <kbd>Codex</kbd>
-  <kbd>Gemini CLI</kbd>
-  <kbd>Antigravity</kbd>
-  <kbd>Pi</kbd>
-  <kbd>OpenCode</kbd>
-  <kbd>Qwen Code</kbd>
-  <kbd>Cursor Agent</kbd>
-  <kbd>GitHub Copilot</kbd>
-  <kbd>Grok CLI</kbd>
-  <kbd>Kimi Code</kbd>
-  <kbd>Amp</kbd>
-  <kbd>Droid</kbd>
-  <kbd>Crush</kbd>
-  <kbd>Goose</kbd>
-</p>
+Common local CLIs include **Claude Code**, **Codex**, **Gemini CLI**, **Cursor Agent**, **Pi**, and more. Each Bot saves its own CLI and model independently, and can share proxy or environment profiles from global settings.
 
 ## Scheduling, delivery, and local privacy
 
-Schedules evaluate in **Beijing time (UTC+8)** across weekdays, fixed intervals, monthly dates, one-off times, and five-field cron. Closing the window leaves Faro active in the menu bar, and headless environments can run `faro daemon`.
+Schedules evaluate in **Beijing time (UTC+8)** across weekdays, fixed intervals, monthly dates, one-off times, and five-field cron. Closing the window leaves Faro active in the menu bar, or run `faro daemon` headless.
 
-Deliveries route by minimum severity and content fingerprint deduplication to Feishu, DingTalk, WeCom, generic webhooks, workspace Markdown files, or desktop alerts. Learning Center can also distill repeated runs from a Bot into a reusable Skill.
+Deliveries route by minimum severity and content fingerprint deduplication to Feishu, DingTalk, WeCom, generic webhooks, workspace Markdown files, or desktop alerts.
 
-Both the desktop app and CLI share a Rust core and a local SQLite workspace (`0700` directory, `0600` `faro.db`) with zero Keychain password prompts. Bot environment variables are injected in memory at spawn time, support `${VAR}` and `op://` (1Password CLI) resolution, and are redacted from logs and outputs. See the [architecture overview](docs/10-architecture-overview.md) for details.
+Both the desktop app and CLI share one Rust core and local SQLite workspace (`0700` directory, `0600` `faro.db`) with zero Keychain password prompts. Bot environment variables are injected in memory at spawn time, support `${VAR}` and `op://` (1Password CLI) resolution, and are redacted from logs and outputs. See the [architecture overview](docs/10-architecture-overview.md) for details.
 
 ## Install and quick start
 
@@ -117,13 +101,11 @@ cargo run --locked -p faro-gui
 
 ### Quick start
 
-1. A new workspace starts empty. Click **＋** next to **Bots**, pick **Script task**, click **Fill in local example**, and create it (no AI account needed).
+1. A new workspace starts empty. Click **＋** beside **Bots**, pick **Script task**, click **Fill in local example**, and create it.
 2. Click **Run now** to see `Hello from Faro` with exit code `0`, then click the schedule button in the toolbar to put it on a timer.
-3. To add threshold rules or chain an AI Bot on failure, open **••• → Advanced settings & avatar** and follow the [metrics and rules guide](docs/metrics-and-rules.md).
+3. To add alert rules or chain an AI Bot downstream, open **••• → Advanced settings & avatar** and follow the [metrics and rules guide](docs/metrics-and-rules.md).
 
 ### Command line
-
-This snippet creates a temporary workspace, registers and runs a script Bot once, and adds a weekday 09:00 schedule:
 
 ```bash
 cargo build --release --locked -p faro-cli
@@ -139,7 +121,7 @@ cargo build --release --locked -p faro-cli
 )
 ```
 
-To run the background scheduler continuously, start `./target/release/faro --data-dir /path/to/workspace daemon`.
+To run the scheduler continuously, start `./target/release/faro --data-dir /path/to/workspace daemon`.
 
 ## Development, docs, and license
 
