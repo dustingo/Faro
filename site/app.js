@@ -122,6 +122,7 @@ const UI_TEXT = {
     appInbox: "收件箱",
     appWatchroom: "值班室",
     appLearning: "学习中心",
+    appSettings: "设置",
     appChainTree: "含联动编排",
     demoHint: "可在上方窗口切换编排树里的 Bot、调整联动触发条件并点「立即运行」、在底部提问拉起左右对照分屏终端，或进入值班室与学习中心体验 Skill 提炼。",
     flowTitle: "从定时值守到经验沉淀的完整闭环",
@@ -180,6 +181,7 @@ const UI_TEXT = {
     appInbox: "Inbox",
     appWatchroom: "Watchroom",
     appLearning: "Learning",
+    appSettings: "Settings",
     appChainTree: "Chained tree",
     demoHint: "Switch Bots in the chain tree, tweak the trigger condition and click Run now, ask a follow-up to open the side-by-side split terminal, or inspect Learning Center and Watchroom.",
     flowTitle: "One local loop from scheduled runs to reusable Skills",
@@ -734,7 +736,8 @@ const state = {
   dockLayout: "", // "" | "split" | "focus" | "fold"
   dockQuestion: "",
   dockModel: "Claude Code / Sonnet",
-  dockLog: "",
+  dockStreaming: false,
+  dockLines: [],
   bots: createInitialBots(),
 };
 
@@ -898,17 +901,29 @@ function renderToolbar() {
     <div class="toolbar-left">
       <span class="bot-avatar">${renderAvatarSvg(bot.avatar)}</span>
       <h2 class="toolbar-title">${escapeHtml(bot.name[state.lang])}</h2>
-      <span class="toolbar-sub">${escapeHtml(bot.schedule[state.lang])}</span>
     </div>
     <div class="toolbar-actions">
+      <button type="button" class="app-btn app-btn-ghost" id="btn-sched-info" title="${escapeHtml(bot.schedule[state.lang])}">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.5 2"/></svg>
+        <span>${escapeHtml(bot.schedule[state.lang])}</span>
+      </button>
       ${bot.hasCompare && run.compareData ? `<button type="button" class="app-btn" id="btn-open-compare">${tr("compareBtn")}</button>` : ""}
       <button type="button" class="app-btn app-btn-primary" id="btn-run-now" ${state.isRunningChain ? "disabled" : ""}>
-        ${state.isRunningChain ? tr("running") : tr("runNow")}
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M7 5.5v13l11-6.5-11-6.5z"/></svg>
+        <span>${state.isRunningChain ? tr("running") : tr("runNow")}</span>
       </button>
+      <button type="button" class="app-icon-btn" id="btn-app-more" aria-label="More actions" title="•••">•••</button>
     </div>`;
 
+  document.getElementById("btn-sched-info")?.addEventListener("click", () => {
+    showToast(state.lang === "zh" ? `当前调度：${bot.schedule.zh}（北京时间）` : `Schedule: ${bot.schedule.en} (UTC+8)`);
+  });
   document.getElementById("btn-open-compare")?.addEventListener("click", openCompareOverlay);
   document.getElementById("btn-run-now")?.addEventListener("click", simulateRunNow);
+  document.getElementById("btn-app-more")?.addEventListener("click", () => {
+    if (bot.hasCompare && run.compareData) openCompareOverlay();
+    else openSettingsOverlay();
+  });
 }
 
 function renderChainStageHtml(bot) {
@@ -1020,7 +1035,7 @@ function renderBotBody() {
   const metricsHtml = run.metrics
     .map(
       (m) => `
-      <div class="metric-tile">
+      <div class="metric-tile ${m.tone === "alert" ? "is-alert" : "is-ok"}">
         <div class="metric-label">${escapeHtml(m.label[state.lang])}</div>
         <div class="metric-value">${escapeHtml(m.value)}</div>
         <div class="metric-delta ${m.tone}">${escapeHtml(m.delta[state.lang])}</div>
@@ -1037,7 +1052,11 @@ function renderBotBody() {
     ${renderChainStageHtml(bot)}
     <div class="run-meta-bar">
       <div class="run-meta-left">
-        <select class="history-select" id="history-select" aria-label="Run history">${optionsHtml}</select>
+        <label class="history-ghost-wrap">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 12a8.5 8.5 0 1 0 2.5-6"/><path d="M3.5 3.5v4h4"/><path d="M12 7.5V12l3 2"/></svg>
+          <span>${state.lang === "zh" ? "历史" : "History"}</span>
+          <select class="history-select" id="history-select" aria-label="Run history">${optionsHtml}</select>
+        </label>
         <span class="status-text ${run.status === "alert" ? "alert" : "ok"}">${escapeHtml(run.statusLabel[state.lang])}</span>
         <span class="trigger-note">${escapeHtml(run.triggerLabel[state.lang])}</span>
       </div>
@@ -1321,6 +1340,51 @@ function renderWatchroomBody() {
   });
 }
 
+const DOCK_ICONS = {
+  spark: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"/></svg>`,
+  maximize: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3H3v5m13-5h5v5M3 16v5h5m13-5v5h-5"/></svg>`,
+  panelRight: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/></svg>`,
+  minus: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/></svg>`,
+  refresh: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 0 0-14.7-3L4 10"/><path d="M4 5v5h5"/><path d="M4 13a8 8 0 0 0 14.7 3L20 14"/><path d="M20 19v-5h-5"/></svg>`,
+  square: `<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>`,
+  arrowUp: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg>`,
+};
+
+function bindSplitter(ws, splitter) {
+  splitter.addEventListener("dblclick", () => {
+    ws.style.setProperty("--report-w", "42%");
+  });
+  splitter.addEventListener("pointerdown", (ev) => {
+    if (!ev.isPrimary || ev.button !== 0) return;
+    ev.preventDefault();
+    const rect = ws.getBoundingClientRect();
+    const onMove = (move) => {
+      const pct = Math.min(57, Math.max(30, ((move.clientX - rect.left) / rect.width) * 100));
+      ws.style.setProperty("--report-w", `${pct.toFixed(1)}%`);
+    };
+    splitter.classList.add("is-dragging");
+    splitter.setPointerCapture(ev.pointerId);
+    splitter.addEventListener("pointermove", onMove);
+    const stop = () => {
+      splitter.classList.remove("is-dragging");
+      splitter.removeEventListener("pointermove", onMove);
+      splitter.removeEventListener("pointerup", stop);
+      splitter.removeEventListener("lostpointercapture", stop);
+    };
+    splitter.addEventListener("pointerup", stop);
+    splitter.addEventListener("lostpointercapture", stop);
+  });
+}
+
+function renderDockBodyHtml() {
+  return state.dockLines
+    .map((line) => {
+      const text = escapeHtml(line.text);
+      return line.cls ? `<span class="${line.cls}">${text}</span>` : text;
+    })
+    .join("\n");
+}
+
 function renderFollowupWorkspace() {
   const ws = document.getElementById("app-workspace");
   const dock = document.getElementById("app-dock");
@@ -1341,21 +1405,35 @@ function renderFollowupWorkspace() {
 
   if (showDock) {
     dock.innerHTML = `
-      <div class="dock-head">
-        <div class="dock-head-left">
-          <span class="dock-title">${state.lang === "zh" ? "AI 追问" : "Follow-up"}</span>
-          <span class="dock-status">${state.lang === "zh" ? "已衔接原会话" : "Resumed"} · ${escapeHtml(state.dockModel)}</span>
+      <div class="splitter" id="dock-splitter" role="separator" aria-label="Resize follow-up"></div>
+      <header class="follow-head">
+        <div class="follow-title">${DOCK_ICONS.spark}<span>${state.lang === "zh" ? "AI 追问" : "Follow-up"}</span></div>
+        <span class="follow-status">${state.lang === "zh" ? "已衔接原会话" : "Resumed"}</span>
+        <div class="follow-meta">
+          <select class="follow-model-select" id="dock-model-select" aria-label="Follow-up CLI model">
+            <option value="Claude Code / Sonnet" ${state.dockModel === "Claude Code / Sonnet" ? "selected" : ""}>Claude Code / Sonnet</option>
+            <option value="Codex / GPT-5" ${state.dockModel === "Codex / GPT-5" ? "selected" : ""}>Codex / GPT-5</option>
+            <option value="Gemini CLI / Pro" ${state.dockModel === "Gemini CLI / Pro" ? "selected" : ""}>Gemini CLI / Pro</option>
+          </select>
         </div>
-        <div class="dock-tools">
-          <button type="button" class="dock-tool-btn ${state.dockLayout === "split" ? "is-active" : ""}" id="dock-btn-split">${state.lang === "zh" ? "对照" : "Split"}</button>
-          <button type="button" class="dock-tool-btn ${state.dockLayout === "focus" ? "is-active" : ""}" id="dock-btn-focus">${state.lang === "zh" ? "专注" : "Focus"}</button>
-          <button type="button" class="dock-tool-btn" id="dock-btn-fold">${state.lang === "zh" ? "收起" : "Fold"}</button>
-          <button type="button" class="dock-tool-btn" id="dock-btn-end">×</button>
+        <div class="follow-tools">
+          ${state.dockLayout !== "focus" ? `<button type="button" class="app-icon-btn" id="dock-btn-focus" title="${state.lang === "zh" ? "专注" : "Focus"}" aria-label="${state.lang === "zh" ? "专注" : "Focus"}">${DOCK_ICONS.maximize}</button>` : ""}
+          ${state.dockLayout !== "split" ? `<button type="button" class="app-icon-btn" id="dock-btn-split" title="${state.lang === "zh" ? "对照" : "Compare"}" aria-label="${state.lang === "zh" ? "对照" : "Compare"}">${DOCK_ICONS.panelRight}</button>` : ""}
+          <button type="button" class="app-icon-btn" id="dock-btn-fold" title="${state.lang === "zh" ? "收起，保留会话" : "Collapse and keep session"}" aria-label="${state.lang === "zh" ? "收起" : "Fold"}">${DOCK_ICONS.minus}</button>
+          <button type="button" class="app-icon-btn" id="dock-btn-restart" title="${state.lang === "zh" ? "重新启动" : "Restart"}" aria-label="${state.lang === "zh" ? "重新启动" : "Restart"}">${DOCK_ICONS.refresh}</button>
+          <button type="button" class="app-icon-btn is-end" id="dock-btn-end" title="${state.lang === "zh" ? "结束会话" : "End session"}" aria-label="${state.lang === "zh" ? "结束会话" : "End session"}">${DOCK_ICONS.square}</button>
         </div>
-      </div>
-      <div class="dock-question">${escapeHtml(state.dockQuestion)}</div>
-      <pre class="dock-terminal" id="dock-terminal-log">${escapeHtml(state.dockLog)}</pre>`;
+      </header>
+      <div class="follow-question">${escapeHtml(state.dockQuestion)}</div>
+      <div class="follow-body" id="dock-terminal-log">${renderDockBodyHtml()}</div>`;
 
+    const splitter = document.getElementById("dock-splitter");
+    if (splitter) bindSplitter(ws, splitter);
+
+    document.getElementById("dock-model-select")?.addEventListener("change", (ev) => {
+      state.dockModel = ev.target.value;
+      submitFollowup(state.dockQuestion);
+    });
     document.getElementById("dock-btn-split")?.addEventListener("click", () => {
       state.dockLayout = "split";
       renderFollowupWorkspace();
@@ -1367,6 +1445,9 @@ function renderFollowupWorkspace() {
     document.getElementById("dock-btn-fold")?.addEventListener("click", () => {
       state.dockLayout = "fold";
       renderFollowupWorkspace();
+    });
+    document.getElementById("dock-btn-restart")?.addEventListener("click", () => {
+      submitFollowup(state.dockQuestion);
     });
     document.getElementById("dock-btn-end")?.addEventListener("click", () => {
       state.dockLayout = "";
@@ -1385,8 +1466,11 @@ function renderFollowupWorkspace() {
   if (state.dockLayout === "fold") {
     composer.innerHTML = `
       <button type="button" class="resume-dock-btn" id="btn-resume-dock">
-        <span><strong>${state.lang === "zh" ? "AI 追问" : "Follow-up"}</strong> · ${escapeHtml(state.dockQuestion)}</span>
-        <span>${state.lang === "zh" ? "展开分屏" : "Resume split"}</span>
+        ${DOCK_ICONS.spark}
+        <strong>${state.lang === "zh" ? "AI 追问" : "Follow-up"}</strong>
+        <span class="follow-status">${state.lang === "zh" ? "已衔接原会话" : "Resumed"}</span>
+        <span class="toolbar-sub" style="overflow:hidden;text-overflow:ellipsis">${escapeHtml(state.dockQuestion)}</span>
+        <span class="resume-dock-right">${state.lang === "zh" ? "继续追问" : "Resume"}</span>
       </button>`;
     document.getElementById("btn-resume-dock")?.addEventListener("click", () => {
       state.dockLayout = "split";
@@ -1401,27 +1485,30 @@ function renderFollowupWorkspace() {
       : ["Why did access.log spike?", "What changed since the last run?"];
 
   composer.innerHTML = `
-    <div class="followup-bar">
-      <div class="followup-suggestions">
-        ${suggestions
-          .map((q) => `<button type="button" class="suggest-btn" data-suggest-q="${escapeHtml(q)}">${escapeHtml(q)}</button>`)
-          .join("")}
+    <div class="followup-suggestions">
+      ${suggestions
+        .map((q) => `<button type="button" class="suggest-btn" data-suggest-q="${escapeHtml(q)}">${escapeHtml(q)}</button>`)
+        .join("")}
+    </div>
+    <form class="ask-card" id="followup-form">
+      <input
+        type="text"
+        class="ask-input"
+        id="followup-input"
+        placeholder="${escapeHtml(tr("followupPlaceholder"))}"
+      />
+      <div class="ask-tools">
+        <label class="ask-model-wrap">
+          ${DOCK_ICONS.spark}
+          <select class="ask-model-select" id="followup-model" aria-label="Local CLI model">
+            <option value="Claude Code / Sonnet" ${state.dockModel === "Claude Code / Sonnet" ? "selected" : ""}>Claude Code / Sonnet</option>
+            <option value="Codex / GPT-5" ${state.dockModel === "Codex / GPT-5" ? "selected" : ""}>Codex / GPT-5</option>
+            <option value="Gemini CLI / Pro" ${state.dockModel === "Gemini CLI / Pro" ? "selected" : ""}>Gemini CLI / Pro</option>
+          </select>
+        </label>
+        <button type="submit" class="ask-send" aria-label="Send question">${DOCK_ICONS.arrowUp}</button>
       </div>
-      <form class="followup-form" id="followup-form">
-        <select class="followup-model" id="followup-model" aria-label="Local CLI model">
-          <option value="Claude Code / Sonnet">Claude Code / Sonnet</option>
-          <option value="Codex / GPT-5">Codex / GPT-5</option>
-          <option value="Gemini CLI / Pro">Gemini CLI / Pro</option>
-        </select>
-        <input
-          type="text"
-          class="followup-input"
-          id="followup-input"
-          placeholder="${escapeHtml(tr("followupPlaceholder"))}"
-        />
-        <button type="submit" class="followup-send" aria-label="Send question">↑</button>
-      </form>
-    </div>`;
+    </form>`;
 
   composer.querySelectorAll("[data-suggest-q]").forEach((btn) => {
     btn.addEventListener("click", () => submitFollowup(btn.dataset.suggestQ));
@@ -1440,24 +1527,28 @@ function submitFollowup(question) {
   const bot = getBot();
   const run = getCurrentRun(bot);
   const model = document.getElementById("followup-model")?.value || state.dockModel;
+  const cliCmd = model.toLowerCase().split(" ")[0];
   state.dockModel = model;
   state.dockQuestion = question;
   state.dockLayout = "split";
-  state.dockLog =
-    state.lang === "zh"
-      ? `$ ${model.toLowerCase().split(" ")[0]} --resume sess_84a1\n已挂载 run.md 与 run.json（${bot.name.zh} #${run.numId}）\n\n正在基于当次运行证据分析...\n`
-      : `$ ${model.toLowerCase().split(" ")[0]} --resume sess_84a1\nMounted run.md and run.json (${bot.name.en} #${run.numId})\n\nAnalyzing saved run...\n`;
+  state.dockLines = [
+    { cls: "ansi-ok", text: `$ ${cliCmd} --resume sess_84a1` },
+    { cls: "ansi-muted", text: state.lang === "zh" ? `已挂载 run.md 与 run.json（${bot.name.zh} #${run.numId}）` : `Mounted run.md and run.json (${bot.name.en} #${run.numId})` },
+    { cls: "", text: "" },
+    { cls: "ansi-bold", text: (state.lang === "zh" ? "问题：" : "Prompt: ") + question },
+  ];
   renderFollowupWorkspace();
 
   setTimeout(() => {
-    const answer =
-      state.lang === "zh"
-        ? `结论：${run.heading.zh}。\n依据：${run.bullets.zh[0] || run.stdout.split("\n")[0]}\n\n可按右上角「专注」全屏查看终端，或按 Esc 收起并保留会话。`
-        : `Finding: ${run.heading.en}.\nEvidence: ${run.bullets.en[0] || run.stdout.split("\n")[0]}\n\nUse Focus for full-width terminal or press Esc to fold and keep this session.`;
-    state.dockLog += answer;
+    state.dockLines.push(
+      { cls: "", text: "" },
+      { cls: "", text: `1. ${run.heading[state.lang]}` },
+      { cls: "", text: `2. ${run.bullets[state.lang][0] || run.stdout.split("\n")[0]}` },
+      { cls: "ansi-warn", text: state.lang === "zh" ? "3. 建议处理：确认上游摘要后可拖拽左侧分割线或按 Esc 折叠保留会话" : "3. Tip: drag the center divider to resize, or press Esc to fold and keep this session" },
+    );
     const logEl = document.getElementById("dock-terminal-log");
-    if (logEl) logEl.textContent = state.dockLog;
-  }, 360);
+    if (logEl) logEl.innerHTML = renderDockBodyHtml();
+  }, 320);
 }
 
 function simulateRunNow() {
@@ -1606,6 +1697,53 @@ function openCompareOverlay() {
   });
 }
 
+function openSettingsOverlay() {
+  const overlay = document.getElementById("app-overlay");
+  overlay.hidden = false;
+  overlay.innerHTML = `
+    <div class="overlay-card" role="dialog" aria-modal="true" aria-label="${tr("appSettings")}">
+      <div class="overlay-head">
+        <h3>${state.lang === "zh" ? "全局设置 · 通用" : "Global settings · General"}</h3>
+        <button type="button" class="app-btn" id="btn-close-overlay">${tr("close")}</button>
+      </div>
+      <div class="settings-group-general">
+        <div class="pref-row">
+          <span>${state.lang === "zh" ? "界面语言" : "Language"}</span>
+          <button type="button" class="app-btn" id="btn-settings-lang">${state.lang === "zh" ? "English" : "中文"}</button>
+        </div>
+        <div class="pref-row">
+          <div>
+            <div>${state.lang === "zh" ? "定时计划" : "Schedules"}</div>
+            <div class="toolbar-sub">${state.lang === "zh" ? "管理各 Bot 的定时计划与运行时间" : "Manage Bot schedules and run times"}</div>
+          </div>
+          <button type="button" class="app-btn" id="btn-settings-plans">${state.lang === "zh" ? "管理计划" : "Manage schedules"}</button>
+        </div>
+        <div class="pref-row">
+          <div>
+            <div>${state.lang === "zh" ? "SQLite 本地存储" : "SQLite local storage"}</div>
+            <div class="toolbar-sub" style="font-family:var(--font-mono)">~/Library/Application Support/Faro/faro.db</div>
+          </div>
+          <button type="button" class="app-btn" id="btn-settings-reports">${state.lang === "zh" ? "报告目录" : "Reports"}</button>
+        </div>
+      </div>
+    </div>`;
+
+  document.getElementById("btn-close-overlay")?.addEventListener("click", closeOverlay);
+  document.getElementById("btn-settings-lang")?.addEventListener("click", () => {
+    state.lang = state.lang === "zh" ? "en" : "zh";
+    renderAll();
+    openSettingsOverlay();
+  });
+  document.getElementById("btn-settings-plans")?.addEventListener("click", () => {
+    closeOverlay();
+    showToast(state.lang === "zh" ? "北京时间（UTC+8）按计划自动调度中" : "Scheduler active (UTC+8)");
+  });
+  document.getElementById("btn-settings-reports")?.addEventListener("click", () => {
+    closeOverlay();
+    showToast("~/Library/Application Support/Faro/reports");
+  });
+}
+
 function openSearchOverlay() {
   const overlay = document.getElementById("app-overlay");
   overlay.hidden = false;
@@ -1745,6 +1883,8 @@ function initEvents() {
     state.dockLayout = "";
     renderApp();
   });
+
+  document.getElementById("nav-settings")?.addEventListener("click", openSettingsOverlay);
 
   document.getElementById("app-btn-theme")?.addEventListener("click", () => {
     state.appTheme = state.appTheme === "dark" ? "light" : "dark";
