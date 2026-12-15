@@ -128,52 +128,70 @@ export function renderTerminalDock(): string {
   const d = state.terminalDock;
   if (!d || state.center.kind !== "bot" || state.center.botId !== d.botId ||
     (state.selectedSnapshot ?? state.latestRuns[d.botId])?.id !== d.runId) return "";
-  const canvasH = document.querySelector<HTMLElement>(".canvas")?.getBoundingClientRect().height || Math.max(360, window.innerHeight - 52);
-  const compareHeight = Math.min(d.height, Math.max(180, Math.round(canvasH * 0.45)));
-  const focusHeight = Math.max(240, Math.round(canvasH * 0.72));
-  const heightPx = d.expanded ? focusHeight : compareHeight;
-  const statusCls = d.status === "running" ? "ok" : d.status === "error" ? "failed" : d.status === "starting" ? "running" : "";
-  const badgeText =
-    d.status === "starting"
-      ? t("正在启动…")
-      : d.status === "exited"
-        ? t("已退出")
-        : d.status === "error"
-          ? t("失败")
-          : d.resumed === true
-            ? t("已衔接原会话")
-            : d.resumed === false
-              ? t("已载入上下文")
-              : t("运行中");
-  const runtimeLabel = modelName({ cli_id: d.cliId, model: d.model });
-
   return `
-    <div class="terminal-dock ${d.expanded ? "is-focus" : "is-compare"}" style="height:${heightPx}px" aria-label="${esc(t("AI 探索终端"))}">
+    <div class="terminal-dock-layer" data-terminal-key="${esc(`${d.botId}:${d.runId}`)}">
+      <button type="button" class="terminal-dock-backdrop" id="terminal-dock-backdrop" aria-label="${esc(t("关闭 AI 探索终端", "Close AI follow-up terminal"))}"></button>
+      <section class="terminal-dock" aria-label="${esc(t("AI 探索终端"))}">
       <div id="terminal-resize-handle" class="terminal-resize-handle" role="separator" aria-orientation="horizontal" title="${esc(t("拖动调整终端高度", "Drag to resize terminal"))}"></div>
       <div class="terminal-dock-head">
         <div class="terminal-dock-left">
-          <span class="status-dot-sm ${statusCls}" aria-hidden="true"></span>
-          <button type="button" id="terminal-model-picker" class="btn btn-ghost terminal-model-btn" title="${esc(runtimeLabel)}">
-            <span>${esc(runtimeLabel)}</span>${icon("chevronDown", 12)}
+          <span id="terminal-status-dot" class="status-dot-sm" aria-hidden="true"></span>
+          <button type="button" id="terminal-model-picker" class="btn btn-ghost terminal-model-btn" title="">
+            <span id="terminal-runtime-label"></span>${icon("chevronDown", 12)}
           </button>
           <span class="terminal-dock-meta num">${esc(d.runTime)}</span>
-          <span class="terminal-dock-badge ${d.status === "running" && d.resumed ? "resumed" : d.status === "error" ? "is-error" : ""}">${esc(badgeText)}</span>
+          <span id="terminal-status-badge" class="terminal-dock-badge"></span>
         </div>
         <div class="terminal-dock-actions">
           <div class="terminal-layout-toggle" role="group" aria-label="${esc(t("终端布局", "Terminal layout"))}">
-            <button id="btn-terminal-compare" class="terminal-layout-btn ${!d.expanded ? "active" : ""}" type="button" aria-pressed="${!d.expanded}">${t("对照", "Compare")}</button>
-            <button id="btn-terminal-focus" class="terminal-layout-btn ${d.expanded ? "active" : ""}" type="button" aria-pressed="${d.expanded}">${t("专注", "Focus")}</button>
+            <button id="btn-terminal-compare" class="terminal-layout-btn" type="button">${t("对照", "Compare")}</button>
+            <button id="btn-terminal-focus" class="terminal-layout-btn" type="button">${t("专注", "Focus")}</button>
           </div>
           <button id="btn-terminal-restart" class="icon-btn" type="button" title="${esc(t("重新启动"))}" aria-label="${esc(t("重新启动"))}">${icon("refresh", 14)}</button>
           <button id="btn-terminal-close" class="icon-btn" type="button" aria-label="${esc(t("关闭"))}" title="${esc(t("关闭"))}">${icon("x", 15)}</button>
         </div>
       </div>
-      ${d.error ? `<div class="terminal-dock-error">${esc(d.error)}</div>` : ""}
+      <div id="terminal-dock-error" class="terminal-dock-error" hidden></div>
       <div class="terminal-dock-body">
         <div id="terminal-mount" class="terminal-mount"></div>
       </div>
+      </section>
     </div>
   `;
+}
+
+export function syncTerminalDockUi(): void {
+  const dock = state.terminalDock;
+  const layer = document.querySelector<HTMLElement>(".terminal-dock-layer");
+  const root = document.querySelector<HTMLElement>(".terminal-dock");
+  if (!dock || !layer || !root) return;
+  root.classList.toggle("is-focus", dock.expanded);
+  root.classList.toggle("is-compare", !dock.expanded);
+  root.style.setProperty("--terminal-height", `${Math.max(560, dock.height)}px`);
+  const statusDot = document.getElementById("terminal-status-dot");
+  statusDot?.classList.toggle("ok", dock.status === "running");
+  statusDot?.classList.toggle("failed", dock.status === "error");
+  statusDot?.classList.toggle("running", dock.status === "starting");
+  const badge = document.getElementById("terminal-status-badge");
+  if (badge) {
+    badge.className = `terminal-dock-badge ${dock.status === "running" && dock.resumed ? "resumed" : dock.status === "error" ? "is-error" : ""}`;
+    badge.textContent = dock.status === "starting" ? t("正在启动…") : dock.status === "exited" ? t("已退出") : dock.status === "error" ? t("失败") : dock.resumed === true ? t("已衔接原会话") : dock.resumed === false ? t("已载入上下文") : t("运行中");
+  }
+  const runtimeLabel = modelName({ cli_id: dock.cliId, model: dock.model });
+  const runtimeButton = document.getElementById("terminal-model-picker");
+  runtimeButton?.setAttribute("title", runtimeLabel);
+  const runtimeText = document.getElementById("terminal-runtime-label");
+  if (runtimeText) runtimeText.textContent = runtimeLabel;
+  const error = document.getElementById("terminal-dock-error");
+  if (error) {
+    error.hidden = !dock.error;
+    error.textContent = dock.error;
+  }
+  for (const [id, active] of [["btn-terminal-compare", !dock.expanded], ["btn-terminal-focus", dock.expanded]] as const) {
+    const button = document.getElementById(id);
+    button?.classList.toggle("active", active);
+    button?.setAttribute("aria-pressed", String(active));
+  }
 }
 
 export function renderContextMenu(): string {
@@ -551,6 +569,11 @@ export function bindTerminalEvents(): void {
       state.terminalDock = null;
       requestRender();
       document.getElementById("ask-text")?.focus();
+    });
+    document.getElementById("terminal-dock-backdrop")?.addEventListener("click", () => {
+      disposeTerminal();
+      state.terminalDock = null;
+      requestRender();
     });
     document.getElementById("terminal-resize-handle")?.addEventListener("mousedown", (ev) => {
       ev.preventDefault();

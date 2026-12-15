@@ -30,16 +30,28 @@ let terminalListeners: Promise<unknown> | null = null;
 let launchQueue = Promise.resolve();
 let launchGeneration = 0;
 let fitRaf = 0;
+let outputRaf = 0;
+let outputQueue = "";
+let lastPtySize = "";
 let hint = terminalHintDetector();
 let onHint: ((message:string)=>void) | undefined;
+
+function flushOutput(): void {
+  outputRaf = 0;
+  if (!outputQueue) return;
+  const data = outputQueue;
+  outputQueue = "";
+  term?.write(data);
+  const message = hint(data);
+  if (message) onHint?.(message);
+}
 
 function ensureListeners(): Promise<unknown> {
   terminalListeners ??= Promise.all([
     api.onPtyOutput((ev) => {
       if (ev.session_id !== activeSessionId) return;
-      term?.write(ev.data);
-      const message = hint(ev.data);
-      if (message) onHint?.(message);
+      outputQueue += ev.data;
+      if (!outputRaf) outputRaf = requestAnimationFrame(flushOutput);
     }),
     api.onPtyExit((ev) => {
       if (ev.session_id === activeSessionId) {
@@ -88,6 +100,9 @@ function scheduleFit() {
     if (rect.width < 40 || rect.height < 40) return;
     fitAddon.fit();
     if (activeSessionId) {
+      const size = `${term.cols}x${term.rows}`;
+      if (size === lastPtySize) return;
+      lastPtySize = size;
       void api.ptyResize(activeSessionId, term.cols, term.rows);
     }
   });
@@ -144,6 +159,8 @@ export async function startTerminalSession(params: {
     };
     term?.reset();
     fitAddon?.fit();
+    outputQueue = "";
+    lastPtySize = "";
 
     const sessionId = crypto.randomUUID();
     hint = terminalHintDetector();
@@ -191,6 +208,12 @@ export function disposeTerminal(): void {
   onExitCallback = null;
   onHint = undefined;
   hint = terminalHintDetector();
+  outputQueue = "";
+  if (outputRaf) {
+    cancelAnimationFrame(outputRaf);
+    outputRaf = 0;
+  }
+  lastPtySize = "";
   if (fitRaf) {
     cancelAnimationFrame(fitRaf);
     fitRaf = 0;

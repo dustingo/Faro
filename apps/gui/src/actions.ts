@@ -436,7 +436,7 @@ export async function openExploreTerminal(bot:BotRecord,run:BotRunRecord,cliId:s
     resumed: null,
     status: "starting",
     error: "",
-    height: state.terminalDock?.height ?? 340,
+    height: Math.max(560, state.terminalDock?.height ?? 620),
     expanded: false,
   };
   requestRender();

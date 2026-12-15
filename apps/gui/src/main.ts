@@ -31,6 +31,7 @@ import {
   renderContextMenu,
   renderCreateBotModal,
   renderTerminalDock,
+  syncTerminalDockUi,
 } from "./modals-ui";
 import { bindRailEvents, bindBotLinks, openBotInspector, openReports, renderLeftRail } from "./rail-ui";
 
@@ -323,11 +324,13 @@ function render(): void {
     }
   }
   if(updateRegion("composer", composer()))bindComposer();
-  if (updateRegion("dock", renderTerminalDock()) && state.terminalDock) {
+  const dockChanged = updateRegion("dock", renderTerminalDock());
+  if (dockChanged && state.terminalDock) {
     bindTerminalEvents();
     const mountEl = document.getElementById("terminal-mount");
     if (mountEl) attachTerminal(mountEl, state.theme, focusedTerminal);
   }
+  syncTerminalDockUi();
   const sheet = settingsOpen ? "settings" : state.createDraft ? "create" : state.scheduleModal ? "schedule"
     : state.confirmDialog ? "confirm" : "";
   const draft = state.createDraft;
