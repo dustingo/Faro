@@ -8,7 +8,7 @@ import {
   showBot,
 } from "./actions";
 import { esc } from "./bot-fields";
-import { chainWhenLabel, validChainUpstream } from "./chain-ui";
+import { validChainUpstream } from "./chain-ui";
 import { t } from "./i18n";
 import { botTypeLabel, icon, renderBotAvatar } from "./icons";
 import { edits, initEditDraft } from "./inspector-collect";
@@ -166,7 +166,6 @@ export function renderLeftRail(): string {
           <span class="bot-info">
             <div class="bot-name-line">
               <span class="bot-name" title="${esc(b.name)}">${esc(b.name)}</span>
-              ${upId ? `<span class="chain-mini-badge">${esc(chainWhenLabel(b.config.chain_trigger?.when, state.language))}</span>` : ""}
               ${showLiveDot ? `<span class="status-dot-sm ${railState}" role="img" aria-label="${esc(railStateLabel)}" title="${esc(railStateLabel)}"></span>` : histBadgeHtml}
             </div>
             <div class="${subCls} num">${esc(railState === "paused" ? railStateLabel : subText)}</div>
