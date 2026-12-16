@@ -6,7 +6,15 @@ import { esc } from "./bot-fields";
 import { t, tf } from "./i18n";
 import { requestRender, runStatusLabel, state, type LocalModel } from "./state";
 import { pickModel, modelName } from "./model-picker";
-import { recommendation, learningPrompt } from "./learning";
+import {
+  recommendation,
+  buildSkillPrompt,
+  buildCliPrompt,
+  slugifyLearningName,
+  summarizeEvidence,
+  type CliInterpreter,
+} from "./learning";
+import { openCliDraftDialog } from "./learning-cli";
 import "./learning.css";
 
 let stats: LearningStat[] = [];
@@ -246,8 +254,8 @@ function dialog(
     const status = d.querySelector("output")!;
     status.textContent = t("处理中…", "Working…");
     const inputs = Array.from(
-      d.querySelectorAll<HTMLInputElement | HTMLButtonElement | HTMLTextAreaElement>(
-        "section input:enabled,section button:enabled,section textarea:enabled,footer button",
+      d.querySelectorAll<HTMLInputElement | HTMLButtonElement | HTMLTextAreaElement | HTMLSelectElement>(
+        "section input:enabled,section button:enabled,section textarea:enabled,section select:enabled,footer button",
       ),
     );
     inputs.forEach((i) => (i.disabled = true));
@@ -340,22 +348,65 @@ function begin(row: LearningStat) {
       const inherited =
         runtimes.find((r) => r.id === (bot.config.agent_runtime_id || state.settings?.default_agent_runtime_id)) ?? runtimes[0];
       let model: LocalModel | null = bot.config.agent_runtime ?? (bot.config.inherit_agent_runtime ? (inherited ?? null) : null);
+      let learnMode: "skill" | "cli" = "skill";
+      let interpreter: CliInterpreter = "bash";
+      const summary = summarizeEvidence(data);
+      const summaryHtml = summary.hasTaskDefinition
+        ? `<div class="learn-evidence-summary ok">${esc(
+            state.language === "en-US"
+              ? `Task definition ready · ${summary.sourceCount} sources · ${summary.ruleCount} rules · ${summary.sampleCount} runs · ${summary.eventCount} tool traces`
+              : `已包含完整任务定义 · ${summary.sourceCount} 个来源 · ${summary.ruleCount} 条规则 · ${summary.sampleCount} 条样本 · ${summary.eventCount} 条工具轨迹`,
+          )}</div>`
+        : `<div class="learn-evidence-summary warn">${esc(
+            state.language === "en-US"
+              ? `Unversioned legacy runs only (${summary.sampleCount}): task definition omitted to avoid version drift.`
+              : `当前仅选中无任务版本记录（${summary.sampleCount} 条）：未附带当前任务定义，建议先跑一次新版任务。`,
+          )}</div>`;
+
       const preview = dialog(
         t("确认发送给模型", "Confirm excerpts to send"),
-        `<button type="button" class="btn btn-ghost" id="learn-model">${esc(model ? modelName(model) : t("选择模型", "Choose model"))}</button>
-        <div class="field"><label for="learn-excerpt">${t("节选", "Excerpts")}</label><textarea id="learn-excerpt" rows="13">\n${esc(data)}</textarea></div>
-        <small>${t("节选会作为本机 CLI 参数发送给所选模型，可能计费。请检查敏感内容。", "Excerpts are passed to the local CLI and may incur model charges. Review for sensitive data.")}</small>`,
+        `<div class="learn-mode-bar">
+          <div class="segmented" role="group" aria-label="${esc(t("学习产出", "Distill target"))}">
+            <button type="button" class="segmented-item active" data-learn-mode="skill">${esc(t("提炼为 Skill (SKILL.md)", "Skill (SKILL.md)"))}</button>
+            <button type="button" class="segmented-item" data-learn-mode="cli">${esc(t("沉淀为 CLI 脚本", "CLI Script"))}</button>
+          </div>
+          <select id="learn-interp" hidden>
+            <option value="bash">Bash</option>
+            <option value="zsh">Zsh</option>
+            <option value="sh">POSIX sh</option>
+            <option value="python3">Python 3</option>
+            <option value="node">Node.js</option>
+          </select>
+          <button type="button" class="btn btn-ghost" id="learn-model">${esc(model ? modelName(model) : t("选择模型", "Choose model"))}</button>
+        </div>
+        ${summaryHtml}
+        <div class="field"><label for="learn-excerpt">${t("节选（含任务定义与运行轨迹，可编辑删减）", "Excerpts (task definition + traces, editable)")}</label><textarea id="learn-excerpt" rows="13" spellcheck="false">\n${esc(data)}</textarea></div>
+        <small>${t("节选会作为本机 CLI 参数发送给所选模型，可能计费。已对环境变量值与密钥做脱敏，请再次核对。", "Excerpts are passed to the local CLI and may incur model charges. Env values and secrets are redacted; review before sending.")}</small>`,
         t("生成 Skill 草稿", "Generate Skill draft"),
         async (p) => {
           if (!model) throw Error(t("请选择模型", "Please select a model"));
           const sample = p.querySelector("textarea")!.value.trim();
           if (!sample) throw Error(t("节选不能为空", "Excerpts cannot be empty"));
-          const body = await api.consult(model.cli_id, model.model, learningPrompt + "\n" + sample);
+          const prompt = learnMode === "cli" ? buildCliPrompt(sample, interpreter) : buildSkillPrompt(sample);
+          const body = await api.consult(model.cli_id, model.model, prompt);
           if (!p.open) return;
+          if (learnMode === "cli") {
+            const parsed = summarizeEvidence(sample);
+            openCliDraftDialog({
+              bot,
+              interpreter,
+              rawScript: body,
+              envKeys: parsed.envKeys,
+              workingDir: parsed.workingDir,
+              openDialog: dialog,
+              onSaved: () => syncLearning(true),
+            });
+            return;
+          }
           const existing = skills.find((s) => s.draft.bot_id === bot.id);
           edit(
             {
-              name: existing?.draft.name ?? "faro-" + row.version.slice(0, 10),
+              name: existing?.draft.name ?? slugifyLearningName(bot.id, "faro-" + row.version.slice(0, 10)),
               description:
                 existing?.draft.description ??
                 (state.language === "en-US" ? `Workflow distilled from "${bot.name}"` : `用于处理「${bot.name}」相关任务`),
@@ -374,6 +425,24 @@ function begin(row: LearningStat) {
           model = m;
           picker.textContent = modelName(m);
         });
+      const interpSelect = preview.querySelector<HTMLSelectElement>("#learn-interp")!;
+      const submitBtn = preview.querySelector<HTMLButtonElement>("footer button.btn-primary")!;
+      interpSelect.onchange = () => {
+        interpreter = interpSelect.value as CliInterpreter;
+      };
+      preview.querySelectorAll<HTMLButtonElement>("[data-learn-mode]").forEach((btn) => {
+        btn.onclick = () => {
+          learnMode = btn.dataset.learnMode === "cli" ? "cli" : "skill";
+          preview.querySelectorAll<HTMLButtonElement>("[data-learn-mode]").forEach((b) => {
+            b.classList.toggle("active", b === btn);
+          });
+          interpSelect.hidden = learnMode !== "cli";
+          submitBtn.textContent =
+            learnMode === "cli"
+              ? t("生成 CLI 脚本草稿", "Generate CLI script draft")
+              : t("生成 Skill 草稿", "Generate Skill draft");
+        };
+      });
     },
   );
 }

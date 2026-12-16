@@ -998,6 +998,75 @@ fn summarize_tool_input(input: &Value) -> Option<String> {
     None
 }
 
+fn redact_json_value(v: &mut Value, clean: &dyn Fn(&str) -> String) {
+    match v {
+        Value::Object(m) => {
+            for (k, val) in m {
+                if crate::privacy::sensitive(k) && val.is_string() {
+                    *val = Value::String("[REDACTED]".into());
+                } else {
+                    redact_json_value(val, clean);
+                }
+            }
+        }
+        Value::Array(a) => a.iter_mut().for_each(|item| redact_json_value(item, clean)),
+        Value::String(s) => *s = clean(s),
+        _ => {}
+    }
+}
+
+fn format_tool_event(
+    prefix: &str,
+    name: &str,
+    detail: Option<&str>,
+    clean: &dyn Fn(&str) -> String,
+) -> String {
+    let clean_name = clean(&clip_compact(name, 48));
+    let clean_detail = detail
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| clean(&clip_compact(s, 140)))
+        .filter(|s| !s.is_empty());
+    match clean_detail {
+        Some(d) => format!("{prefix}:{clean_name}: {d}"),
+        None => format!("{prefix}:{clean_name}"),
+    }
+}
+
+fn codex_item_detail(kind: &str, item: &Value) -> Option<String> {
+    match kind {
+        "command_execution" => item["command"].as_str().map(str::to_string),
+        "mcp_tool_call" => {
+            let tool = item["tool"].as_str().or_else(|| item["name"].as_str())?;
+            let server = item["server"].as_str().map(str::trim).filter(|s| !s.is_empty());
+            Some(match server {
+                Some(srv) => format!("{srv}/{tool}"),
+                None => tool.to_string(),
+            })
+        }
+        "file_change" => item["path"].as_str().map(str::to_string).or_else(|| {
+            let paths: Vec<_> = item["changes"]
+                .as_array()?
+                .iter()
+                .filter_map(|c| c["path"].as_str())
+                .take(3)
+                .collect();
+            (!paths.is_empty()).then(|| paths.join(", "))
+        }),
+        "web_search" => item["query"].as_str().map(str::to_string),
+        _ => None,
+    }
+}
+
+fn agy_step_detail(step: &Value) -> Option<String> {
+    for key in ["command", "path", "url", "query"] {
+        if let Some(val) = step[key].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(val.to_string());
+        }
+    }
+    summarize_tool_input(&step["input"])
+}
+
 fn cli_failure_detail(cli_id: &str, stderr: &str, stdout: &str) -> String {
     let raw = if cli_id != "claude" {
         let s = stderr.trim();
@@ -1309,7 +1378,6 @@ pub async fn execute_cli(req: CliExecRequest<'_>) -> anyhow::Result<CliExecResul
     let mut agy_delta_buf = String::new();
     let mut fallback_lines = Vec::new();
     let mut stream_result: Option<String> = None;
-    // Keep categories only, never arguments or model reasoning.
     let mut tool_events = Vec::new();
     let mut stream_error: Option<String> = None;
     let mut last_out_emit = std::time::Instant::now()
@@ -1354,20 +1422,20 @@ pub async fn execute_cli(req: CliExecRequest<'_>) -> anyhow::Result<CliExecResul
             let Ok(Some(raw_line)) = next_line else {
                 break;
             };
-            let raw_line = crate::privacy::output(&raw_line, sensitive_values.iter().copied());
             if stream_json {
                 let stripped = raw_line.trim();
                 if stripped.is_empty() {
                     continue;
                 }
-                let Ok(ev) = serde_json::from_str::<Value>(stripped) else {
-                    fallback_lines.push(raw_line);
+                let Ok(mut ev) = serde_json::from_str::<Value>(stripped) else {
+                    fallback_lines.push(clean(&raw_line));
                     continue;
                 };
                 if !ev.is_object() {
-                    fallback_lines.push(raw_line);
+                    fallback_lines.push(clean(&raw_line));
                     continue;
                 }
+                redact_json_value(&mut ev, &clean);
                 if cli_id == "codex" {
                     match ev["type"].as_str() {
                         Some("thread.started") => {
@@ -1399,7 +1467,13 @@ pub async fn execute_cli(req: CliExecRequest<'_>) -> anyhow::Result<CliExecResul
                                     | "web_search"),
                                 ) = item["type"].as_str()
                                 {
-                                    tool_events.push(format!("completed:{kind}"));
+                                    let detail = codex_item_detail(kind, item);
+                                    tool_events.push(format_tool_event(
+                                        "completed",
+                                        kind,
+                                        detail.as_deref(),
+                                        &clean,
+                                    ));
                                 }
                             }
                             match item["type"].as_str() {
@@ -1533,9 +1607,12 @@ pub async fn execute_cli(req: CliExecRequest<'_>) -> anyhow::Result<CliExecResul
                                         .or_else(|| step["tool"].as_str())
                                         .unwrap_or(other);
                                     if step_state == "DONE" && tool_events.len() < 40 {
-                                        tool_events.push(format!(
-                                            "completed:{}",
-                                            clean(&clip_compact(tool_name, 64))
+                                        let detail = agy_step_detail(step);
+                                        tool_events.push(format_tool_event(
+                                            "completed",
+                                            tool_name,
+                                            detail.as_deref(),
+                                            &clean,
                                         ));
                                     }
                                     let msg = if step_state == "DONE" {
@@ -1618,10 +1695,14 @@ pub async fn execute_cli(req: CliExecRequest<'_>) -> anyhow::Result<CliExecResul
                                     match block["type"].as_str() {
                                         Some("tool_use") => {
                                             let name = block["name"].as_str().unwrap_or("tool");
+                                            let input_summary =
+                                                summarize_tool_input(&block["input"]);
                                             if tool_events.len() < 40 {
-                                                tool_events.push(format!(
-                                                    "requested:{}",
-                                                    clean(&clip_compact(name, 64))
+                                                tool_events.push(format_tool_event(
+                                                    "requested",
+                                                    name,
+                                                    input_summary.as_deref(),
+                                                    &clean,
                                                 ));
                                             }
                                             emit_progress(
@@ -1629,7 +1710,7 @@ pub async fn execute_cli(req: CliExecRequest<'_>) -> anyhow::Result<CliExecResul
                                                 req.bot_id,
                                                 "tool",
                                                 format!("调用工具 {name}"),
-                                                summarize_tool_input(&block["input"]),
+                                                input_summary,
                                             );
                                         }
                                         Some("thinking") => {
@@ -1689,12 +1770,13 @@ pub async fn execute_cli(req: CliExecRequest<'_>) -> anyhow::Result<CliExecResul
                     }
                 }
             } else {
-                fallback_lines.push(raw_line.clone());
+                let redacted = clean(&raw_line);
+                fallback_lines.push(redacted.clone());
                 if !req.text_only {
-                    let clean = clip_compact(raw_line.trim(), 160);
-                    if !clean.is_empty() && last_out_emit.elapsed() >= Duration::from_millis(200) {
+                    let preview = clip_compact(redacted.trim(), 160);
+                    if !preview.is_empty() && last_out_emit.elapsed() >= Duration::from_millis(200) {
                         last_out_emit = std::time::Instant::now();
-                        emit_progress(&req.progress, req.bot_id, "output", clean, None);
+                        emit_progress(&req.progress, req.bot_id, "output", preview, None);
                     }
                 }
             }
@@ -2238,7 +2320,7 @@ printf '%s\n' '{"type":"result","session_id":"sess-99","result":"final answer"}'
         .unwrap();
 
         assert_eq!(res.text, "final answer");
-        assert_eq!(res.tool_events, ["requested:WebFetch"]);
+        assert_eq!(res.tool_events, ["requested:WebFetch: https://example.com"]);
         let sess = res.session.unwrap();
         assert_eq!(sess.session_id, "sess-99");
         assert_eq!(sess.cli_id, "claude");
@@ -2300,6 +2382,54 @@ echo '{"event":"result","result":{"conversation_id":"conv-agy-1","status":"SUCCE
         assert_eq!(sess.cli_id, "agy");
         let msgs = events.lock().unwrap();
         assert!(msgs.iter().any(|m| m.contains("agy 已启动")));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn execute_cli_records_and_redacts_codex_command_events() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("faro_codex_cli_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("stub-codex");
+        std::fs::write(
+            &bin,
+            r#"#!/bin/sh
+echo '{"type":"thread.started","thread_id":"thr-1"}'
+echo '{"type":"item.completed","item":{"type":"command_execution","command":"curl -H \"Authorization: Bearer secret-xyz\" https://api.example.com/health"}}'
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"done"}}'
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let runtime = crate::config::ResolvedAgentRuntime {
+            cli_id: "codex".into(),
+            command: bin.to_string_lossy().into_owned(),
+            model: "gpt-5.4".into(),
+            env: Default::default(),
+        };
+        let res = execute_cli(CliExecRequest {
+            env: Default::default(),
+            runtime: &runtime,
+            bot_id: "b_codex",
+            instruction: "check",
+            system_prompt: "",
+            cwd: Some(&dir),
+            text_only: false,
+            timeout_seconds: Some(10),
+            progress: None,
+            cancel: None,
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(res.text, "done");
+        assert_eq!(res.tool_events.len(), 1);
+        assert!(res.tool_events[0].starts_with("completed:command_execution: curl "));
+        assert!(!res.tool_events[0].contains("secret-xyz"));
+        assert!(res.tool_events[0].contains("[REDACTED]"));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

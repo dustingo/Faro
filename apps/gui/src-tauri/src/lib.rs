@@ -4,7 +4,7 @@ use faro_core::{
     run_schedule_now_with_callbacks, run_scheduler_loop_with_callbacks,
     trigger_downstream_chains, validate_chain_trigger, BotConfig, BotMemoryRecord, BotRecord,
     BotRunOptions, BotRunRecord, ChainCallback, Database, ProgressCallback, ScheduleRecord,
-    SchedulerController, SchedulerState, StatusSummary,
+    SchedulerController, SchedulerState, StatusSummary, ToolRecord,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -55,6 +55,36 @@ async fn learning_evidence(
 ) -> Result<String, String> {
     let db = Database::open(&state.paths.db_path).map_err(|e| e.to_string())?;
     faro_core::learning::evidence(&db, &bot_id, &version, &ids).map_err(|e| e.to_string())
+}
+
+#[derive(Serialize)]
+struct SaveLearnedCliPayload {
+    script_path: Option<String>,
+    tool: Option<ToolRecord>,
+    bot: Option<BotRecord>,
+    bots: Vec<BotRecord>,
+}
+
+#[tauri::command]
+async fn save_learned_cli(
+    state: State<'_, AppState>,
+    req: faro_core::learning::SaveLearnedCliRequest,
+) -> Result<SaveLearnedCliPayload, String> {
+    let db = Database::open(&state.paths.db_path).map_err(|e| e.to_string())?;
+    ensure_initialized(&db, &state.paths).map_err(|e| e.to_string())?;
+    let now_iso = format_beijing_sec(beijing_now());
+    let saved = faro_core::learning::save_learned_cli(&db, &state.paths.data_dir, &req, &now_iso)
+        .map_err(|e| e.to_string())?;
+    if saved.bot.is_some() {
+        state.scheduler.wake();
+    }
+    let bots = workspace_bots(&db)?;
+    Ok(SaveLearnedCliPayload {
+        script_path: saved.script_path,
+        tool: saved.tool,
+        bot: saved.bot,
+        bots,
+    })
 }
 
 #[tauri::command]
@@ -883,6 +913,28 @@ async fn open_reports_folder(state: State<'_, AppState>) -> Result<String, Strin
     Ok(path.display().to_string())
 }
 
+#[tauri::command]
+async fn open_scripts_folder(state: State<'_, AppState>) -> Result<String, String> {
+    let path = state.paths.data_dir.join("scripts");
+    std::fs::create_dir_all(&path).map_err(|e| e.to_string())?;
+    #[cfg(target_os = "macos")]
+    std::process::Command::new("open")
+        .arg(&path)
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    #[cfg(target_os = "windows")]
+    std::process::Command::new("explorer")
+        .arg(&path)
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    #[cfg(target_os = "linux")]
+    std::process::Command::new("xdg-open")
+        .arg(&path)
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    Ok(path.display().to_string())
+}
+
 fn show_main_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.show();
@@ -1067,6 +1119,7 @@ pub fn run() {
             run_index,
             learning_stats,
             learning_evidence,
+            save_learned_cli,
             skill_action,
             read_run,
             mark_run,
@@ -1086,7 +1139,8 @@ pub fn run() {
             execute_schedule_now,
             save_settings,
             detect_agent_clis,
-            open_reports_folder
+            open_reports_folder,
+            open_scripts_folder
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

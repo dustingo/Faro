@@ -344,6 +344,24 @@ export interface LearnedSkill {
   draft:SkillDraft; number:number; path:string; verified:string[]; recognized:string[];
   targets:{id:string;path:string;status:"absent"|"linked"|"conflict"}[];
 }
+export interface SaveLearnedCliRequest {
+  name: string;
+  title: string;
+  description: string;
+  interpreter: string;
+  script: string;
+  working_dir: string;
+  source_bot_id: string;
+  create_bot: boolean;
+  register_tool: boolean;
+  export_file: boolean;
+}
+export interface SaveLearnedCliPayload {
+  script_path: string | null;
+  tool: ToolRecord | null;
+  bot: BotRecord | null;
+  bots: BotRecord[];
+}
 export interface BotMutatedPayload {
   bot: BotRecord;
   bots: BotRecord[];
@@ -731,6 +749,10 @@ export const api = {
     if(!isTauriRuntime()) throw Error("请在桌面端提炼 Skill");
     return invoke("learning_evidence",{botId,version,ids});
   },
+  saveLearnedCli: async (req: SaveLearnedCliRequest): Promise<SaveLearnedCliPayload> => {
+    if (!isTauriRuntime()) throw Error("请在桌面端保存 CLI 脚本");
+    return invoke<SaveLearnedCliPayload>("save_learned_cli", { req });
+  },
   skills: async(action:Record<string,unknown>={op:"list"}):Promise<[LearnedSkill[],string[]]>=>{
     if(!isTauriRuntime() && action.op==="list")return [[],[]];
     return invoke("skill_action",{action});
@@ -917,6 +939,10 @@ export const api = {
   openReportsFolder: async (): Promise<string> => {
     if (!isTauriRuntime()) return "data/reports";
     return invoke<string>("open_reports_folder");
+  },
+  openScriptsFolder: async (): Promise<string> => {
+    if (!isTauriRuntime()) return "data/scripts";
+    return invoke<string>("open_scripts_folder");
   },
   /** 本机装了哪些 Agent CLI，以及各自能报出来的模型。 */
   detectAgentClis: async (): Promise<DetectedAgentCli[]> => {
