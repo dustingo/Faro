@@ -13,10 +13,12 @@ import { collapseFollowUp } from "./follow-up";
 import { t } from "./i18n";
 import { BOT_AVATARS, icon } from "./icons";
 import { localModelFields, readLocalModel } from "./inspector-collect";
+import { bindBackdropDismiss } from "./modal-motion";
 import { closeAnySelect, enhanceSelectsIn } from "./select";
 import {
   DAILY_WEEKDAYS,
   botScheduleLabel,
+  closeSettings,
   notify,
   requestRender,
   state,
@@ -66,7 +68,7 @@ function closeTask(){
 export function renderCreateBotModal(): string {
   const d = state.createDraft;
   if (!d) return "";
-  return `<div class="sheet-backdrop">
+  return `<div class="sheet-backdrop" id="create-bot-backdrop">
     <div class="sheet task-sheet" role="dialog" aria-labelledby="create-bot-title" aria-modal="true">
       <div class="sheet-header">
         <h2 class="sheet-title" id="create-bot-title">${d.editing ? t("编辑 Bot") : t("新建 Bot")}</h2>
@@ -190,12 +192,12 @@ export function ensureGlobalMenuListeners(): void {
     requestRender();
   });
   window.addEventListener("keydown", (ev) => {
-    if (document.querySelector("dialog[open]") || ev.key !== "Escape" || ev.isComposing || ev.defaultPrevented) return;
+    if (document.querySelector("dialog[open]:not([data-closing])") || ev.key !== "Escape" || ev.isComposing || ev.defaultPrevented) return;
     if (state.contextMenu) state.contextMenu = null;
     else if (state.confirmDialog) state.confirmDialog = null;
     else if (state.scheduleModal) state.scheduleModal = null;
     else if (state.createDraft) return closeTask();
-    else if (state.center.kind === "settings") state.center = { kind: "inbox" };
+    else if (state.center.kind === "settings") closeSettings();
     else if ((ev.target as Element)?.closest?.("#dock")) return;
     // 焦点不在终端里时，Esc 仍然收起追问面板（保留会话），别让它落到检查器上。
     else if (collapseFollowUp()) return;
@@ -389,6 +391,7 @@ export function bindModalEvents(): void {
   document.querySelector(".task-fields")?.addEventListener("input", syncCreateDraftFromDom);
 
   for(const id of ["btn-cancel-create-bot","btn-cancel-create-bot-2"])document.getElementById(id)?.addEventListener("click",closeTask);
+  bindBackdropDismiss(document.getElementById("create-bot-backdrop"), closeTask, () => !state.createDraft?.pending);
   document.getElementById("discard-task")?.addEventListener("click",()=>{
     const d=state.createDraft;
     if(!d?.editing || d.pending)return;
@@ -440,6 +443,7 @@ export function bindModalEvents(): void {
     state.confirmDialog = null;
     requestRender();
   };
+  bindBackdropDismiss(document.getElementById("confirm-backdrop"), closeConfirm);
   document.getElementById("btn-confirm-cancel")?.addEventListener("click", closeConfirm);
   document.getElementById("btn-confirm-cancel-x")?.addEventListener("click", closeConfirm);
   document.getElementById("btn-confirm-ok")?.addEventListener("click", async () => {

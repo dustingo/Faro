@@ -79,20 +79,32 @@
   margin-bottom: 20px;
 }
 dialog.compare,
-dialog.commands {
+dialog.commands,
+dialog.history-picker {
   padding: 0;
   width: min(850px, 94vw);
   border-radius: 20px;
-  border: 1px solid var(--hairline);
+  border: 1px solid var(--sheet-border);
   background: var(--sheet-bg);
   color: var(--ink);
-  box-shadow: var(--float-shadow);
+  box-shadow: var(--float-shadow), var(--sheet-highlight);
   max-height: 88vh;
 }
 dialog::backdrop {
-  background: #080e1b52;
-  backdrop-filter: blur(7px);
-  -webkit-backdrop-filter: blur(7px);
+  background: var(--backdrop-bg);
+}
+dialog[open][data-ready="1"]:not(.ask-popover) {
+  animation: faroDialogIn 200ms var(--ease-spring) both;
+}
+dialog[open][data-ready="1"]:not(.ask-popover)::backdrop {
+  animation: faroBackdropIn 180ms ease-out both;
+}
+dialog[data-closing="1"] {
+  pointer-events: none;
+  animation: faroDialogOut 140ms var(--ease-exit) forwards;
+}
+dialog[data-closing="1"]::backdrop {
+  animation: faroBackdropOut 140ms ease-in forwards;
 }
 .compare[open] {
   display: flex;

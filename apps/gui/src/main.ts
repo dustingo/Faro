@@ -9,6 +9,7 @@ import { renderInbox, setupResults } from "./results-ui";
 import { bindLearningCenter, renderLearningCenter, syncLearning } from "./learning-ui";
 import { api, specOf, type ChainEvent } from "./api";
 import {
+  ensureAgentClisLoaded,
   openBotSchedule,
   refreshWorkspace,
   runBot,
@@ -41,6 +42,7 @@ import {
   markBotStopped,
   notify,
   registerRender,
+  rememberNonSettingsCenter,
   state,
 } from "./state";
 import { syncFollowUp } from "./follow-up";
@@ -266,6 +268,8 @@ function ensureHelpPopoverListeners(): void {
 
 // Keep the scroll surface, canvas, terminal and editors mounted across unrelated events.
 let previousPage = "";
+let mountedContentPage = "";
+let mountedContentLang = "";
 let previousResult = "";
 let previousEditor: string | undefined;
 let previousSheet = "";
@@ -276,11 +280,15 @@ function render(): void {
   ensureHelpPopoverListeners();
   hideHelpPopover();
   applyTheme();
+  rememberNonSettingsCenter(state.center);
   const bot = activeBot();
   const page = state.loading ? "loading" : bot ? `bot:${bot.id}` : state.center.kind;
   const result = bot ? state.runningBots.has(bot.id) ? "running" : String(currentRunFor(bot)?.id ?? "") : "";
+  const settingsOpen = state.center.kind === "settings";
+  if (settingsOpen) ensureAgentClisLoaded();
   const navigating = page !== previousPage;
-  if (page === "learning") syncLearning(navigating);
+  const contentChanged = !settingsOpen && (page !== mountedContentPage || state.language !== mountedContentLang);
+  if (page === "learning") syncLearning(contentChanged);
   const studio = page === "studio";
   const content = document.getElementById("content")!;
   if (navigating) setRailOpen(false);
@@ -290,22 +298,24 @@ function render(): void {
     bindRailEvents();
     document.querySelector(".rail-bots")!.scrollTop = scroll;
   }
-  if (updateRegion("toolbar", renderToolbar(), navigating)) bindToolbar();
-
-  content.className = studio ? "canvas-studio-host" : "canvas-scroll";
-  const settingsOpen = state.center.kind === "settings";
-  if ((!studio || navigating) && updateRegion("content", settingsOpen ? "" : renderContent(), navigating)) {
-    if (previousPage === "studio") unmountStudio();
-    if (studio) mountStudio();
-    else if (!settingsOpen) {
-      bindContent(content);
-      if (state.center.kind === "learning") bindLearningCenter();
-    }
-    if (navigating || previousResult !== result) {
-      content.scrollTop = 0;
-      if (previousPage) animateIn(content, "page");
-    }
-  } else if (studio) studioSyncState();
+  if (!(settingsOpen && mountedContentPage)) {
+    if (updateRegion("toolbar", renderToolbar(), contentChanged)) bindToolbar();
+    content.className = studio ? "canvas-studio-host" : "canvas-scroll";
+    if ((!studio || contentChanged) && updateRegion("content", settingsOpen ? "" : renderContent(), contentChanged)) {
+      if (mountedContentPage === "studio") unmountStudio();
+      if (studio) mountStudio();
+      else if (!settingsOpen) {
+        bindContent(content);
+        if (state.center.kind === "learning") bindLearningCenter();
+      }
+      if (contentChanged || previousResult !== result) {
+        content.scrollTop = 0;
+        if (mountedContentPage) animateIn(content, "page");
+      }
+    } else if (studio) studioSyncState();
+    mountedContentPage = settingsOpen ? "" : page;
+    mountedContentLang = state.language;
+  }
 
   const editor = state.inspectorCollapsed ? undefined : bot?.id;
   const inspectorScroll = document.querySelector(".insp-body")?.scrollTop ?? 0;
@@ -345,7 +355,7 @@ function render(): void {
   }
   desktopSync();
   previousPage = page;
-  previousResult = result;
+  if (!settingsOpen || !mountedContentPage) previousResult = result;
   previousEditor = editor;
   previousSheet = sheet;
   previousForm = formState;

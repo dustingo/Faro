@@ -3,6 +3,7 @@ import { Terminal, type ITheme } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import { api, type PtySpawnPayload } from "./api";
+import { ACTIVE_MODAL_SELECTOR } from "./modal-motion";
 
 const DARK_THEME: ITheme = {
   background: "#101013",
@@ -34,7 +35,7 @@ const savedSize = Number(localStorage.getItem("faro.terminal.font"));
 let fontSize = savedSize >= 11 && savedSize <= 22 ? savedSize : 14;
 
 export function focusTerminal() {
-  if (ready && hostEl?.getClientRects().length && !document.querySelector("dialog[open],.sheet")) term?.focus();
+  if (ready && hostEl?.getClientRects().length && !document.querySelector(ACTIVE_MODAL_SELECTOR)) term?.focus();
 }
 
 async function enableGpu(terminal: Terminal) {

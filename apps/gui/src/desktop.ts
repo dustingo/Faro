@@ -8,6 +8,12 @@ import { editCurrent } from "./result-controls";
 import { esc } from "./bot-fields";
 import { t } from "./i18n";
 import { stripMarkdownExcerpt } from "./markdown";
+import {
+  ACTIVE_MODAL_SELECTOR,
+  ACTIVE_NON_SETTINGS_MODAL_SELECTOR,
+  markDialogReady,
+  prepareSmoothDialog,
+} from "./modal-motion";
 import { activeBot, notify, requestRender, runStatusLabel, state } from "./state";
 
 let recent: string[] = [];
@@ -16,7 +22,7 @@ const newNotices = newNoticeFilter();
 const native = "__TAURI_INTERNALS__" in window;
 
 function navigate(key: string) {
-  if (document.querySelector(".sheet:not(.settings-sheet),dialog[open]")) return;
+  if (document.querySelector(ACTIVE_NON_SETTINGS_MODAL_SELECTOR)) return;
   if (key === "new") return openCreateBotModal();
   if (key === "inbox" || key === "studio" || key === "learning" || key === "automations" || key === "settings") {
     state.center = { kind: key };
@@ -73,9 +79,10 @@ export function desktopSync() {
 }
 
 export function commandPanel() {
-  if (state.loading || document.querySelector("dialog[open],.sheet")) return;
+  if (state.loading || document.querySelector(ACTIVE_MODAL_SELECTOR)) return;
   const dlg = document.createElement("dialog");
   dlg.className = "commands";
+  const close = prepareSmoothDialog(dlg);
   const ph = esc(t("搜索 Bot、命令、报告和日志…", "Search Bots, commands, reports, and logs…"));
   dlg.innerHTML = `<input type="text" aria-label="${ph}" placeholder="${ph}" /><section></section>`;
   const box = dlg.querySelector("input")!;
@@ -128,7 +135,7 @@ export function commandPanel() {
     list.querySelectorAll("button").forEach(
       (b, i) =>
         (b.onclick = () => {
-          if (i !== shown.length - 1 || hits.length <= limit) dlg.close();
+          if (i !== shown.length - 1 || hits.length <= limit) close();
           shown[i][1]();
         }),
     );
@@ -172,6 +179,7 @@ export function commandPanel() {
   };
   draw();
   dlg.showModal();
+  markDialogReady(dlg);
   box.focus();
 }
 
@@ -183,7 +191,7 @@ export function setupDesktop() {
       ev.isComposing ||
       ev.altKey ||
       ev.shiftKey ||
-      document.querySelector(".sheet,dialog[open]") ||
+      document.querySelector(ACTIVE_MODAL_SELECTOR) ||
       (ev.target as Element).closest(".pty-xterm-host")
     )
       return;

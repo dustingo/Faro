@@ -1,10 +1,14 @@
 :root {
   color-scheme: dark;
   --panel-bg: #545459;
-  --sheet-bg: #242428;
+  --sheet-bg: #1e1f24;
+  --sheet-elevated: #26272e;
+  --sheet-border: rgba(255, 255, 255, 0.11);
+  --sheet-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.075);
+  --backdrop-bg: rgba(5, 7, 12, 0.56);
   --field-bg: #333;
-  --float-shadow: 0 14px 44px #0004, 0 2px 8px #0002;
-  --glass: color-mix(in srgb, var(--sheet-bg) 86%, transparent);
+  --float-shadow: 0 24px 64px rgba(0, 0, 0, 0.56), 0 6px 20px rgba(0, 0, 0, 0.32);
+  --glass: color-mix(in srgb, var(--sheet-bg) 88%, transparent);
   --rail-bg: #1c1c1c;
   --canvas-bg: #101013;
   --inspector-bg: #1c1c1f;
@@ -29,6 +33,8 @@
   --crit: #f87171;
   --crit-tint: rgba(248, 113, 113, 0.11);
   --ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-spring: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-exit: cubic-bezier(0.4, 0, 1, 1);
   --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "PingFang SC", "Microsoft YaHei", sans-serif;
   --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
   --fs-lg: 17px;
@@ -40,8 +46,12 @@ html[data-theme="light"] {
   color-scheme: light;
   --panel-bg: #ffffff;
   --sheet-bg: #ffffff;
+  --sheet-elevated: #f6f7f9;
+  --sheet-border: rgba(15, 23, 42, 0.10);
+  --sheet-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.92);
+  --backdrop-bg: rgba(15, 23, 42, 0.28);
   --field-bg: #f3f3f3;
-  --float-shadow: 0 16px 50px #1826481f, 0 2px 6px #1826480d;
+  --float-shadow: 0 24px 60px rgba(15, 23, 42, 0.16), 0 4px 16px rgba(15, 23, 42, 0.08);
   --rail-bg: #f7f7f7;
   --canvas-bg: #ffffff;
   --inspector-bg: #f8f9fb;
@@ -1134,15 +1144,22 @@ textarea:focus {
   overflow-y: auto;
   padding: 4px;
   background: var(--inspector-bg);
-  border: 1px solid var(--hairline-strong);
+  border: 1px solid var(--sheet-border);
   border-radius: 10px;
-  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.42);
-  animation: fadeSlide 120ms var(--ease);
+  box-shadow: var(--float-shadow), var(--sheet-highlight);
+  transform-origin: top center;
+  animation: faroMenuIn 145ms var(--ease-spring);
 }
 
 /* 顶部留白不够时改为向上展开，动画方向跟着换，避免从错误一侧滑入。 */
 .dd-menu.up {
-  animation-name: fadeSlideUp;
+  transform-origin: bottom center;
+  animation-name: faroMenuUpIn;
+}
+
+.dd-menu.is-closing {
+  pointer-events: none;
+  animation: faroMenuOut 115ms var(--ease-exit) forwards;
 }
 
 .dd-group {
@@ -1278,14 +1295,16 @@ textarea:focus {
   z-index: 90;
   max-width: 290px;
   padding: 9px 12px;
-  border: 1px solid var(--hairline-strong);
-  border-radius: 8px;
-  background: var(--inspector-bg);
+  border: 1px solid var(--sheet-border);
+  border-radius: 10px;
+  background: var(--sheet-bg);
   color: var(--ink-secondary);
-  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.34);
+  box-shadow: var(--float-shadow), var(--sheet-highlight);
   font-size: var(--fs-sm);
   line-height: 1.55;
   pointer-events: auto;
+  transform-origin: top center;
+  animation: faroMenuIn 130ms var(--ease-spring);
 }
 
 .help-popover code {
@@ -1586,12 +1605,18 @@ body.is-col-resizing * {
   min-width: 216px;
   max-width: 280px;
   background: var(--inspector-bg);
-  border: 1px solid var(--hairline-strong);
+  border: 1px solid var(--sheet-border);
   border-radius: 10px;
   padding: 6px;
-  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.42);
+  box-shadow: var(--float-shadow), var(--sheet-highlight);
   z-index: 90;
-  animation: fadeSlide 120ms var(--ease);
+  transform-origin: top left;
+  animation: faroMenuIn 145ms var(--ease-spring);
+}
+
+.ctx-menu.is-closing {
+  pointer-events: none;
+  animation: faroMenuOut 115ms var(--ease-exit) forwards;
 }
 
 .ctx-menu-head {
@@ -1682,14 +1707,20 @@ body.is-col-resizing * {
 .sheet-backdrop {
   position: fixed;
   inset: 0;
-  background: rgba(8, 14, 27, 0.32);
-  -webkit-backdrop-filter: blur(9px);
-  backdrop-filter: blur(9px);
+  background: var(--backdrop-bg);
   display: flex;
   align-items: center;
   justify-content: center;
   z-index: 60;
+}
 
+.sheet-backdrop.is-closing {
+  pointer-events: none;
+  animation: faroBackdropOut 145ms var(--ease-exit) forwards;
+}
+
+.sheet-backdrop.is-closing .sheet {
+  animation: faroSheetOut 145ms var(--ease-exit) forwards;
 }
 
 .sheet {
@@ -1698,10 +1729,10 @@ body.is-col-resizing * {
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  border: 1px solid var(--hairline-strong);
-  border-radius: 23px;
+  border: 1px solid var(--sheet-border);
+  border-radius: 20px;
   background: var(--sheet-bg);
-  box-shadow: var(--float-shadow);
+  box-shadow: var(--float-shadow), var(--sheet-highlight);
 }
 
 .sheet-header {
@@ -1843,13 +1874,17 @@ body.is-col-resizing * {
   background: var(--ink);
   color: var(--canvas-bg);
   overflow-wrap: anywhere;
-  animation: fadeSlide 180ms var(--ease);
+  animation: faroToastIn 200ms var(--ease-spring);
   padding: 9px 14px;
-  border-radius: 8px;
+  border-radius: 10px;
   font-size: var(--fs-sm);
   font-weight: 500;
   box-shadow: 0 12px 30px rgba(0, 0, 0, 0.35);
   z-index: 80;
+}
+
+.toast.is-leaving {
+  animation: faroToastOut 150ms var(--ease-exit) forwards;
 }
 
 @media (max-width: 1120px) {
@@ -2198,9 +2233,89 @@ body.is-col-resizing * {
 }
 .settings-nav:hover, .settings-nav.active { background: var(--active-bg); color: var(--ink); }
 .settings-modal-main { min-width: 0; }
-.agent-runtime-list { display: flex; flex-direction: column; gap: 10px; }
-.agent-runtime-row { padding: 10px; border: 1px solid var(--hairline); border-radius: 8px; background: var(--well-bg); }
+.settings-detected-clis {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  border: 1px solid var(--hairline);
+  border-radius: 11px;
+  background: var(--well-bg);
+}
+.settings-detected-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink-muted);
+  margin-right: 2px;
+}
+.detected-cli-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--hairline-strong);
+  background: var(--sheet-elevated);
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 140ms var(--ease), border-color 140ms var(--ease), transform 120ms var(--ease);
+}
+.detected-cli-chip:hover {
+  background: var(--active-bg);
+  border-color: var(--ink-muted);
+}
+.detected-cli-chip:active {
+  transform: scale(0.97);
+}
+.detected-cli-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ok);
+  box-shadow: 0 0 0 2px var(--ok-tint);
+}
+.detected-cli-ver {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--ink-muted);
+}
+.settings-detected-refresh {
+  margin-left: auto;
+  min-height: 26px;
+  padding: 0 8px;
+  font-size: 12px;
+}
+.agent-runtime-list { display: flex; flex-direction: column; gap: 10px; margin-top: 10px; }
+.agent-runtime-row { padding: 12px; border: 1px solid var(--hairline); border-radius: 11px; background: var(--well-bg); }
+.agent-runtime-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.agent-runtime-card-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+}
+.agent-runtime-remove {
+  min-height: 24px;
+  padding: 0 8px;
+  font-size: 12px;
+  color: var(--ink-muted);
+}
+.agent-runtime-remove:hover {
+  color: var(--crit);
+  background: var(--crit-tint);
+}
 .agent-runtime-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.agent-runtime-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.agent-runtime-field-label { font-size: 11px; color: var(--ink-muted); }
 .agent-runtime-row textarea { width: 100%; margin-top: 8px; font-family: var(--font-mono); font-size: 12px; }
 
 .settings-intro {
@@ -3649,11 +3764,11 @@ button:focus-visible, summary:focus-visible, .switch input:focus-visible + .slid
 }
 .ctx-menu, .dd-menu, .studio-pill, .studio-empty-pill, .studio-floor-tabs {
   background: var(--glass);
-  -webkit-backdrop-filter: blur(18px) saturate(150%);
-  backdrop-filter: blur(18px) saturate(150%);
-  box-shadow: var(--float-shadow);
+  -webkit-backdrop-filter: blur(14px) saturate(140%);
+  backdrop-filter: blur(14px) saturate(140%);
+  box-shadow: var(--float-shadow), var(--sheet-highlight);
 }
-.ctx-menu, .dd-menu { border-radius: 14px; }
+.ctx-menu, .dd-menu { border-radius: 13px; border-color: var(--sheet-border); }
 .chain-mini-badge { font-size: 12px; }
 @media (min-height: 690px) {
   .task-fields { flex: 0 1 462px; }
@@ -3670,5 +3785,62 @@ button:focus-visible, summary:focus-visible, .switch input:focus-visible + .slid
 }
 @media (prefers-reduced-transparency: reduce) {
   :root { --glass: var(--sheet-bg); }
-  .sheet-backdrop { backdrop-filter: none; -webkit-backdrop-filter: none; background: #0008; }
+  .sheet-backdrop { background: #0008; }
+}
+
+@keyframes faroDialogIn {
+  from { opacity: 0; transform: translateY(8px) scale(0.972); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes faroDialogOut {
+  from { opacity: 1; transform: none; }
+  to { opacity: 0; transform: translateY(6px) scale(0.975); }
+}
+@keyframes faroPopoverDownIn {
+  from { opacity: 0; transform: translateY(-6px) scale(0.97); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes faroPopoverUpIn {
+  from { opacity: 0; transform: translateY(6px) scale(0.97); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes faroPopoverOut {
+  from { opacity: 1; transform: none; }
+  to { opacity: 0; transform: scale(0.97); }
+}
+@keyframes faroBackdropIn {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes faroBackdropOut {
+  from { opacity: 1; }
+  to { opacity: 0; }
+}
+@keyframes faroSheetOut {
+  from { opacity: 1; transform: none; }
+  to { opacity: 0; transform: translateY(10px) scale(0.98); }
+}
+@keyframes faroMenuIn {
+  from { opacity: 0; transform: translateY(-4px) scale(0.97); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes faroMenuUpIn {
+  from { opacity: 0; transform: translateY(4px) scale(0.97); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes faroMenuOut {
+  from { opacity: 1; transform: none; }
+  to { opacity: 0; transform: scale(0.97); }
+}
+@keyframes faroToastIn {
+  from { opacity: 0; transform: translateX(-50%) translateY(8px) scale(0.97); }
+  to { opacity: 1; transform: translateX(-50%) translateY(0) scale(1); }
+}
+@keyframes faroToastOut {
+  from { opacity: 1; transform: translateX(-50%) translateY(0) scale(1); }
+  to { opacity: 0; transform: translateX(-50%) translateY(6px) scale(0.97); }
+}
+@keyframes faroShimmer {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
 }

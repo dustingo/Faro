@@ -1,20 +1,24 @@
+import { animateDetachedExit, prefersReducedMotion } from "./modal-motion";
 import { closeAnySelect, enhanceSelectsIn } from "./select";
 import { requestRender, state } from "./state";
 
 const markup = new Map<string, string>();
 const compact = matchMedia("(max-width: 759px)");
-const reduceMotion = matchMedia("(prefers-reduced-motion: reduce)");
 
-export function animateIn(el: Element | null, kind: "page" | "drawer" | "sheet" | "card"): void {
-  if (!el || reduceMotion.matches) return;
+export function animateIn(el: Element | null, kind: "page" | "drawer" | "sheet" | "card" | "backdrop"): void {
+  if (!el || prefersReducedMotion()) return;
+  if (kind === "backdrop") {
+    el.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 180, easing: "ease-out" });
+    return;
+  }
   const from = {
     page: "translateY(5px)",
     drawer: "translateX(24px)",
-    sheet: "translateY(16px) scale(.98)",
+    sheet: "translateY(8px) scale(.975)",
     card: "translateY(8px) scale(.985)",
   }[kind];
   el.animate([{ opacity: kind === "page" ? 0.55 : 0, transform: from }, { opacity: 1, transform: "none" }],
-    { duration: kind === "page" ? 170 : 220, easing: "cubic-bezier(.2,.85,.25,1)" });
+    { duration: kind === "page" ? 170 : 210, easing: kind === "sheet" ? "cubic-bezier(.16,1,.3,1)" : "cubic-bezier(.2,.85,.25,1)" });
 }
 
 // Compare generated markup, never the live DOM (selects, xterm and drafts mutate it).
@@ -27,11 +31,14 @@ export function updateRegion(id: string, html: string, force = false): boolean {
   const scroll = body?.scrollTop ?? 0;
   const mode = host.querySelector<HTMLElement>('[data-task-mode][aria-pressed="true"]')?.dataset.taskMode;
   if (host.querySelector(".dd.open")) closeAnySelect();
+  if ((id === "sheets" || id === "menu") && !html && host.firstElementChild) {
+    animateDetachedExit(host, id === "menu" ? 115 : 150);
+  }
   markup.set(id, html);
   host.innerHTML = html;
   enhanceSelectsIn(host);
   if (body) host.querySelector(".sheet-body")?.scrollTo(0, scroll);
-  if (mode && !reduceMotion.matches) {
+  if (mode && !prefersReducedMotion()) {
     const selected = host.querySelector<HTMLElement>('[data-task-mode][aria-pressed="true"]');
     const previous = host.querySelector<HTMLElement>(`[data-task-mode="${mode}"]`);
     if (selected && previous && selected !== previous) {
@@ -54,13 +61,16 @@ export function syncSheet(previous: string, current: string): void {
     return;
   }
   const sheet = current === "settings"
-    ? document.querySelector<HTMLElement>(".settings-sheet")
-    : document.querySelector<HTMLElement>(".sheet:not(.settings-sheet)");
+    ? document.querySelector<HTMLElement>(".settings-sheet:not([data-closing])")
+    : document.querySelector<HTMLElement>(".sheet:not(.settings-sheet):not([data-closing])");
   if (!sheet) return;
   sheet.setAttribute("role", "dialog");
   sheet.setAttribute("aria-modal", "true");
   sheet.setAttribute("aria-label", sheet.querySelector(".sheet-title")?.textContent ?? "");
-  if (current !== previous) animateIn(sheet, "sheet");
+  if (current !== previous) {
+    animateIn(sheet.closest(".sheet-backdrop"), "backdrop");
+    animateIn(sheet, "sheet");
+  }
   if (!sheet.contains(document.activeElement)) {
     const first = sheet.querySelector<HTMLElement>('input:not([type="hidden"]):not(:disabled), textarea:not(:disabled), button:not(:disabled)');
     first?.focus({ preventScroll: true });

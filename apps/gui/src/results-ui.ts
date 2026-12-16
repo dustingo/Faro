@@ -3,6 +3,7 @@ import { showBot, openRunContextMenu, refreshEntries, refreshWorkspace } from ".
 import { esc } from "./bot-fields";
 import { t } from "./i18n";
 import { stripMarkdownExcerpt } from "./markdown";
+import { markDialogReady, prepareSmoothDialog } from "./modal-motion";
 import {
   activeBot,
   currentRunFor,
@@ -101,6 +102,7 @@ function openHistory() {
   pages.history = Math.max(0, Math.floor(records.findIndex((e) => e.id === current?.id) / pageSizes.history));
   const dlg = document.createElement("dialog");
   dlg.className = "history-picker";
+  const close = prepareSmoothDialog(dlg);
   dlg.ariaLabel = t("运行历史");
   dlg.innerHTML = `<div class="sheet-header"><strong>${t("运行历史")} · ${records.length}</strong>
     <button class="btn btn-ghost" id="latest-run">${t("返回最新", "Latest")}</button><button class="icon-btn" aria-label="${esc(t("关闭"))}">×</button></div><section></section>`;
@@ -114,13 +116,13 @@ function openHistory() {
     list.scrollTop = 0;
   };
   dlg.querySelector("#latest-run")!.addEventListener("click", () => {
-    dlg.close();
+    close();
     void showBot(bot.id);
   });
-  dlg.querySelector(".icon-btn")!.addEventListener("click", () => dlg.close());
+  dlg.querySelector(".icon-btn")!.addEventListener("click", close);
   dlg.addEventListener("click", (ev) => {
     const el = (ev.target as Element).closest<HTMLElement>("button");
-    if (el?.dataset.selectRun) dlg.close();
+    if (el?.dataset.selectRun) close();
     if (el?.dataset.page !== undefined) {
       ev.stopPropagation();
       pages.history = Number(el.dataset.page);
@@ -131,6 +133,7 @@ function openHistory() {
   document.body.append(dlg);
   draw();
   dlg.showModal();
+  markDialogReady(dlg);
 }
 
 let lastOpen = 0;

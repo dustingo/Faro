@@ -1,5 +1,6 @@
 import { api, type LearningStat, type LearnedSkill, type SkillDraft } from "./api";
 import { icon, renderBotAvatar, botTypeLabel } from "./icons";
+import { markDialogReady, prepareSmoothDialog } from "./modal-motion";
 import { showBot } from "./actions";
 import { esc } from "./bot-fields";
 import { t, tf } from "./i18n";
@@ -227,6 +228,7 @@ function dialog(
 ) {
   const d = document.createElement("dialog");
   d.className = "compare learn-dialog";
+  const close = prepareSmoothDialog(d);
   d.ariaLabel = title;
   d.innerHTML = `<header class="learn-dialog-head"><strong>${esc(title)}</strong><button type="button" class="icon-btn" title="${esc(t("关闭"))}" aria-label="${esc(t("关闭"))}">${icon("x")}</button></header>
     <section class="learn-dialog-body">${html}</section>
@@ -238,7 +240,7 @@ function dialog(
       <button type="button" class="btn btn-primary">${esc(action)}</button>
     </footer>`;
   const button = d.querySelector<HTMLButtonElement>("footer button.btn-primary")!;
-  d.querySelector("header button")!.addEventListener("click", () => d.close());
+  d.querySelector("header button")!.addEventListener("click", close);
   d.onclose = () => d.remove();
   button.onclick = async () => {
     const status = d.querySelector("output")!;
@@ -251,7 +253,7 @@ function dialog(
     inputs.forEach((i) => (i.disabled = true));
     try {
       await submit(d);
-      d.close();
+      close();
     } catch (e) {
       status.textContent = String(e);
     } finally {
@@ -260,6 +262,7 @@ function dialog(
   };
   document.body.append(d);
   d.showModal();
+  markDialogReady(d);
   return d;
 }
 

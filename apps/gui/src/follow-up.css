@@ -70,15 +70,30 @@
 dialog.commands.ask-popover {
   position: fixed;
   margin: 0;
-  width: min(326px,calc(100vw - 16px));
-  border-radius: 13px;
-  padding: 10px;
-  box-shadow: var(--float-shadow);
-  background: var(--sheet-bg);
-  overflow-y: auto;
+  width: min(352px, calc(100vw - 16px));
+  border-radius: 16px;
+  border: 1px solid var(--sheet-border);
+  padding: 0;
+  box-shadow: var(--float-shadow), var(--sheet-highlight);
+  background: var(--glass);
+  -webkit-backdrop-filter: blur(16px) saturate(150%);
+  backdrop-filter: blur(16px) saturate(150%);
+  overflow: hidden;
 }
 dialog.ask-popover::backdrop { background: transparent; backdrop-filter: none; -webkit-backdrop-filter: none; }
-dialog.ask-popover section { margin-top: 4px; padding: 2px; }
+dialog.ask-popover section { margin-top: 0; }
+dialog.ask-popover[data-ready="1"][data-placement="below"] {
+  transform-origin: top left;
+  animation: faroPopoverDownIn 160ms var(--ease-spring) both;
+}
+dialog.ask-popover[data-ready="1"][data-placement="above"] {
+  transform-origin: bottom left;
+  animation: faroPopoverUpIn 160ms var(--ease-spring) both;
+}
+dialog.ask-popover[data-closing="1"] {
+  pointer-events: none;
+  animation: faroPopoverOut 120ms var(--ease-exit) forwards;
+}
 .ask-popover .rail-entry { height: 35px; }
 .ask-popover .rail-entry:focus-visible { outline-offset: -2px; }
 .ask-popover small { margin: 6px 10px; font-size: 12px; }
@@ -189,7 +204,7 @@ dialog.ask-popover section { margin-top: 4px; padding: 2px; }
 }
 @media (prefers-reduced-motion: no-preference) {
   #dock { animation: follow-enter 170ms var(--ease); }
-  .ask, #resume-terminal, dialog.ask-popover[open] { animation: fadeSlide 140ms var(--ease); }
+  .ask, #resume-terminal { animation: fadeSlide 140ms var(--ease); }
 }
 @media (prefers-reduced-motion: reduce) {
   #terminal-wait::before { animation: none; }

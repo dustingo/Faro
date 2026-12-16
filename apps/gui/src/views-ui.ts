@@ -6,9 +6,12 @@ import {
 } from "./api";
 import {
   askRunSchedule,
+  isProbingAgentClis,
   openScheduleContextMenu,
   openScheduleModalFor,
+  refreshAgentClis,
   refreshWorkspace,
+  registerAgentPickerRefresher,
 } from "./actions";
 import {
   bindGlobalDeliveryEvents,
@@ -18,8 +21,10 @@ import {
 import { esc } from "./bot-fields";
 import { t, languageLabel, setLanguage } from "./i18n";
 import { icon, renderBotAvatar } from "./icons";
+import { bindBackdropDismiss } from "./modal-motion";
 import {
   DAILY_WEEKDAYS,
+  closeSettings,
   scheduleLabel,
   helpTip,
   notify,
@@ -79,7 +84,7 @@ function readSettingsFromDom(base: AppSettings): AppSettings & { desktopNotice: 
     delivery_targets: document.getElementById("delivery-channels-root")
       ? collectGlobalDeliveryTargets()
       : (base.delivery_targets ?? []),
-    agent_runtimes: agentRuntimes.length ? agentRuntimes : (base.agent_runtimes ?? []),
+    agent_runtimes: document.querySelector(".agent-runtime-list") ? agentRuntimes : (base.agent_runtimes ?? []),
     desktopNotice,
   };
 }
@@ -193,6 +198,54 @@ export function renderCenterAutomations(): string {
   `;
 }
 
+function renderDetectedClisBar(): string {
+  const probing = state.agentClis === null || isProbingAgentClis();
+  const clis = state.agentClis ?? [];
+  if (probing) {
+    return `<span class="mp-spinner" aria-hidden="true"></span><span class="settings-detected-label">${t("正在探测本机 Agent CLI…", "Scanning local Agent CLIs…")}</span>`;
+  }
+  const chips = clis.length
+    ? clis
+        .map(
+          (cli) => `<button type="button" class="detected-cli-chip" data-add-detected-cli="${esc(cli.id)}" title="${esc(t("点击基于此 CLI 新增共享环境", "Click to add a shared environment for this CLI"))}">
+            <span class="detected-cli-dot" aria-hidden="true"></span>
+            <span>${esc(cli.name)}</span>
+            ${cli.version ? `<span class="detected-cli-ver">${esc(cli.version)}</span>` : ""}
+          </button>`,
+        )
+        .join("")
+    : `<span class="settings-detected-label">${t("未探测到本机 CLI", "No local CLIs detected")}</span>`;
+  return `<span class="settings-detected-label">${t("已探测", "Detected")}</span>${chips}<button type="button" class="btn btn-ghost settings-detected-refresh" data-rescan-settings-clis>${icon("refresh", 12)}<span>${t("重新探测")}</span></button>`;
+}
+
+function renderAgentRuntimeRow(runtime: {
+  id: string;
+  name: string;
+  cli_id: string;
+  command: string;
+  model: string;
+  env?: Record<string, string>;
+}): string {
+  return `<div class="agent-runtime-row" data-agent-runtime-row data-agent-runtime-id="${esc(runtime.id)}">
+    <div class="agent-runtime-card-head">
+      <span class="agent-runtime-card-title">${esc(runtime.name || runtime.cli_id || t("共享环境", "Shared environment"))}</span>
+      <button type="button" class="btn btn-ghost agent-runtime-remove" data-remove-runtime>${t("移除", "Remove")}</button>
+    </div>
+    <div class="agent-runtime-grid">
+      <label class="agent-runtime-field"><span class="agent-runtime-field-label">${t("环境名称", "Environment name")}</span><input class="agent-runtime-name" type="text" value="${esc(runtime.name)}" placeholder="${esc(t("例如 公司代理", "e.g. Work proxy"))}" /></label>
+      <label class="agent-runtime-field"><span class="agent-runtime-field-label">CLI ID</span><input class="agent-runtime-cli" type="text" value="${esc(runtime.cli_id)}" placeholder="claude / codex / agy" /></label>
+      <label class="agent-runtime-field"><span class="agent-runtime-field-label">${t("可执行文件路径（可选）", "Executable path (optional)")}</span><input class="agent-runtime-command" type="text" value="${esc(runtime.command)}" placeholder="/usr/local/bin/..." /></label>
+      <label class="agent-runtime-field"><span class="agent-runtime-field-label">${t("默认模型（可选）", "Default model (optional)")}</span><input class="agent-runtime-model" type="text" value="${esc(runtime.model)}" placeholder="${esc(t("留空使用 CLI 默认", "Leave blank for default"))}" /></label>
+    </div>
+    <textarea class="agent-runtime-env" rows="2" placeholder="HTTP_PROXY=http://127.0.0.1:7890&#10;HTTPS_PROXY=http://127.0.0.1:7890">${esc(Object.entries(runtime.env ?? {}).map(([k, v]) => `${k}=${v}`).join("\n"))}</textarea>
+  </div>`;
+}
+
+registerAgentPickerRefresher(() => {
+  const bar = document.getElementById("settings-detected-clis");
+  if (bar) bar.innerHTML = renderDetectedClisBar();
+});
+
 export function renderCenterGlobalSettings(): string {
   const saved = state.settings;
   if (!saved) return `<div class="empty-state">${t("加载中...")}</div>`;
@@ -201,7 +254,7 @@ export function renderCenterGlobalSettings(): string {
   const dirty = isSettingsDirty(state.settingsDraft);
 
   return `
-    <div class="sheet-backdrop settings-backdrop">
+    <div class="sheet-backdrop settings-backdrop" id="settings-backdrop">
     <div id="settings-form-root" class="sheet settings-sheet settings-page settings-modal-page" role="dialog" aria-modal="true" aria-labelledby="settings-dialog-title">
       <aside class="settings-sidebar" aria-label="${esc(t("设置分类", "Settings categories"))}">
         <div class="settings-sidebar-title" id="settings-dialog-title">${t("设置", "Settings")}</div>
@@ -218,24 +271,17 @@ export function renderCenterGlobalSettings(): string {
       </div>
       <p class="settings-intro">${t("在这里管理桌面提醒、网络与历史记录。模型和运行环境在各 Bot 中设置。", "Manage desktop alerts, networking, history retention, and delivery channels. Models and execution environments are configured per Bot.")}</p>
 
-      <section class="settings-group">
+      <section class="settings-group" data-settings-group="runtime">
         <h3 class="settings-group-title">${t("Agent CLI 与共享环境", "Agent CLI & shared environment")}</h3>
+        <div id="settings-detected-clis" class="settings-detected-clis">${renderDetectedClisBar()}</div>
         <p class="pref-hint">${t("这里的环境变量会同时传给后台 Agent 和 AI 追问终端，Bot 自己的环境变量优先。每行一个 KEY=VALUE。", "These variables are shared by background Agents and follow-up terminals. Bot-level values take precedence. One KEY=VALUE per line.")}</p>
         <button type="button" class="btn btn-ghost" id="btn-add-agent-runtime">${icon("plus", 13)}<span>${t("新增共享环境", "Add shared environment")}</span></button>
         <div class="agent-runtime-list">
-          ${(s.agent_runtimes ?? []).map((runtime) => `<div class="agent-runtime-row" data-agent-runtime-row data-agent-runtime-id="${esc(runtime.id)}">
-            <div class="agent-runtime-grid">
-              <input class="agent-runtime-name" type="text" value="${esc(runtime.name)}" placeholder="${esc(t("环境名称", "Environment name"))}" />
-              <input class="agent-runtime-cli" type="text" value="${esc(runtime.cli_id)}" placeholder="CLI ID" />
-              <input class="agent-runtime-command" type="text" value="${esc(runtime.command)}" placeholder="${esc(t("可执行文件路径（可选）", "Executable path (optional)"))}" />
-              <input class="agent-runtime-model" type="text" value="${esc(runtime.model)}" placeholder="${esc(t("默认模型（可选）", "Default model (optional)"))}" />
-            </div>
-            <textarea class="agent-runtime-env" rows="3" placeholder="HTTP_PROXY=http://127.0.0.1:7890\nHTTPS_PROXY=http://127.0.0.1:7890">${esc(Object.entries(runtime.env ?? {}).map(([k, v]) => `${k}=${v}`).join("\n"))}</textarea>
-          </div>`).join("") || `<div class="pref-hint">${t("还没有共享运行环境，请在 Bot 的本机模型配置中选择 CLI 后再添加。", "No shared runtime yet. Add one after choosing a CLI in a Bot.")}</div>`}
+          ${(s.agent_runtimes ?? []).map((runtime) => renderAgentRuntimeRow(runtime)).join("") || `<div class="pref-hint">${t("还没有共享运行环境，点击上方已探测 CLI 或「新增共享环境」快速添加。", "No shared runtime yet. Click a detected CLI above or add one manually.")}</div>`}
         </div>
       </section>
 
-      <section class="settings-group settings-group-general">
+      <section class="settings-group settings-group-general" data-settings-group="general">
         <h3 class="settings-group-title">${t("通用", "General")}</h3>
         <div class="pref-row">
           <span>${t("界面语言", "Language")}</span>
@@ -257,7 +303,7 @@ export function renderCenterGlobalSettings(): string {
         </div>
       </section>
 
-      <section class="settings-group">
+      <section class="settings-group" data-settings-group="data">
         <h3 class="settings-group-title">${t("运行与通知", "Execution & Notifications")}</h3>
         ${noticeSetting(noticeVal)}
         <div class="field">
@@ -290,7 +336,7 @@ export function renderCenterGlobalSettings(): string {
         </div>
       </section>
 
-      <section class="settings-group">
+      <section class="settings-group" data-settings-group="network">
         <h3 class="settings-group-title">${t("网络", "Network")}</h3>
         <div class="field">
           <label for="glob-proxy">${t("HTTPS 出口代理（例如 http://127.0.0.1:7890）", "HTTPS egress proxy (e.g. http://127.0.0.1:7890)")}</label>
@@ -316,7 +362,7 @@ export function renderCenterGlobalSettings(): string {
         </div>
       </section>
 
-      <section class="settings-group">
+      <section class="settings-group" data-settings-group="delivery">
         <h3 class="settings-group-title">${t("投递", "Delivery")}</h3>
         ${renderGlobalDeliverySection(s.delivery_targets ?? [])}
       </section>
@@ -355,26 +401,47 @@ export function bindViewsEvents(): void {
     settingsRoot.addEventListener("change", syncSettingsBar);
   }
 
-  document.getElementById("btn-close-settings")?.addEventListener("click", () => {
+  const closeSettingsModal = () => {
     captureSettingsDraftFromDom();
-    state.center = { kind: "inbox" };
+    closeSettings();
     requestRender();
-  });
-  document.getElementById("btn-add-agent-runtime")?.addEventListener("click", () => {
+  };
+  bindBackdropDismiss(document.getElementById("settings-backdrop"), closeSettingsModal);
+  document.getElementById("btn-close-settings")?.addEventListener("click", closeSettingsModal);
+
+  const appendRuntimeRow = (preset?: { name: string; cli_id: string; command: string }) => {
     const list = document.querySelector<HTMLElement>(".agent-runtime-list");
     if (!list) return;
     list.querySelector(".pref-hint")?.remove();
     const id = `runtime_${Math.random().toString(36).slice(2, 10)}`;
-    list.insertAdjacentHTML("beforeend", `<div class="agent-runtime-row" data-agent-runtime-row data-agent-runtime-id="${id}">
-      <div class="agent-runtime-grid">
-        <input class="agent-runtime-name" type="text" placeholder="${t("环境名称", "Environment name")}" />
-        <input class="agent-runtime-cli" type="text" placeholder="CLI ID" />
-        <input class="agent-runtime-command" type="text" placeholder="${t("可执行文件路径（可选）", "Executable path (optional)")}" />
-        <input class="agent-runtime-model" type="text" placeholder="${t("默认模型（可选）", "Default model (optional)")}" />
-      </div>
-      <textarea class="agent-runtime-env" rows="3" placeholder="HTTP_PROXY=http://127.0.0.1:7890\nHTTPS_PROXY=http://127.0.0.1:7890"></textarea>
-    </div>`);
+    list.insertAdjacentHTML("beforeend", renderAgentRuntimeRow({
+      id,
+      name: preset?.name ?? "",
+      cli_id: preset?.cli_id ?? "",
+      command: preset?.command ?? "",
+      model: "",
+      env: {},
+    }));
+    syncSettingsBar();
     list.lastElementChild?.querySelector<HTMLInputElement>(".agent-runtime-name")?.focus();
+  };
+
+  document.getElementById("btn-add-agent-runtime")?.addEventListener("click", () => appendRuntimeRow());
+  document.getElementById("settings-detected-clis")?.addEventListener("click", (ev) => {
+    const target = ev.target as HTMLElement;
+    if (target.closest("[data-rescan-settings-clis]")) {
+      void refreshAgentClis();
+      return;
+    }
+    const chip = target.closest<HTMLElement>("[data-add-detected-cli]");
+    const cli = chip && state.agentClis?.find((c) => c.id === chip.dataset.addDetectedCli);
+    if (cli) appendRuntimeRow({ name: cli.name, cli_id: cli.id, command: cli.command });
+  });
+  document.querySelector(".agent-runtime-list")?.addEventListener("click", (ev) => {
+    const btn = (ev.target as HTMLElement).closest("[data-remove-runtime]");
+    if (!btn) return;
+    btn.closest("[data-agent-runtime-row]")?.remove();
+    syncSettingsBar();
   });
 
   document.getElementById("btn-language")?.addEventListener("click", () => {
@@ -435,16 +502,8 @@ export function bindViewsEvents(): void {
   document.querySelectorAll<HTMLButtonElement>("[data-settings-section]").forEach((button) => {
     button.addEventListener("click", () => {
       document.querySelectorAll("[data-settings-section]").forEach((item) => item.classList.toggle("active", item === button));
-      const sectionMap: Record<string, string> = {
-        general: "通用",
-        runtime: "Agent CLI 与共享环境",
-        network: "网络",
-        delivery: "投递",
-        data: "运行与通知",
-      };
-      const title = sectionMap[button.dataset.settingsSection ?? ""];
-      const target = Array.from(document.querySelectorAll<HTMLElement>("#settings-form-root .settings-group"))
-        .find((section) => section.querySelector(".settings-group-title")?.textContent?.includes(title ?? ""));
+      const key = button.dataset.settingsSection ?? "";
+      const target = document.querySelector<HTMLElement>(`#settings-form-root [data-settings-group="${key}"]`);
       target?.scrollIntoView({ behavior: "smooth", block: "start" });
     });
   });

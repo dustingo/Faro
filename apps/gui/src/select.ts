@@ -13,13 +13,15 @@
  * 用法：`enhanceSelectsIn(container)`，幂等。
  */
 
+import { prefersReducedMotion } from "./modal-motion";
+
 const ENHANCED = "faroSelect";
 
 /** 屏幕上同时只允许一个下拉展开。 */
-let openMenu: (() => void) | null = null;
+let openMenu: ((instant?: boolean) => void) | null = null;
 
 export function closeAnySelect(): void {
-  openMenu?.();
+  openMenu?.(true);
   openMenu = null;
 }
 
@@ -129,9 +131,9 @@ export function enhanceSelect(select: HTMLSelectElement): void {
     if (ev.target !== menu) close(false);
   };
 
-  function close(restoreFocus: boolean): void {
+  function close(restoreFocus: boolean, instant = false): void {
     if (!menu) return;
-    menu.remove();
+    const closingMenu = menu;
     menu = null;
     activeIndex = -1;
     wrap.classList.remove("open");
@@ -142,11 +144,17 @@ export function enhanceSelect(select: HTMLSelectElement): void {
     window.removeEventListener("scroll", onViewportChange, true);
     if (openMenu === closeAll) openMenu = null;
     if (restoreFocus) trigger.focus();
+    if (instant || prefersReducedMotion()) {
+      closingMenu.remove();
+    } else {
+      closingMenu.classList.add("is-closing");
+      window.setTimeout(() => closingMenu.remove(), 125);
+    }
   }
 
   /** 无参包装，供 closeAnySelect 调用。 */
-  function closeAll(): void {
-    close(false);
+  function closeAll(instant = false): void {
+    close(false, instant);
   }
 
   function chooseActive(): void {

@@ -247,6 +247,14 @@ export function syncRunningBots(runningIds: readonly string[], now = Date.now())
   state.runningBots = next;
 }
 
+let lastNonSettingsCenter: Exclude<CenterMode, { kind: "settings" }> = { kind: "studio" };
+export function rememberNonSettingsCenter(center: CenterMode): void {
+  if (center.kind !== "settings") lastNonSettingsCenter = center;
+}
+export function closeSettings(): void {
+  state.center = lastNonSettingsCenter;
+}
+
 let renderHook: (() => void) | null = null;
 export function registerRender(fn: () => void): void {
   renderHook = fn;
@@ -256,9 +264,14 @@ export function requestRender(): void {
 }
 
 let toastTimer: number | undefined;
+let toastLeaveTimer: number | undefined;
 /** Update toast overlay directly on document.body without wiping `#app` DOM or resetting CSS animations. */
 export function notify(msg: string): void {
   state.toast = msg;
+  if (toastLeaveTimer) {
+    window.clearTimeout(toastLeaveTimer);
+    toastLeaveTimer = undefined;
+  }
   let el = document.getElementById("faro-toast");
   if (!el) {
     el = document.createElement("div");
@@ -267,11 +280,22 @@ export function notify(msg: string): void {
     el.setAttribute("role", "status");
     document.body.appendChild(el);
   }
+  el.classList.remove("is-leaving");
   el.textContent = msg;
   if (toastTimer) window.clearTimeout(toastTimer);
   toastTimer = window.setTimeout(() => {
     state.toast = null;
-    document.getElementById("faro-toast")?.remove();
+    const node = document.getElementById("faro-toast");
+    if (!node) return;
+    if (matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      node.remove();
+      return;
+    }
+    node.classList.add("is-leaving");
+    toastLeaveTimer = window.setTimeout(() => {
+      document.getElementById("faro-toast")?.remove();
+      toastLeaveTimer = undefined;
+    }, 160);
   }, 3200);
 }
 

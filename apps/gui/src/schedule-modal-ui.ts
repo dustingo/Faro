@@ -2,6 +2,7 @@ import { api } from "./api";
 import { esc } from "./bot-fields";
 import { t } from "./i18n";
 import { botTypeLabel, icon, renderBotAvatar } from "./icons";
+import { bindBackdropDismiss } from "./modal-motion";
 import {
   notify,
   pad2,
@@ -32,7 +33,7 @@ export function renderScheduleModal(): string {
   const intervalDisplay = intervalIsHours ? intervalValue / 60 : intervalValue;
 
   return `
-    <div class="sheet-backdrop">
+    <div class="sheet-backdrop" id="sched-modal-backdrop">
       <div class="sheet sched-sheet" role="dialog" aria-modal="true" aria-labelledby="sched-modal-title">
         <div class="sheet-header">
           <h2 class="sheet-title" id="sched-modal-title">${d.forBot ? t("运行时间") : d.id ? t("编辑定时计划") : t("新建定时计划")}</h2>
@@ -198,6 +199,7 @@ export function bindScheduleEvents(): void {
     state.scheduleModal = null;
     requestRender();
   };
+  bindBackdropDismiss(document.getElementById("sched-modal-backdrop"), closeSchedModal);
   document.getElementById("btn-cancel-sched-modal")?.addEventListener("click", closeSchedModal);
   document.getElementById("btn-cancel-sched-modal-2")?.addEventListener("click", closeSchedModal);
   document.getElementById("btn-sched-open-all")?.addEventListener("click", () => {

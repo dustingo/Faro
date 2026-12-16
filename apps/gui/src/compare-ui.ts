@@ -3,6 +3,7 @@ import { ensureAgentClisLoaded } from "./actions";
 import { esc } from "./bot-fields";
 import { contentOf, lineDiff } from "./comparison";
 import { t } from "./i18n";
+import { markDialogReady, prepareSmoothDialog } from "./modal-motion";
 import { runStatusLabel, state } from "./state";
 import { renderMarkdown } from "./markdown";
 
@@ -80,12 +81,13 @@ export function openCompare(id: number, baselineId?: number): void {
 
   const dlg = document.createElement("dialog");
   dlg.className = "compare";
+  const close = prepareSmoothDialog(dlg);
   dlg.innerHTML = `<div class="sheet-header"><h2 class="sheet-title">${t("对比", "Compare")} · ${esc(state.bots.find((b) => b.id === current.bot_id)?.name ?? "")}</h2>
     <button class="btn btn-ghost">${t("关闭")}</button></div><div class="sheet-body">
     <div class="range">${select(defaultLeft, t("基准记录", "Baseline run"))}${select(defaultRight, t("对比记录", "Compared run"))}</div>
     <section></section></div>`;
   document.body.append(dlg);
-  dlg.querySelector("button")!.onclick = () => dlg.close();
+  dlg.querySelector("button")!.onclick = close;
   dlg.onclose = () => dlg.remove();
   const [left, right] = dlg.querySelectorAll("select");
   const area = dlg.querySelector("section")!;
@@ -259,5 +261,6 @@ export function openCompare(id: number, baselineId?: number): void {
   ensureAgentClisLoaded();
   left.onchange = right.onchange = draw;
   dlg.showModal();
+  markDialogReady(dlg);
   void draw();
 }
