@@ -415,6 +415,7 @@ export interface RouteSpec {
   min_severity: Severity;
   channels: string[];
   dedupe: string;
+  mode?: "alerts" | "always";
   throttle_per_hour: number;
 }
 
@@ -479,7 +480,7 @@ export function emptySpec(): BotSpec {
       predicates: [],
       on_source_error: "unknown",
     },
-    routes: [{ min_severity: "high", channels: ["file"], dedupe: "fingerprint", throttle_per_hour: 0 }],
+    routes: [{ min_severity: "high", channels: ["file"], dedupe: "fingerprint", mode: "alerts", throttle_per_hour: 0 }],
   };
 }
 
@@ -491,7 +492,13 @@ export function specOf(bot: BotRecord): BotSpec {
   return {
     sources: Array.isArray(raw.sources) ? raw.sources : [],
     judge: { ...base.judge, ...(raw.judge ?? {}) },
-    routes: Array.isArray(raw.routes) && raw.routes.length ? raw.routes : base.routes,
+    routes: Array.isArray(raw.routes) && raw.routes.length
+      ? raw.routes.map((r) => ({
+          ...base.routes[0],
+          ...r,
+          mode: r.mode === "always" ? ("always" as const) : ("alerts" as const),
+        }))
+      : base.routes,
   };
 }
 

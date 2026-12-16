@@ -420,6 +420,7 @@ export function bindInspectorEvents(bot: BotRecord): void {
     button.addEventListener("click", () => editDraftSpec(() => {}, () => { state.editDraft!.avatar = button.dataset.editAvatar!; }));
   });
   document.getElementById("edit-chain-enabled")?.addEventListener("change", () => editDraftSpec(() => {}));
+  document.getElementById("route-mode")?.addEventListener("change", () => editDraftSpec(() => {}));
   document.getElementById("btn-clear-bot-memory")?.addEventListener("click", async () => {
     await api.clearBotMemory(bot.id);
     state.botMemoryCache[bot.id] = null;

@@ -130,6 +130,90 @@ fn truncate_chars(raw: &str, max_chars: usize) -> (String, bool) {
     (out, true)
 }
 
+fn clip_snippet(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    match trimmed.char_indices().nth(max_chars) {
+        Some((idx, _)) => format!("{}…", trimmed[..idx].trim_end()),
+        None => trimmed.to_string(),
+    }
+}
+
+struct LiveStreamEmitter<'a> {
+    progress: Option<&'a crate::pipeline::ProgressCallback>,
+    bot_id: &'a str,
+    is_stderr: bool,
+    secrets: &'a [&'a str],
+    last_emit: Option<Instant>,
+    pending: Option<String>,
+}
+
+impl<'a> LiveStreamEmitter<'a> {
+    const MIN_EMIT_INTERVAL: Duration = Duration::from_millis(80);
+    const MAX_LINE_CHARS: usize = 240;
+
+    fn new(
+        progress: Option<&'a crate::pipeline::ProgressCallback>,
+        bot_id: &'a str,
+        is_stderr: bool,
+        secrets: &'a [&'a str],
+    ) -> Self {
+        Self {
+            progress,
+            bot_id,
+            is_stderr,
+            secrets,
+            last_emit: None,
+            pending: None,
+        }
+    }
+
+    fn emit_raw(&mut self, snippet: String) {
+        let Some(cb) = self.progress else {
+            return;
+        };
+        let clean = crate::privacy::output(&snippet, self.secrets.iter().copied());
+        let clean_trimmed = clean.trim();
+        if clean_trimmed.is_empty() {
+            return;
+        }
+        cb.emit(crate::pipeline::RunProgressEvent {
+            bot_id: self.bot_id.to_string(),
+            phase: "output".to_string(),
+            message: clean_trimmed.to_string(),
+            detail: self.is_stderr.then(|| "stderr".to_string()),
+            ts: crate::config::beijing_now().format("%H:%M:%S").to_string(),
+        });
+        self.last_emit = Some(Instant::now());
+        self.pending = None;
+    }
+
+    fn push_line(&mut self, raw_line: &[u8]) {
+        if self.progress.is_none() {
+            return;
+        }
+        let lossy = String::from_utf8_lossy(raw_line);
+        let trimmed = lossy.trim();
+        if trimmed.is_empty() || trimmed.starts_with("FARO_METRIC ") {
+            return;
+        }
+        let snippet = clip_snippet(trimmed, Self::MAX_LINE_CHARS);
+        let due = self
+            .last_emit
+            .is_none_or(|t| t.elapsed() >= Self::MIN_EMIT_INTERVAL);
+        if due {
+            self.emit_raw(snippet);
+        } else {
+            self.pending = Some(snippet);
+        }
+    }
+
+    fn flush(&mut self) {
+        if let Some(snippet) = self.pending.take() {
+            self.emit_raw(snippet);
+        }
+    }
+}
+
 // Drain both pipes concurrently, keeping at most four UTF-8 bytes per
 // requested character plus bounded scratch space for a metric line.
 #[derive(Default)]
@@ -144,29 +228,44 @@ impl Capture {
         mut pipe: impl tokio::io::AsyncRead + Unpin,
         cap: usize,
         metrics: bool,
+        mut live: Option<LiveStreamEmitter<'_>>,
     ) -> std::io::Result<()> {
         use tokio::io::AsyncReadExt;
         let mut buf = [0; 8192];
         let mut line = Vec::new();
+        let track_lines = metrics || live.as_ref().is_some_and(|l| l.progress.is_some());
         loop {
             let n = pipe.read(&mut buf).await?;
             let take = (4 * cap).saturating_sub(self.data.len()).min(n);
             self.data.extend_from_slice(&buf[..take]);
             self.overflow |= take < n;
-            if metrics {
+            if track_lines {
                 for segment in buf[..n].split_inclusive(|&b| b == b'\n') {
                     if line.len() <= 65536 {
                         line.extend_from_slice(segment);
                     }
                     if segment.ends_with(b"\n") {
-                        self.add_metrics(&line);
+                        if metrics {
+                            self.add_metrics(&line);
+                        }
+                        if let Some(emitter) = live.as_mut() {
+                            emitter.push_line(&line);
+                        }
                         line.clear();
                     }
                 }
             }
             if n == 0 {
                 if !line.is_empty() {
-                    self.add_metrics(&line)
+                    if metrics {
+                        self.add_metrics(&line);
+                    }
+                    if let Some(emitter) = live.as_mut() {
+                        emitter.push_line(&line);
+                    }
+                }
+                if let Some(emitter) = live.as_mut() {
+                    emitter.flush();
                 }
                 break;
             }
@@ -196,6 +295,33 @@ pub async fn invoke_tool(
     timeout_override: Option<u64>,
     accept_nonzero: bool,
     max_output_chars: usize,
+) -> ToolInvocation {
+    invoke_tool_with_progress(
+        tool,
+        extra_args,
+        run_dir,
+        timeout_override,
+        accept_nonzero,
+        max_output_chars,
+        None,
+        None,
+        &[],
+    )
+    .await
+}
+
+/// Run one Tool while streaming throttled, redacted stdout/stderr lines to `progress`.
+#[allow(clippy::too_many_arguments)]
+pub async fn invoke_tool_with_progress(
+    tool: &ToolRecord,
+    extra_args: &[String],
+    run_dir: &Path,
+    timeout_override: Option<u64>,
+    accept_nonzero: bool,
+    max_output_chars: usize,
+    progress: Option<&crate::pipeline::ProgressCallback>,
+    bot_id: Option<&str>,
+    extra_secrets: &[&str],
 ) -> ToolInvocation {
     let started = Instant::now();
 
@@ -259,11 +385,21 @@ pub async fn invoke_tool(
     let mut err = Capture::default();
     let stdout_pipe = child.stdout.take().expect("piped stdout");
     let stderr_pipe = child.stderr.take().expect("piped stderr");
+    let mut combined_secrets: Vec<&str> = tool
+        .env
+        .iter()
+        .filter(|(k, _)| crate::privacy::sensitive(k))
+        .map(|(_, v)| v.as_str())
+        .collect();
+    combined_secrets.extend_from_slice(extra_secrets);
+    let stream_bot_id = bot_id.unwrap_or("");
+    let out_live = progress.map(|_| LiveStreamEmitter::new(progress, stream_bot_id, false, &combined_secrets));
+    let err_live = progress.map(|_| LiveStreamEmitter::new(progress, stream_bot_id, true, &combined_secrets));
     let wait = async {
         let (status, _, _) = tokio::try_join!(
             child.wait(),
-            out.drain(stdout_pipe, cap, true),
-            err.drain(stderr_pipe, cap, false)
+            out.drain(stdout_pipe, cap, true, out_live),
+            err.drain(stderr_pipe, cap, false, err_live)
         )?;
         Ok::<_, std::io::Error>(status)
     };
@@ -402,4 +538,64 @@ pub fn render_invocation_md(inv: &ToolInvocation) -> String {
         out.push_str("_输出已截断_\n\n");
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn invoke_tool_with_progress_streams_throttled_redacted_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let events = Arc::new(Mutex::new(Vec::<(String, String, Option<String>)>::new()));
+        let events_cb = events.clone();
+        let cb = crate::pipeline::ProgressCallback::new(move |ev| {
+            events_cb
+                .lock()
+                .unwrap()
+                .push((ev.phase, ev.message, ev.detail));
+        });
+
+        let tool = ToolRecord {
+            id: "stream_test".to_string(),
+            name: "stream_test".to_string(),
+            kind: "cli".to_string(),
+            command: "/bin/sh".to_string(),
+            env: vec![("API_TOKEN".to_string(), "super-secret-token-123".to_string())],
+            enabled: true,
+            allow_exec: true,
+            ..ToolRecord::default()
+        };
+        let args = vec![
+            "-c".to_string(),
+            "i=1; while [ $i -le 200 ]; do echo \"line $i super-secret-token-123\"; i=$((i+1)); done; echo \"err line\" >&2".to_string(),
+        ];
+
+        let inv = invoke_tool_with_progress(
+            &tool,
+            &args,
+            dir.path(),
+            Some(10),
+            false,
+            20_000,
+            Some(&cb),
+            Some("bot_stream"),
+            &["extra-secret-xyz"],
+        )
+        .await;
+
+        assert_eq!(inv.status, "ok");
+        let captured = events.lock().unwrap();
+        assert!(!captured.is_empty());
+        assert!(captured.len() < 50, "expected throttling, got {} events", captured.len());
+        assert!(captured.iter().any(|(phase, _, _)| phase == "output"));
+        assert!(captured
+            .iter()
+            .all(|(_, msg, _)| !msg.contains("super-secret-token-123")));
+        assert!(captured
+            .iter()
+            .any(|(_, msg, detail)| detail.as_deref() == Some("stderr") && msg == "err line"));
+    }
 }

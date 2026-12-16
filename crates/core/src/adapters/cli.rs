@@ -10,7 +10,7 @@ use serde_json::json;
 use super::{Adapter, AdapterCtx, BoxFuture};
 use crate::models::{CliTaskParams, RawObservation, SourceSpec, ToolRecord};
 use crate::pipeline::emit_progress;
-use crate::tools::{invoke_tool, ToolInvocation};
+use crate::tools::{invoke_tool_with_progress, ToolInvocation};
 
 fn output_preview(inv: &ToolInvocation) -> Option<String> {
     let raw = if !inv.stdout.trim().is_empty() {
@@ -76,35 +76,42 @@ impl Adapter for CliAdapter {
                     allow_exec: true,
                     ..ToolRecord::default()
                 };
+                let script_label = derive_script_label(command, &args);
                 emit_progress(
                     &ctx.progress,
                     ctx.bot_id,
                     "tool",
-                    format!("执行脚本 {command}"),
+                    match &script_label {
+                        Some(label) => format!("执行脚本 {label}"),
+                        None => "执行 Shell 脚本".to_string(),
+                    },
                     None,
                 );
-                let mut invocation = invoke_tool(
+                let secret_refs: Vec<&str> = resolved_env
+                    .secret_values
+                    .iter()
+                    .map(String::as_str)
+                    .collect();
+                let mut invocation = invoke_tool_with_progress(
                     &tool,
                     &args,
                     ctx.run_dir,
                     (ctx.execution.timeout > 0).then_some(ctx.execution.timeout),
                     false,
                     cp.max_output_chars,
+                    ctx.progress.as_ref(),
+                    Some(ctx.bot_id),
+                    &secret_refs,
                 )
                 .await;
-                if !resolved_env.secret_values.is_empty() {
-                    let secrets: Vec<&str> = resolved_env
-                        .secret_values
-                        .iter()
-                        .map(String::as_str)
-                        .collect();
+                if !secret_refs.is_empty() {
                     invocation.stdout =
-                        crate::privacy::output(&invocation.stdout, secrets.iter().copied());
+                        crate::privacy::output(&invocation.stdout, secret_refs.iter().copied());
                     invocation.stderr =
-                        crate::privacy::output(&invocation.stderr, secrets.iter().copied());
+                        crate::privacy::output(&invocation.stderr, secret_refs.iter().copied());
                     if let Some(err) = invocation.error.as_deref() {
                         invocation.error =
-                            Some(crate::privacy::output(err, secrets.iter().copied()));
+                            Some(crate::privacy::output(err, secret_refs.iter().copied()));
                     }
                 }
                 emit_progress(
@@ -117,7 +124,7 @@ impl Adapter for CliAdapter {
                     ),
                     output_preview(&invocation),
                 );
-                return Ok(vec![cli_observation(invocation, 0)]);
+                return Ok(vec![cli_observation(invocation, 0, script_label)]);
             }
             let mut out = Vec::new();
 
@@ -167,13 +174,16 @@ impl Adapter for CliAdapter {
                     format!("执行第 {} 步：{}", idx + 1, tool.name),
                     None,
                 );
-                let inv = invoke_tool(
+                let inv = invoke_tool_with_progress(
                     &tool,
                     &step.args,
                     ctx.run_dir,
                     step.timeout_seconds,
                     step.accept_nonzero,
                     cp.max_output_chars,
+                    ctx.progress.as_ref(),
+                    Some(ctx.bot_id),
+                    &[],
                 )
                 .await;
                 emit_progress(
@@ -191,7 +201,7 @@ impl Adapter for CliAdapter {
                 );
 
                 let failed = !inv.ok();
-                out.push(cli_observation(inv, idx));
+                out.push(cli_observation(inv, idx, None));
                 if failed && cp.stop_on_failure {
                     break;
                 }
@@ -218,6 +228,7 @@ const RESERVED_METRIC_KEYS: &[&str] = &[
     "error",
     "failed",
     "custom_metrics",
+    "script_label",
 ];
 
 fn valid_metric_key(key: &str) -> bool {
@@ -260,7 +271,51 @@ pub fn parse_faro_metrics(stdout: &str) -> Vec<(String, f64)> {
     map.into_iter().collect()
 }
 
-fn cli_observation(inv: ToolInvocation, step: usize) -> RawObservation {
+fn path_basename(raw: &str) -> Option<String> {
+    std::path::Path::new(raw.trim())
+        .file_name()
+        .map(|s| s.to_string_lossy().trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn derive_script_label(command: &str, args: &[String]) -> Option<String> {
+    let base = path_basename(command)?;
+    let lower = base.to_ascii_lowercase();
+    if matches!(lower.as_str(), "sh" | "bash" | "zsh" | "dash" | "ksh") {
+        let first_flag = args.first().map(|a| a.trim()).unwrap_or("");
+        if first_flag.starts_with('-') && first_flag.ends_with('c') {
+            return None;
+        }
+        return args
+            .iter()
+            .map(String::as_str)
+            .map(str::trim)
+            .find(|a| !a.is_empty() && !a.starts_with('-'))
+            .and_then(path_basename);
+    }
+    if matches!(
+        lower.as_str(),
+        "python" | "python3" | "node" | "ruby" | "perl"
+    ) {
+        if let Some(script_arg) = args
+            .iter()
+            .map(String::as_str)
+            .map(str::trim)
+            .find(|a| !a.is_empty() && !a.starts_with('-'))
+        {
+            if let Some(name) = path_basename(script_arg) {
+                return Some(name);
+            }
+        }
+    }
+    Some(base)
+}
+
+fn cli_observation(
+    inv: ToolInvocation,
+    step: usize,
+    script_label: Option<String>,
+) -> RawObservation {
     let failed = if inv.ok() { 0.0 } else { 1.0 };
     let custom = if inv.custom_metrics.is_empty() {
         parse_faro_metrics(&inv.stdout)
@@ -283,6 +338,9 @@ fn cli_observation(inv: ToolInvocation, step: usize) -> RawObservation {
         serde_json::Value::Object(m) => m,
         _ => unreachable!(),
     };
+    if let Some(label) = script_label {
+        payload.insert("script_label".to_string(), json!(label));
+    }
     if !custom.is_empty() {
         let keys: Vec<serde_json::Value> = custom
             .iter()

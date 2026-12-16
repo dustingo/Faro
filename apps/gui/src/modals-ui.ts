@@ -266,7 +266,12 @@ async function createBotFromDraft(): Promise<void> {
       const origText = Array.isArray(d.originalParams?.script_args)
         ? (d.originalParams.script_args as string[]).join("\n")
         : "";
-      source.params.script_args = parseArgumentsText(d.args, d.originalParams?.script_args, origText);
+      source.params.script_args = parseArgumentsText(
+        d.args,
+        d.originalParams?.script_args,
+        origText,
+        d.command.trim(),
+      );
     }
     d.pending=true;
     requestRender();
@@ -311,10 +316,12 @@ async function createBotFromDraft(): Promise<void> {
   if (d.mode === "ai") {
     config.agent_runtime = d.runtime;
     spec.sources[0].params = { instruction: d.instruction.trim() };
+    spec.routes[0].mode = "always";
+    spec.routes[0].dedupe = "none";
   } else if (d.mode === "script") {
     spec.sources[0].params = {
       script_command: d.command.trim(),
-      script_args: d.args ? d.args.split(/\r?\n/) : [],
+      script_args: parseArgumentsText(d.args, undefined, undefined, d.command.trim()),
     };
   }
 

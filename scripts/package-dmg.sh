@@ -80,12 +80,21 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-for cmd in /usr/bin/hdiutil /usr/libexec/PlistBuddy ditto lipo shasum; do
+USE_DISKUTIL_IMAGE=0
+if command -v diskutil >/dev/null 2>&1 && diskutil image create from --help >/dev/null 2>&1; then
+  USE_DISKUTIL_IMAGE=1
+fi
+
+for cmd in /usr/libexec/PlistBuddy ditto lipo shasum; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
     echo "ERROR: Required macOS tool '$cmd' not found." >&2
     exit 1
   fi
 done
+if [ "$USE_DISKUTIL_IMAGE" -eq 0 ] && [ ! -x /usr/bin/hdiutil ]; then
+  echo "ERROR: Required macOS tool '/usr/bin/hdiutil' not found." >&2
+  exit 1
+fi
 
 if [ "$RUN_BUILD" -eq 1 ]; then
   BUILD_ARGS=()
@@ -153,13 +162,21 @@ OUTPUT_DMG="$OUTPUT_DIR/$(basename "$OUTPUT_DMG")"
 rm -f "$OUTPUT_DMG"
 
 echo "==> Creating compressed DMG ($OUTPUT_DMG)..."
-/usr/bin/hdiutil create \
-  -volname "$VOLNAME" \
-  -srcfolder "$STAGING_DIR" \
-  -ov \
-  -format UDZO \
-  -imagekey zlib-level=9 \
-  "$OUTPUT_DMG"
+if [ "$USE_DISKUTIL_IMAGE" -eq 1 ]; then
+  diskutil image create from \
+    --format UDZO \
+    --volumeName "$VOLNAME" \
+    "$STAGING_DIR" \
+    "$OUTPUT_DMG"
+else
+  /usr/bin/hdiutil create \
+    -volname "$VOLNAME" \
+    -srcfolder "$STAGING_DIR" \
+    -ov \
+    -format UDZO \
+    -imagekey zlib-level=9 \
+    "$OUTPUT_DMG"
+fi
 
 if [ -n "${CODESIGN_IDENTITY:-}" ] && [ "${CODESIGN_IDENTITY}" != "-" ]; then
   echo "==> Signing DMG (identity: ${CODESIGN_IDENTITY})..."

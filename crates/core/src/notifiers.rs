@@ -1,10 +1,826 @@
 use crate::config::{beijing_now, format_beijing_sec, AppSettings};
 use crate::db::Database;
 use crate::http::HttpClient;
-use crate::models::DeliveryResult;
+use crate::models::{DeliveryResult, Finding, Severity};
 use serde_json::{json, Value};
 use std::path::Path;
-use tuitui_bot::{SendImTextOptions, ToTarget, TuituiBotClient};
+use tuitui_bot::{
+    SendImTextOptions, ToTarget, TuituiBotClient, TuituiInteractiveAction, TuituiInteractiveBody,
+    TuituiInteractiveBusiness, TuituiInteractiveBusinessData, TuituiInteractiveField,
+    TuituiInteractiveFooter, TuituiInteractiveHead, TuituiOutboundInteractiveMessage,
+};
+
+#[derive(Debug, Clone)]
+pub struct NotificationItem {
+    pub severity: Severity,
+    pub title: String,
+    pub subject: String,
+    pub summary: String,
+    pub url: Option<String>,
+    pub observed_at: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct NotificationMessage {
+    pub bot_id: String,
+    pub bot_name: String,
+    pub digest_date: String,
+    pub sent_at: String,
+    pub summary_line: String,
+    pub highest_severity: Severity,
+    pub items: Vec<NotificationItem>,
+    pub markdown: String,
+    pub is_normal_report: bool,
+}
+
+#[derive(Clone, Copy)]
+struct SeverityStyle {
+    emoji: &'static str,
+    label: &'static str,
+    feishu_template: &'static str,
+    tuitui_bgcolor: &'static str,
+    wecom_color: &'static str,
+}
+
+fn severity_style(severity: Severity) -> SeverityStyle {
+    match severity {
+        Severity::Critical => SeverityStyle {
+            emoji: "🔴",
+            label: "严重",
+            feishu_template: "red",
+            tuitui_bgcolor: "#D93025",
+            wecom_color: "warning",
+        },
+        Severity::High => SeverityStyle {
+            emoji: "🟠",
+            label: "高危",
+            feishu_template: "orange",
+            tuitui_bgcolor: "#E67700",
+            wecom_color: "warning",
+        },
+        Severity::Medium => SeverityStyle {
+            emoji: "🟡",
+            label: "中危",
+            feishu_template: "yellow",
+            tuitui_bgcolor: "#D97706",
+            wecom_color: "warning",
+        },
+        Severity::Low => SeverityStyle {
+            emoji: "🔵",
+            label: "低危",
+            feishu_template: "blue",
+            tuitui_bgcolor: "#2563EB",
+            wecom_color: "info",
+        },
+        Severity::Info => SeverityStyle {
+            emoji: "ℹ️",
+            label: "提示",
+            feishu_template: "wathet",
+            tuitui_bgcolor: "#3873FA",
+            wecom_color: "info",
+        },
+    }
+}
+
+fn normal_style() -> SeverityStyle {
+    SeverityStyle {
+        emoji: "✅",
+        label: "正常",
+        feishu_template: "green",
+        tuitui_bgcolor: "#16A34A",
+        wecom_color: "info",
+    }
+}
+
+fn message_style(msg: &NotificationMessage) -> SeverityStyle {
+    if msg.is_normal_report {
+        normal_style()
+    } else {
+        severity_style(msg.highest_severity)
+    }
+}
+
+fn item_style_for(msg: &NotificationMessage, item: &NotificationItem) -> SeverityStyle {
+    if msg.is_normal_report && item.severity == Severity::Info {
+        normal_style()
+    } else {
+        severity_style(item.severity)
+    }
+}
+
+pub(crate) fn severity_badge(severity: Severity) -> String {
+    let style = severity_style(severity);
+    format!("{} [{}]", style.emoji, style.label)
+}
+
+impl NotificationMessage {
+    pub fn from_findings(
+        bot_id: &str,
+        bot_name: &str,
+        digest_date: &str,
+        sent_at: &str,
+        findings: &[&Finding],
+    ) -> Self {
+        let highest_severity = findings
+            .iter()
+            .map(|f| f.severity)
+            .max()
+            .unwrap_or(Severity::Info);
+        let summary_line = build_findings_summary_line(findings);
+        let items = findings
+            .iter()
+            .map(|f| NotificationItem {
+                severity: f.severity,
+                title: f.title.clone(),
+                subject: f.subject.clone(),
+                summary: f.summary.clone(),
+                url: f.url.clone(),
+                observed_at: Some(f.last_seen_at.clone()),
+            })
+            .collect();
+        let mut msg = Self {
+            bot_id: bot_id.to_string(),
+            bot_name: bot_name.to_string(),
+            digest_date: digest_date.to_string(),
+            sent_at: sent_at.to_string(),
+            summary_line,
+            highest_severity,
+            items,
+            markdown: String::new(),
+            is_normal_report: false,
+        };
+        msg.markdown = render_canonical_markdown(&msg);
+        msg
+    }
+
+    pub fn from_run_report(
+        bot_id: &str,
+        bot_name: &str,
+        digest_date: &str,
+        sent_at: &str,
+        summary_line: &str,
+        items: Vec<NotificationItem>,
+    ) -> Self {
+        let mut msg = Self {
+            bot_id: bot_id.to_string(),
+            bot_name: bot_name.to_string(),
+            digest_date: digest_date.to_string(),
+            sent_at: sent_at.to_string(),
+            summary_line: summary_line.to_string(),
+            highest_severity: Severity::Info,
+            items,
+            markdown: String::new(),
+            is_normal_report: true,
+        };
+        msg.markdown = render_canonical_markdown(&msg);
+        msg
+    }
+
+    pub fn from_markdown(
+        bot_id: &str,
+        title: &str,
+        digest_date: &str,
+        summary_line: &str,
+        markdown: &str,
+        sent_at: &str,
+    ) -> Self {
+        Self {
+            bot_id: bot_id.to_string(),
+            bot_name: title.to_string(),
+            digest_date: digest_date.to_string(),
+            sent_at: sent_at.to_string(),
+            summary_line: summary_line.to_string(),
+            highest_severity: Severity::Info,
+            items: Vec::new(),
+            markdown: markdown.to_string(),
+            is_normal_report: false,
+        }
+    }
+}
+
+fn build_findings_summary_line(findings: &[&Finding]) -> String {
+    if findings.is_empty() {
+        return "暂无新发现".to_string();
+    }
+    let mut crit = 0usize;
+    let mut high = 0usize;
+    let mut med = 0usize;
+    let mut low = 0usize;
+    let mut info = 0usize;
+    for f in findings {
+        match f.severity {
+            Severity::Critical => crit += 1,
+            Severity::High => high += 1,
+            Severity::Medium => med += 1,
+            Severity::Low => low += 1,
+            Severity::Info => info += 1,
+        }
+    }
+    let mut parts = Vec::new();
+    if crit > 0 {
+        parts.push(format!("严重 {crit}"));
+    }
+    if high > 0 {
+        parts.push(format!("高危 {high}"));
+    }
+    if med > 0 {
+        parts.push(format!("中危 {med}"));
+    }
+    if low > 0 {
+        parts.push(format!("低危 {low}"));
+    }
+    if info > 0 {
+        parts.push(format!("提示 {info}"));
+    }
+    if parts.is_empty() {
+        format!("共 {} 条新发现", findings.len())
+    } else {
+        format!("共 {} 条新发现（{}）", findings.len(), parts.join(" · "))
+    }
+}
+
+fn is_http_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    trimmed.starts_with("http://") || trimmed.starts_with("https://")
+}
+
+fn short_time(sent_at: &str) -> String {
+    let trimmed = sent_at.trim();
+    let without_tz = trimmed
+        .split('+')
+        .next()
+        .unwrap_or(trimmed)
+        .trim_end_matches('Z');
+    without_tz.replace('T', " ")
+}
+
+fn truncate_chars(s: &str, max_chars: usize, suffix: &str) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let split_idx = s.char_indices().nth(max_chars).map(|(idx, _)| idx);
+    match split_idx {
+        Some(idx) => format!("{}{}", s[..idx].trim_end(), suffix),
+        None => s.to_string(),
+    }
+}
+
+fn truncate_bytes(s: &str, max_bytes: usize, suffix: &str) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    if max_bytes <= suffix.len() {
+        let mut end = max_bytes;
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        return s[..end].to_string();
+    }
+    let budget = max_bytes - suffix.len();
+    let mut end = budget.min(s.len());
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{}", s[..end].trim_end(), suffix)
+}
+
+fn show_subject(item: &NotificationItem) -> bool {
+    let subj = item.subject.trim();
+    if subj.is_empty()
+        || subj == item.title.trim()
+        || subj == "agent_report"
+        || subj == "cli"
+        || subj.starts_with("cli#")
+        || subj.starts_with("step_")
+    {
+        return false;
+    }
+    if let Some(url) = item.url.as_deref() {
+        if subj == url.trim() {
+            return false;
+        }
+    }
+    true
+}
+
+fn plain_text_from_markdown(s: &str) -> String {
+    let mut out_lines = Vec::new();
+    let mut blank_run = 0usize;
+    for raw in s.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            blank_run += 1;
+            if blank_run <= 1 && !out_lines.is_empty() {
+                out_lines.push(String::new());
+            }
+            continue;
+        }
+        blank_run = 0;
+        if trimmed.starts_with("```") {
+            continue;
+        }
+        let line = trimmed.trim_start_matches('#').trim_start();
+        let line = line.strip_prefix("> ").unwrap_or(line);
+        let line = simplify_markdown_links(line)
+            .replace("**", "")
+            .replace("__", "")
+            .replace('`', "");
+        out_lines.push(line.trim().to_string());
+    }
+    while out_lines.last().is_some_and(String::is_empty) {
+        out_lines.pop();
+    }
+    out_lines.join("\n")
+}
+
+fn simplify_markdown_links(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(start) = rest.find('[') {
+        out.push_str(&rest[..start]);
+        let after_open = &rest[start + 1..];
+        if let Some(mid) = after_open.find("](") {
+            let label = &after_open[..mid];
+            let after_mid = &after_open[mid + 2..];
+            if let Some(end) = after_mid.find(')') {
+                let url = after_mid[..end].trim();
+                if label.is_empty() {
+                    out.push_str(url);
+                } else if url.is_empty() {
+                    out.push_str(label);
+                } else {
+                    out.push_str(label);
+                    out.push_str(" (");
+                    out.push_str(url);
+                    out.push(')');
+                }
+                rest = &after_mid[end + 1..];
+                continue;
+            }
+        }
+        out.push('[');
+        rest = after_open;
+    }
+    out.push_str(rest);
+    out
+}
+
+pub fn render_canonical_markdown(msg: &NotificationMessage) -> String {
+    let style = message_style(msg);
+    let time_str = short_time(&msg.sent_at);
+    let mut md = format!(
+        "# {} {}\n\n> **日期**：{} ｜ **时间**：{} ｜ **概览**：{}\n\n---\n\n",
+        style.emoji, msg.bot_name, msg.digest_date, time_str, msg.summary_line
+    );
+    for (idx, item) in msg.items.iter().enumerate() {
+        let item_style = item_style_for(msg, item);
+        md.push_str(&format!(
+            "### {}. {} [{}] {}\n\n",
+            idx + 1,
+            item_style.emoji,
+            item_style.label,
+            item.title
+        ));
+        if show_subject(item) {
+            md.push_str(&format!("- **对象**：`{}`\n", item.subject.trim()));
+        }
+        let summary = item.summary.trim();
+        if !summary.is_empty() {
+            if summary.contains('\n') {
+                md.push_str(&format!("\n{summary}\n\n"));
+            } else {
+                md.push_str(&format!("- **详情**：{summary}\n"));
+            }
+        }
+        if let Some(url) = item.url.as_deref().map(str::trim).filter(|u| is_http_url(u)) {
+            md.push_str(&format!("- **链接**：[查看原文]({url})\n"));
+        }
+        md.push('\n');
+    }
+    md.push_str(&format!("---\n*由 Faro 自动推送 · {time_str}*\n"));
+    md
+}
+
+pub fn build_feishu_payload(msg: &NotificationMessage) -> Value {
+    let style = message_style(msg);
+    let time_str = short_time(&msg.sent_at);
+    let header_title = truncate_chars(&format!("{} {}", style.emoji, msg.bot_name), 60, "…");
+    let header_subtitle =
+        truncate_chars(&format!("{} ｜ {}", msg.digest_date, msg.summary_line), 80, "…");
+
+    let mut elements: Vec<Value> = Vec::new();
+
+    if msg.items.is_empty() {
+        elements.push(json!({
+            "tag": "markdown",
+            "content": truncate_chars(
+                msg.markdown.trim(),
+                6000,
+                "\n\n……内容较长已截断，完整内容请查看 Faro 收件箱",
+            ),
+            "text_size": "normal",
+            "text_align": "left"
+        }));
+    } else {
+        const MAX_ITEMS: usize = 10;
+        const BUDGET_CHARS: usize = 12_000;
+        let mut total_chars = 0usize;
+        let mut shown = 0usize;
+
+        for (idx, item) in msg.items.iter().take(MAX_ITEMS).enumerate() {
+            let item_style = item_style_for(msg, item);
+            let mut block = format!(
+                "**{}. {} [{}] {}**",
+                idx + 1,
+                item_style.emoji,
+                item_style.label,
+                item.title
+            );
+            if show_subject(item) {
+                block.push_str(&format!("\n\n对象：`{}`", item.subject.trim()));
+            }
+            let summary = item.summary.trim();
+            if !summary.is_empty() {
+                let clipped = truncate_chars(summary, 1500, "…");
+                block.push_str(&format!("\n\n{clipped}"));
+            }
+            if let Some(url) = item.url.as_deref().map(str::trim).filter(|u| is_http_url(u)) {
+                block.push_str(&format!("\n\n[查看原文]({url})"));
+            }
+            if total_chars + block.chars().count() > BUDGET_CHARS && shown > 0 {
+                break;
+            }
+            if shown > 0 {
+                elements.push(json!({ "tag": "hr" }));
+            }
+            total_chars += block.chars().count();
+            shown += 1;
+            elements.push(json!({
+                "tag": "markdown",
+                "content": block,
+                "text_size": "normal",
+                "text_align": "left"
+            }));
+        }
+
+        if msg.items.len() > shown {
+            elements.push(json!({
+                "tag": "markdown",
+                "content": format!(
+                    "……其余 {} 条结论未展开，请查看 Faro 收件箱或完整报告",
+                    msg.items.len() - shown
+                ),
+                "text_size": "notation",
+                "text_align": "left"
+            }));
+        }
+
+        if msg.items.len() == 1 {
+            if let Some(url) = msg.items[0]
+                .url
+                .as_deref()
+                .map(str::trim)
+                .filter(|u| is_http_url(u))
+            {
+                elements.push(json!({
+                    "tag": "button",
+                    "text": { "tag": "plain_text", "content": "查看原文" },
+                    "type": "primary",
+                    "behaviors": [{
+                        "type": "open_url",
+                        "default_url": url
+                    }]
+                }));
+            }
+        }
+    }
+
+    if !elements.is_empty() {
+        elements.push(json!({ "tag": "hr" }));
+    }
+    elements.push(json!({
+        "tag": "markdown",
+        "content": format!("<font color='grey'>Faro 自动推送 · {time_str}</font>"),
+        "text_size": "notation",
+        "text_align": "left"
+    }));
+
+    json!({
+        "msg_type": "interactive",
+        "card": {
+            "schema": "2.0",
+            "config": {
+                "width_mode": "fill",
+                "enable_forward": true
+            },
+            "header": {
+                "template": style.feishu_template,
+                "title": {
+                    "tag": "plain_text",
+                    "content": header_title
+                },
+                "subtitle": {
+                    "tag": "plain_text",
+                    "content": header_subtitle
+                }
+            },
+            "body": {
+                "elements": elements
+            }
+        }
+    })
+}
+
+pub fn build_dingtalk_payload(msg: &NotificationMessage) -> Value {
+    let style = message_style(msg);
+    let time_str = short_time(&msg.sent_at);
+    let card_title = truncate_chars(
+        &format!("{} {} · {}", style.emoji, msg.bot_name, msg.summary_line),
+        80,
+        "…",
+    );
+
+    let text = if msg.items.is_empty() {
+        truncate_chars(msg.markdown.trim(), 6000, "\n\n……内容较长已截断")
+    } else {
+        const MAX_ITEMS: usize = 10;
+        let mut md = format!(
+            "### {} {}\n\n> 日期：{} ｜ {}\n\n---\n\n",
+            style.emoji, msg.bot_name, msg.digest_date, msg.summary_line
+        );
+        for (idx, item) in msg.items.iter().take(MAX_ITEMS).enumerate() {
+            let item_style = item_style_for(msg, item);
+            md.push_str(&format!(
+                "**{}. {} [{}] {}**\n\n",
+                idx + 1,
+                item_style.emoji,
+                item_style.label,
+                item.title
+            ));
+            if show_subject(item) {
+                md.push_str(&format!("对象：`{}`\n\n", item.subject.trim()));
+            }
+            let summary = item.summary.trim();
+            if !summary.is_empty() {
+                md.push_str(&format!("{}\n\n", truncate_chars(summary, 900, "…")));
+            }
+            if let Some(url) = item.url.as_deref().map(str::trim).filter(|u| is_http_url(u)) {
+                md.push_str(&format!("[查看原文]({url})\n\n"));
+            }
+        }
+        if msg.items.len() > MAX_ITEMS {
+            md.push_str(&format!(
+                "……其余 {} 条结论未展开，请查看 Faro 收件箱\n\n",
+                msg.items.len() - MAX_ITEMS
+            ));
+        }
+        md.push_str(&format!("---\n\n*由 Faro 自动推送 · {time_str}*"));
+        truncate_chars(&md, 6000, "\n\n……内容较长已截断")
+    };
+
+    let mut btns: Vec<Value> = Vec::new();
+    let mut seen_urls = std::collections::BTreeSet::new();
+    for item in &msg.items {
+        if let Some(url) = item.url.as_deref().map(str::trim).filter(|u| is_http_url(u)) {
+            if seen_urls.insert(url.to_string()) {
+                let label = truncate_chars(&format!("查看：{}", item.title), 24, "…");
+                btns.push(json!({ "title": label, "actionURL": url }));
+                if btns.len() >= 3 {
+                    break;
+                }
+            }
+        }
+    }
+    if btns.len() == 1 {
+        btns[0]["title"] = json!("查看原文");
+    }
+
+    if !btns.is_empty() {
+        json!({
+            "msgtype": "actionCard",
+            "actionCard": {
+                "title": card_title,
+                "text": text,
+                "btnOrientation": "0",
+                "btns": btns
+            }
+        })
+    } else {
+        json!({
+            "msgtype": "markdown",
+            "markdown": {
+                "title": card_title,
+                "text": text
+            }
+        })
+    }
+}
+
+pub fn build_wecom_payload(msg: &NotificationMessage) -> Value {
+    let style = message_style(msg);
+    let time_str = short_time(&msg.sent_at);
+    let raw_content = if msg.items.is_empty() {
+        msg.markdown.trim().to_string()
+    } else {
+        const MAX_ITEMS: usize = 10;
+        let mut md = format!(
+            "### {} {}\n> <font color=\"comment\">{} ｜ {}</font>\n",
+            style.emoji, msg.bot_name, time_str, msg.summary_line
+        );
+        for (idx, item) in msg.items.iter().take(MAX_ITEMS).enumerate() {
+            let item_style = item_style_for(msg, item);
+            md.push_str(&format!(
+                "\n**{}. <font color=\"{}\">[{}]</font> {}**\n",
+                idx + 1,
+                item_style.wecom_color,
+                item_style.label,
+                item.title
+            ));
+            if show_subject(item) {
+                md.push_str(&format!("> 对象：{}\n", item.subject.trim()));
+            }
+            let summary = item.summary.trim();
+            if !summary.is_empty() {
+                md.push_str(&format!("{}\n", truncate_chars(summary, 600, "…")));
+            }
+            if let Some(url) = item.url.as_deref().map(str::trim).filter(|u| is_http_url(u)) {
+                md.push_str(&format!("[查看原文]({url})\n"));
+            }
+        }
+        if msg.items.len() > MAX_ITEMS {
+            md.push_str(&format!(
+                "\n<font color=\"comment\">……其余 {} 条结论未展开，请查看 Faro 收件箱</font>\n",
+                msg.items.len() - MAX_ITEMS
+            ));
+        }
+        md.push_str("\n<font color=\"comment\">由 Faro 自动推送</font>");
+        md
+    };
+
+    let content = truncate_bytes(
+        &raw_content,
+        4096,
+        "\n\n<font color=\"comment\">……内容较长已截断，完整内容请查看 Faro 收件箱</font>",
+    );
+    json!({
+        "msgtype": "markdown",
+        "markdown": {
+            "content": content
+        }
+    })
+}
+
+pub fn build_generic_payload(msg: &NotificationMessage) -> Value {
+    let items: Vec<Value> = msg
+        .items
+        .iter()
+        .map(|item| {
+            let item_style = item_style_for(msg, item);
+            json!({
+                "severity": item.severity.as_str(),
+                "severity_label": item_style.label,
+                "title": item.title,
+                "subject": item.subject,
+                "summary": item.summary,
+                "url": item.url,
+                "observed_at": item.observed_at,
+            })
+        })
+        .collect();
+
+    json!({
+        "bot_id": msg.bot_id,
+        "digest_date": msg.digest_date,
+        "title": msg.bot_name,
+        "summary": msg.summary_line,
+        "markdown": msg.markdown,
+        "sent_at": msg.sent_at,
+        "severity": msg.highest_severity.as_str(),
+        "mode": if msg.is_normal_report { "always" } else { "alerts" },
+        "status": if msg.is_normal_report { "ok" } else { "alert" },
+        "item_count": msg.items.len(),
+        "items": items,
+    })
+}
+
+pub fn build_tuitui_card(
+    msg: &NotificationMessage,
+    sent_ts: i64,
+) -> TuituiOutboundInteractiveMessage {
+    const MAX_FIELDS: usize = 8;
+    let style = message_style(msg);
+    let time_str = short_time(&msg.sent_at);
+
+    let mut fields = Vec::new();
+    for item in msg.items.iter().take(MAX_FIELDS) {
+        let item_style = item_style_for(msg, item);
+        let mut lines = vec![item.title.clone()];
+        if show_subject(item) {
+            lines.push(format!("对象：{}", item.subject.trim()));
+        }
+        let clean_summary = plain_text_from_markdown(item.summary.trim());
+        if !clean_summary.is_empty() {
+            lines.push(truncate_chars(&clean_summary, 400, "…"));
+        }
+        fields.push(TuituiInteractiveField {
+            name: Some(format!("{} [{}]", item_style.emoji, item_style.label)),
+            text: Some(lines.join("\n")),
+            ..Default::default()
+        });
+    }
+    if msg.items.len() > MAX_FIELDS {
+        fields.push(TuituiInteractiveField {
+            name: Some("更多".to_string()),
+            text: Some(format!(
+                "其余 {} 条结论请查看 Faro 收件箱",
+                msg.items.len() - MAX_FIELDS
+            )),
+            ..Default::default()
+        });
+    }
+
+    let mut first_url: Option<String> = None;
+    let mut actions = Vec::new();
+    let mut seen_urls = std::collections::BTreeSet::new();
+    for (idx, item) in msg.items.iter().enumerate() {
+        if let Some(url) = item.url.as_deref().map(str::trim).filter(|u| is_http_url(u)) {
+            if first_url.is_none() {
+                first_url = Some(url.to_string());
+            }
+            if seen_urls.insert(url.to_string()) && actions.len() < 2 {
+                let btn_text = if actions.is_empty() && msg.items.len() == 1 {
+                    "查看原文".to_string()
+                } else {
+                    truncate_chars(&format!("查看：{}", item.title), 16, "…")
+                };
+                actions.push(TuituiInteractiveAction {
+                    text: btn_text,
+                    name: format!("open_url_{idx}"),
+                    color: Some("#FFFFFF".to_string()),
+                    bgcolor: Some("#3873FA".to_string()),
+                    business: Some(TuituiInteractiveBusiness {
+                        name: "web".to_string(),
+                        data: Some(TuituiInteractiveBusinessData {
+                            url: Some(url.to_string()),
+                            mobile_url: Some(url.to_string()),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                });
+            }
+        }
+    }
+
+    TuituiOutboundInteractiveMessage {
+        url: first_url.clone(),
+        mobile_url: first_url,
+        summary: Some(truncate_chars(
+            &format!("[Faro] {} · {}", msg.bot_name, msg.summary_line),
+            100,
+            "…",
+        )),
+        head: Some(TuituiInteractiveHead {
+            text: format!("{} {}", style.emoji, msg.bot_name),
+            bgcolor: Some(style.tuitui_bgcolor.to_string()),
+            tcolor: Some("#FFFFFF".to_string()),
+            ..Default::default()
+        }),
+        body: Some(TuituiInteractiveBody {
+            title: Some(msg.summary_line.clone()),
+            content: Some(format!("日期：{} ｜ 时间：{}", msg.digest_date, time_str)),
+            ..Default::default()
+        }),
+        fields,
+        footer: vec![TuituiInteractiveFooter {
+            text: Some(format!("Faro · {}", msg.digest_date)),
+            ts: Some(sent_ts),
+            rtext: Some(if msg.is_normal_report {
+                "运行正常".to_string()
+            } else {
+                format!("{} 条结论", msg.items.len())
+            }),
+            ..Default::default()
+        }],
+        action: actions,
+        ..Default::default()
+    }
+}
+
+pub fn build_tuitui_markdown(msg: &NotificationMessage) -> String {
+    let trimmed = msg.markdown.trim();
+    if trimmed.starts_with("# ") {
+        trimmed.to_string()
+    } else if msg.summary_line.trim().is_empty() {
+        format!("# {} ({})\n\n{}", msg.bot_name, msg.digest_date, trimmed)
+    } else {
+        format!(
+            "# {} ({})\n\n> {}\n\n{}",
+            msg.bot_name, msg.digest_date, msg.summary_line, trimmed
+        )
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 pub async fn deliver_markdown_for_bot(
@@ -20,17 +836,22 @@ pub async fn deliver_markdown_for_bot(
     bot_id: &str,
     dry_run: bool,
 ) -> anyhow::Result<Vec<DeliveryResult>> {
-    deliver_markdown(
+    let now_iso = format_beijing_sec(beijing_now());
+    let msg = NotificationMessage::from_markdown(
+        bot_id,
         title,
         digest_date,
         summary_line,
         markdown,
+        &now_iso,
+    );
+    deliver_notification(
+        &msg,
         content_hash,
         settings,
         db,
         http,
         reports_dir,
-        bot_id,
         dry_run,
         true,
     )
@@ -38,17 +859,13 @@ pub async fn deliver_markdown_for_bot(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn deliver_markdown(
-    title: &str,
-    digest_date: &str,
-    summary_line: &str,
-    markdown: &str,
+pub(crate) async fn deliver_notification(
+    msg: &NotificationMessage,
     content_hash: &str,
     settings: &AppSettings,
     db: &Database,
     http: &HttpClient,
     reports_dir: &Path,
-    bot_id: &str,
     dry_run: bool,
     daily_webhook_dedupe: bool,
 ) -> anyhow::Result<Vec<DeliveryResult>> {
@@ -59,7 +876,15 @@ pub(crate) async fn deliver_markdown(
     };
 
     let mut results = Vec::new();
-    let now_iso = format_beijing_sec(beijing_now());
+    let now_beijing = beijing_now();
+    let now_iso = if msg.sent_at.trim().is_empty() {
+        format_beijing_sec(now_beijing)
+    } else {
+        msg.sent_at.clone()
+    };
+    let sent_ts = now_beijing.timestamp();
+    let bot_id = msg.bot_id.as_str();
+    let digest_date = msg.digest_date.as_str();
 
     for raw_ch in channels {
         let ch = normalize_channel_id(&raw_ch);
@@ -81,7 +906,7 @@ pub(crate) async fn deliver_markdown(
             if let Some(parent) = file_path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            std::fs::write(&file_path, markdown)?;
+            std::fs::write(&file_path, &msg.markdown)?;
             let detail = format!("saved {}", file_path.display());
             db.record_delivery(
                 digest_date,
@@ -109,16 +934,15 @@ pub(crate) async fn deliver_markdown(
             results.push(
                 send_tuitui(
                     &ch,
-                    title,
-                    digest_date,
-                    summary_line,
-                    markdown,
+                    msg,
                     content_hash,
                     settings,
                     db,
                     bot_id,
                     dry_run,
+                    daily_webhook_dedupe,
                     &now_iso,
+                    sent_ts,
                 )
                 .await?,
             );
@@ -141,16 +965,11 @@ pub(crate) async fn deliver_markdown(
             }
         };
 
-        let compact = format!("{title} ({digest_date})\n{summary_line}");
         let payload = match kind.as_str() {
-            "feishu" => json!({ "msg_type": "text", "content": { "text": compact } }),
-            "dingtalk" => {
-                json!({ "msgtype": "markdown", "markdown": { "title": title, "text": markdown } })
-            }
-            "wecom" => json!({ "msgtype": "markdown", "markdown": { "content": compact } }),
-            _ => {
-                json!({ "bot_id": bot_id, "digest_date": digest_date, "title": title, "summary": summary_line, "markdown": markdown })
-            }
+            "feishu" => build_feishu_payload(msg),
+            "dingtalk" => build_dingtalk_payload(msg),
+            "wecom" => build_wecom_payload(msg),
+            _ => build_generic_payload(msg),
         };
         results.push(
             post_and_record_webhook(
@@ -194,24 +1013,25 @@ fn normalize_channel_id(raw: &str) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn send_tuitui(
     channel_id: &str,
-    title: &str,
-    digest_date: &str,
-    summary_line: &str,
-    markdown: &str,
+    msg: &NotificationMessage,
     content_hash: &str,
     settings: &AppSettings,
     db: &Database,
     bot_id: &str,
     dry_run: bool,
+    daily_dedupe: bool,
     now_iso: &str,
+    sent_ts: i64,
 ) -> anyhow::Result<DeliveryResult> {
+    let digest_date = msg.digest_date.as_str();
     let key = format!("{bot_id}:{channel_id}");
-    let target = settings
-        .delivery_targets
-        .iter()
-        .find(|target| target.id.trim().eq_ignore_ascii_case(channel_id) || target.channel.eq_ignore_ascii_case(channel_id));
+    let target = settings.delivery_targets.iter().find(|target| {
+        target.id.trim().eq_ignore_ascii_case(channel_id)
+            || target.channel.eq_ignore_ascii_case(channel_id)
+    });
     let Some(target) = target else {
         return Ok(DeliveryResult {
             channel_id: channel_id.to_string(),
@@ -226,39 +1046,92 @@ async fn send_tuitui(
             detail: format!("投递目标「{}」已暂停", target.name),
         });
     }
-    if target.app_id.trim().is_empty() || target.app_secret.trim().is_empty() || target.target.trim().is_empty() {
+    if target.app_id.trim().is_empty()
+        || target.app_secret.trim().is_empty()
+        || target.target.trim().is_empty()
+    {
         return Ok(DeliveryResult {
             channel_id: channel_id.to_string(),
             status: "disabled".to_string(),
             detail: "推推目标缺少 App ID、App Secret 或接收目标".to_string(),
         });
     }
-    let text = format!("{title} ({digest_date})\n\n{summary_line}\n\n{markdown}");
+    if daily_dedupe && !dry_run && db.has_sent_delivery(digest_date, &key)? {
+        return Ok(DeliveryResult {
+            channel_id: channel_id.to_string(),
+            status: "skipped_duplicate".to_string(),
+            detail: format!("already sent for {digest_date}"),
+        });
+    }
+
+    let use_interactive = !msg.items.is_empty();
+    let (card_opt, text_opt, preview) = if use_interactive {
+        let card = build_tuitui_card(msg, sent_ts);
+        let preview = serde_json::to_string(&card).unwrap_or_default();
+        (Some(card), None, preview)
+    } else {
+        let md = build_tuitui_markdown(msg);
+        (None, Some(md.clone()), md)
+    };
+
     if dry_run {
         return Ok(DeliveryResult {
             channel_id: channel_id.to_string(),
             status: "preview".to_string(),
-            detail: format!("would send to {}", target.target),
+            detail: truncate_chars(&preview, 240, "…"),
         });
     }
+
     let to = match target.target_kind.trim().to_ascii_lowercase().as_str() {
         "uid" => ToTarget::uid(target.target.trim())?,
         "group" => ToTarget::group(target.target.trim())?,
         _ => ToTarget::account(target.target.trim())?,
     };
     let client = TuituiBotClient::new(target.app_id.trim(), target.app_secret.trim());
-    let detail = match client.im().send_text(SendImTextOptions::new(to, text)).await {
+    let send_res = if let Some(card) = card_opt.as_ref() {
+        client.im().send_interactive(&to, card).await
+    } else {
+        client
+            .im()
+            .send_text(SendImTextOptions::new(to, text_opt.unwrap_or_default()))
+            .await
+    };
+    let detail = match send_res {
         Ok(_) => {
-            db.record_delivery(digest_date, &key, "sent", content_hash, "tuitui delivered", None, now_iso)?;
+            db.record_delivery(
+                digest_date,
+                &key,
+                "sent",
+                content_hash,
+                &preview,
+                None,
+                now_iso,
+            )?;
             "delivered".to_string()
         }
         Err(err) => {
             let detail = crate::privacy::text(&err.to_string());
-            db.record_delivery(digest_date, &key, "failed", content_hash, "tuitui failed", Some(&detail), now_iso)?;
-            return Ok(DeliveryResult { channel_id: channel_id.to_string(), status: "failed".to_string(), detail });
+            db.record_delivery(
+                digest_date,
+                &key,
+                "failed",
+                content_hash,
+                &preview,
+                Some(&detail),
+                now_iso,
+            )?;
+            return Ok(DeliveryResult {
+                channel_id: channel_id.to_string(),
+                status: "failed".to_string(),
+                detail,
+            });
         }
     };
-    Ok(DeliveryResult { channel_id: channel_id.to_string(), status: "sent".to_string(), detail })
+    Ok(DeliveryResult {
+        channel_id: channel_id.to_string(),
+        status: "sent".to_string(),
+        detail,
+    })
 }
 
 fn resolve_webhook_channel<'a>(ch: &str, settings: &'a AppSettings) -> Option<ResolvedWebhook<'a>> {
@@ -424,5 +1297,358 @@ async fn post_and_record_webhook(
                 detail: err_str,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::Provenance;
+
+    fn sample_finding(
+        severity: Severity,
+        title: &str,
+        subject: &str,
+        summary: &str,
+        url: Option<&str>,
+    ) -> Finding {
+        Finding {
+            id: format!("f_{title}"),
+            bot_id: "bot_1".to_string(),
+            kind: "http_probe".to_string(),
+            subject: subject.to_string(),
+            severity,
+            title: title.to_string(),
+            summary: summary.to_string(),
+            url: url.map(str::to_string),
+            attributes: json!({}),
+            confidence: 1.0,
+            provenance: Provenance::Rule,
+            state: "new".to_string(),
+            fingerprint: "fp_1".to_string(),
+            first_seen_at: "2026-12-16T11:20:00+08:00".to_string(),
+            last_seen_at: "2026-12-16T11:20:00+08:00".to_string(),
+        }
+    }
+
+    #[test]
+    fn feishu_card_uses_interactive_template_and_action_button() {
+        let f1 = sample_finding(
+            Severity::Critical,
+            "核心接口中断",
+            "https://api.example.com/health",
+            "目标：核心 API · 状态码 503 · 原因：HTTP 503，预期 200",
+            Some("https://api.example.com/health"),
+        );
+        let msg = NotificationMessage::from_findings(
+            "bot_site",
+            "官网可用性巡检",
+            "2026-12-16",
+            "2026-12-16T11:20:00+08:00",
+            &[&f1],
+        );
+        let payload = build_feishu_payload(&msg);
+        assert_eq!(payload["msg_type"], "interactive");
+        assert_eq!(payload["card"]["schema"], "2.0");
+        assert_eq!(payload["card"]["config"]["width_mode"], "fill");
+        assert_eq!(payload["card"]["header"]["template"], "red");
+        let title = payload["card"]["header"]["title"]["content"]
+            .as_str()
+            .unwrap();
+        assert!(title.contains("官网可用性巡检"));
+        let subtitle = payload["card"]["header"]["subtitle"]["content"]
+            .as_str()
+            .unwrap();
+        assert!(subtitle.contains("2026-12-16"));
+        let elements = payload["card"]["body"]["elements"].as_array().unwrap();
+        assert!(elements.iter().any(|el| {
+            el["tag"] == "markdown"
+                && el["content"]
+                    .as_str()
+                    .is_some_and(|c| c.contains("核心接口中断") && c.contains("状态码 503"))
+        }));
+        assert!(elements.iter().any(|el| {
+            el["tag"] == "button"
+                && el["behaviors"][0]["type"] == "open_url"
+                && el["behaviors"][0]["default_url"] == "https://api.example.com/health"
+        }));
+        assert!(elements
+            .iter()
+            .all(|el| el["tag"] != "note" && el["tag"] != "action"));
+        assert_eq!(elements.last().unwrap()["tag"], "markdown");
+        assert_eq!(elements.last().unwrap()["text_size"], "notation");
+
+        // >10 items adds overflow note and respects cap.
+        let many: Vec<Finding> = (0..12)
+            .map(|i| {
+                sample_finding(
+                    Severity::High,
+                    &format!("告警 {i}"),
+                    &format!("svc-{i}"),
+                    "触发条件",
+                    None,
+                )
+            })
+            .collect();
+        let refs: Vec<&Finding> = many.iter().collect();
+        let many_msg = NotificationMessage::from_findings(
+            "bot_site",
+            "批量巡检",
+            "2026-12-16",
+            "2026-12-16T11:20:00+08:00",
+            &refs,
+        );
+        let many_payload = build_feishu_payload(&many_msg);
+        assert_eq!(many_payload["card"]["schema"], "2.0");
+        assert_eq!(many_payload["card"]["header"]["template"], "orange");
+        let many_elements = many_payload["card"]["body"]["elements"].as_array().unwrap();
+        assert!(many_elements.iter().any(|el| {
+            el["tag"] == "markdown"
+                && el["content"]
+                    .as_str()
+                    .is_some_and(|c| c.contains("其余 2 条结论未展开"))
+        }));
+    }
+
+    #[test]
+    fn dingtalk_uses_action_card_with_links_and_markdown_without_links() {
+        let with_url = sample_finding(
+            Severity::High,
+            "接口不可用",
+            "api",
+            "目标：核心 API · 状态码 503",
+            Some("https://api.example.com/health"),
+        );
+        let msg_url = NotificationMessage::from_findings(
+            "bot_site",
+            "官网巡检",
+            "2026-12-16",
+            "2026-12-16T11:20:00+08:00",
+            &[&with_url],
+        );
+        let card_payload = build_dingtalk_payload(&msg_url);
+        assert_eq!(card_payload["msgtype"], "actionCard");
+        assert_eq!(card_payload["actionCard"]["btns"][0]["title"], "查看原文");
+        assert_eq!(
+            card_payload["actionCard"]["btns"][0]["actionURL"],
+            "https://api.example.com/health"
+        );
+        assert!(card_payload["actionCard"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("状态码 503"));
+
+        let no_url = sample_finding(Severity::Medium, "延迟升高", "web", "耗时 1200ms", None);
+        let msg_no_url = NotificationMessage::from_findings(
+            "bot_site",
+            "官网巡检",
+            "2026-12-16",
+            "2026-12-16T11:20:00+08:00",
+            &[&no_url],
+        );
+        let md_payload = build_dingtalk_payload(&msg_no_url);
+        assert_eq!(md_payload["msgtype"], "markdown");
+        assert!(md_payload["markdown"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("延迟升高"));
+    }
+
+    #[test]
+    fn wecom_markdown_uses_color_tags_and_enforces_4096_byte_limit() {
+        let long_summary = "中文异常详情".repeat(400);
+        let f = sample_finding(
+            Severity::High,
+            "磁盘告警",
+            "prod-node-1",
+            &long_summary,
+            Some("https://ops.example.com/1"),
+        );
+        let msg = NotificationMessage::from_findings(
+            "bot_ops",
+            "服务器巡检",
+            "2026-12-16",
+            "2026-12-16T11:20:00+08:00",
+            &[&f],
+        );
+        let payload = build_wecom_payload(&msg);
+        assert_eq!(payload["msgtype"], "markdown");
+        let content = payload["markdown"]["content"].as_str().unwrap();
+        assert!(content.len() <= 4096);
+        assert!(content.contains("<font color=\"warning\">[高危]</font>"));
+        assert!(content.contains("prod-node-1"));
+    }
+
+    #[test]
+    fn tuitui_card_builds_head_fields_web_action_and_strips_markdown() {
+        let f = sample_finding(
+            Severity::High,
+            "竞品周报",
+            "agent_report",
+            "### 本周重点\n**发布新功能**，详见 [公告](https://example.com/post) 与 `api/v2`。\n```text\nstderr line\n```",
+            Some("https://example.com/post"),
+        );
+        let msg = NotificationMessage::from_findings(
+            "bot_agent",
+            "竞品动态日报",
+            "2026-12-16",
+            "2026-12-16T11:20:00+08:00",
+            &[&f],
+        );
+        let card = build_tuitui_card(&msg, 1_797_391_200);
+        let value = serde_json::to_value(&card).unwrap();
+        assert_eq!(value["head"]["bgcolor"], "#E67700");
+        assert!(value["head"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("竞品动态日报"));
+        assert_eq!(value["body"]["title"], "共 1 条新发现（高危 1）");
+        let field_text = value["fields"][0]["text"].as_str().unwrap();
+        assert!(!field_text.contains("**"));
+        assert!(!field_text.contains("###"));
+        assert!(!field_text.contains("```"));
+        assert!(!field_text.lines().any(|l| l.trim() == "text"));
+        assert!(field_text.contains("stderr line"));
+        assert!(field_text.contains("发布新功能"));
+        assert!(field_text.contains("公告 (https://example.com/post)"));
+        assert_eq!(value["action"][0]["business"]["name"], "web");
+        assert_eq!(
+            value["action"][0]["business"]["data"]["url"],
+            "https://example.com/post"
+        );
+        assert_eq!(value["footer"][0]["ts"], 1_797_391_200);
+    }
+
+    #[test]
+    fn tuitui_markdown_fallback_does_not_duplicate_heading() {
+        let msg = NotificationMessage::from_markdown(
+            "bot_1",
+            "每日摘要",
+            "2026-12-16",
+            "1 条新发现",
+            "# 每日摘要 (2026-12-16)\n\n正文内容",
+            "2026-12-16T11:20:00+08:00",
+        );
+        let out = build_tuitui_markdown(&msg);
+        assert_eq!(out.matches("# 每日摘要").count(), 1);
+        assert_eq!(out, "# 每日摘要 (2026-12-16)\n\n正文内容");
+    }
+
+    #[test]
+    fn generic_payload_preserves_legacy_fields_and_adds_structured_items() {
+        let f = sample_finding(
+            Severity::Medium,
+            "延迟偏高",
+            "https://www.example.com/",
+            "耗时 1280ms",
+            Some("https://www.example.com/"),
+        );
+        let msg = NotificationMessage::from_findings(
+            "bot_site",
+            "官网巡检",
+            "2026-12-16",
+            "2026-12-16T11:20:00+08:00",
+            &[&f],
+        );
+        let payload = build_generic_payload(&msg);
+        assert_eq!(payload["bot_id"], "bot_site");
+        assert_eq!(payload["digest_date"], "2026-12-16");
+        assert_eq!(payload["title"], "官网巡检");
+        assert_eq!(payload["summary"], "共 1 条新发现（中危 1）");
+        assert_eq!(payload["severity"], "medium");
+        assert_eq!(payload["item_count"], 1);
+        assert_eq!(payload["items"][0]["severity_label"], "中危");
+        assert!(payload["markdown"]
+            .as_str()
+            .unwrap()
+            .contains("### 1. 🟡 [中危] 延迟偏高"));
+    }
+
+    #[test]
+    fn normal_run_report_uses_green_card_templates() {
+        let msg = NotificationMessage::from_run_report(
+            "bot_disk",
+            "每日磁盘巡检",
+            "2026-12-16",
+            "2026-12-16T09:00:00+08:00",
+            "运行正常 · 共完成 1 项检查（无告警）",
+            vec![NotificationItem {
+                severity: Severity::Info,
+                title: "disk-check".to_string(),
+                subject: String::new(),
+                summary: "状态：正常 · 指标：disk_pct = 45\n/dev/disk3s1 45% used".to_string(),
+                url: None,
+                observed_at: Some("2026-12-16T09:00:00+08:00".to_string()),
+            }],
+        );
+        let feishu = build_feishu_payload(&msg);
+        assert_eq!(feishu["card"]["schema"], "2.0");
+        assert_eq!(feishu["card"]["header"]["template"], "green");
+        assert!(feishu["card"]["header"]["title"]["content"]
+            .as_str()
+            .unwrap()
+            .contains('✅'));
+        assert!(feishu["card"]["body"]["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|el| el["tag"] == "markdown"
+                && el["content"]
+                    .as_str()
+                    .is_some_and(|c| c.contains("disk_pct = 45"))));
+
+        let card = build_tuitui_card(&msg, 1_797_382_800);
+        let card_json = serde_json::to_value(&card).unwrap();
+        assert_eq!(card_json["head"]["bgcolor"], "#16A34A");
+        assert_eq!(card_json["footer"][0]["rtext"], "运行正常");
+
+        let wecom = build_wecom_payload(&msg);
+        assert!(wecom["markdown"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("<font color=\"info\">[正常]</font>"));
+
+        let generic = build_generic_payload(&msg);
+        assert_eq!(generic["mode"], "always");
+        assert_eq!(generic["status"], "ok");
+    }
+
+    #[test]
+    fn internal_subjects_are_hidden_while_meaningful_subjects_stay() {
+        let internal = sample_finding(
+            Severity::High,
+            "执行失败",
+            "cli#0",
+            "退出码 1 · 耗时 44ms",
+            None,
+        );
+        let msg_internal = NotificationMessage::from_findings(
+            "bot_push",
+            "Faro 仓库推送",
+            "2026-12-16",
+            "2026-12-16T16:05:28+08:00",
+            &[&internal],
+        );
+        assert!(!msg_internal.markdown.contains("cli#0"));
+        assert!(!build_feishu_payload(&msg_internal).to_string().contains("cli#0"));
+
+        let meaningful = sample_finding(
+            Severity::High,
+            "磁盘告警",
+            "prod-node-1",
+            "使用率 92%",
+            None,
+        );
+        let msg_meaningful = NotificationMessage::from_findings(
+            "bot_ops",
+            "服务器巡检",
+            "2026-12-16",
+            "2026-12-16T16:05:28+08:00",
+            &[&meaningful],
+        );
+        assert!(msg_meaningful.markdown.contains("prod-node-1"));
+        assert!(build_feishu_payload(&msg_meaningful)
+            .to_string()
+            .contains("prod-node-1"));
     }
 }

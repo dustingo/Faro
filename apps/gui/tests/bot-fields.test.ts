@@ -34,6 +34,21 @@ describe("script arguments field (P0 / 01)", () => {
     const markup = renderArgumentsTextarea("args", ["", "--flag"]);
     assert.ok(markup.includes(">\n\n--flag</textarea>"));
   });
+
+  it("keeps shell -c multiline scripts as a two-element argv when edited", () => {
+    assert.deepEqual(
+      parseArgumentsText("-c\nset -eu\necho hi\ncargo sweep --all", ["-c", "set -eu\necho hi"], "-c\nset -eu\necho hi", "/bin/sh"),
+      ["-c", "set -eu\necho hi\ncargo sweep --all"],
+    );
+    assert.deepEqual(
+      parseArgumentsText("-c\necho a\necho b", undefined, undefined, "/bin/bash"),
+      ["-c", "echo a\necho b"],
+    );
+    assert.deepEqual(
+      parseArgumentsText("-c\nfoo\nbar", undefined, undefined, "/usr/bin/mytool"),
+      ["-c", "foo", "bar"],
+    );
+  });
 });
 
 describe("environment variable parser", () => {

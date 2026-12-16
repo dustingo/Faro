@@ -106,13 +106,22 @@ export function collectSpec(bot: BotRecord, opts?: { dropBlankCustom?: boolean }
   const defaultRoute = emptySpec().routes[0];
   const prevRoute = base.routes[0] ?? defaultRoute;
   const channels = collectBotDeliveryChannels() ?? prevRoute.channels;
+  const modeEl = document.querySelector<HTMLSelectElement>("#route-mode");
+  const mode: "alerts" | "always" =
+    modeEl?.value === "always" ? "always" : modeEl?.value === "alerts" ? "alerts" : (prevRoute.mode === "always" ? "always" : "alerts");
+  const dedupeEl = document.querySelector<HTMLSelectElement>("#route-dedupe");
+  const dedupe = dedupeEl
+    ? dedupeEl.value
+    : mode === "always"
+      ? (prevRoute.dedupe === "day" ? "day" : "none")
+      : (prevRoute.dedupe === "none" ? "fingerprint" : prevRoute.dedupe);
   return {
     sources,
     judge: {
       predicates: isAgent ? base.judge.predicates : predicates,
       on_source_error: base.judge.on_source_error,
     },
-    routes: [{ ...defaultRoute, ...prevRoute, min_severity: (document.querySelector<HTMLSelectElement>("#route-minsv")?.value ?? prevRoute.min_severity) as Severity, channels }, ...base.routes.slice(1)],
+    routes: [{ ...defaultRoute, ...prevRoute, mode, dedupe, min_severity: (document.querySelector<HTMLSelectElement>("#route-minsv")?.value ?? prevRoute.min_severity) as Severity, channels }, ...base.routes.slice(1)],
   };
 }
 

@@ -3,15 +3,30 @@ set -euo pipefail
 if [ "$#" -ne 2 ]; then echo "Usage: bash scripts/verify-dmg.sh /path/Faro.app /path/Faro.dmg" >&2; exit 2; fi
 app="$1"
 dmg="$2"
+USE_DISKUTIL_IMAGE=0
+if command -v diskutil >/dev/null 2>&1 && diskutil image attach --help >/dev/null 2>&1; then
+  USE_DISKUTIL_IMAGE=1
+fi
+
 mountpoint="$(mktemp -d "${TMPDIR:-/tmp}/faro-verify.XXXXXX")"
 attached=0
 cleanup() {
-  if [ "$attached" = 1 ]; then hdiutil detach "$mountpoint"; fi
+  if [ "$attached" = 1 ]; then
+    if [ "$USE_DISKUTIL_IMAGE" -eq 1 ]; then
+      diskutil eject "$mountpoint" >/dev/null 2>&1 || true
+    else
+      hdiutil detach "$mountpoint"
+    fi
+  fi
   rmdir "$mountpoint" 2>/dev/null || true
 }
 trap cleanup EXIT
 (cd "$(dirname "$dmg")" && shasum -a 256 -c "$(basename "$dmg").sha256")
-hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$mountpoint" "$dmg" >/dev/null
+if [ "$USE_DISKUTIL_IMAGE" -eq 1 ]; then
+  diskutil image attach --readOnly --nobrowse --mountPoint "$mountpoint" "$dmg" >/dev/null
+else
+  hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$mountpoint" "$dmg" >/dev/null
+fi
 attached=1
 copy="$mountpoint/$(basename "$app")"
 test "$(readlink "$mountpoint/Applications")" = "/Applications"

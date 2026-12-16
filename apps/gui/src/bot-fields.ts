@@ -77,15 +77,29 @@ export function renderArgumentsTextarea(
   return `<textarea id="${id}" ${extraAttrs} rows="${rows}" spellcheck="false">\n${value}</textarea>`;
 }
 
+function isShellCommand(command?: string): boolean {
+  return Boolean(command && /^(?:.*\/)?(?:sh|bash|zsh|dash|ksh)$/i.test(command.trim()));
+}
+
 export function parseArgumentsText(
   raw: string,
   previous?: unknown,
   initialText?: string,
+  command?: string,
 ): string[] {
   if (initialText !== undefined && raw === initialText && Array.isArray(previous)) {
     return [...(previous as string[])];
   }
-  return raw === "" ? [] : raw.split(/\r?\n/);
+  if (raw === "") return [];
+  const lines = raw.split(/\r?\n/);
+  if (
+    lines.length > 2 &&
+    /^-[a-zA-Z]*c$/.test(lines[0].trim()) &&
+    (isShellCommand(command) || (Array.isArray(previous) && previous.length === 2 && previous[0] === lines[0]))
+  ) {
+    return [lines[0], lines.slice(1).join("\n")];
+  }
+  return lines;
 }
 
 /**
@@ -267,6 +281,7 @@ export function collectSourceFields(
           field.value,
           previous[key],
           field instanceof HTMLTextAreaElement ? field.defaultValue : undefined,
+          key === "script_args" ? String(params.script_command ?? previous.script_command ?? "") : undefined,
         );
         break;
       case "lines":

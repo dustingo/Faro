@@ -58,7 +58,7 @@ Each Bot chooses its own runner or model independently. Keep checks on local she
 
 - **Stays on your machine, zero telemetry**: No cloud relay and no analytics tracking. Every run report, setting, and follow-up session stays strictly on your own device.
 - **Always watching in the background**: Runs on your schedule. Closing the main window leaves Faro active in the macOS menu bar, or run `faro daemon` on a headless host.
-- **Noise-free notifications**: Configure separate alert thresholds for Feishu, DingTalk, WeCom, generic webhooks, and local Markdown logs, with automatic deduplication so groups never get spammed.
+- **Structured cards and quiet-by-default routing**: Send native interactive cards to Feishu, DingTalk ActionCards, and Tuitui, colored Markdown to WeCom, structured payloads to generic webhooks, and local Markdown logs. Each Bot can run in alert-only mode (severity threshold + content-fingerprint deduplication) or every-run daily digest mode (delivering healthy checks and AI reports, with optional daily deduplication and unchanged-delta silencing).
 - **Secrets stay out of plain files**: Credentials are injected into memory only when a Bot starts and redacted automatically from logs and exports.
 
 For deeper scheduling, storage, and security design notes, see the [Architecture Overview](docs/10-architecture-overview.md) and [Metrics & Rules](docs/metrics-and-rules.md).

@@ -3240,3 +3240,453 @@ async fn one_shot_schedule_is_disabled_after_its_single_execution() {
     }
     assert!(!db.get_schedule("just_once").unwrap().unwrap().enabled);
 }
+
+#[tokio::test]
+async fn unified_notification_templates_deliver_cards_and_rich_markdown() {
+    use faro_core::config::DeliveryTarget;
+    use faro_core::models::{BotSpec, JudgeSpec, Predicate, RouteSpec, Severity, SourceSpec};
+
+    let dir = temp_dir("unified_notifications");
+    let paths = RuntimePaths::from_data_dir(&dir);
+    let db = Database::open(&paths.db_path).unwrap();
+    let now = "2026-12-16T11:20:00+08:00";
+
+    // Target HTTP probe endpoint returning 503 so http_probe records rich error context + URL.
+    let (probe_url, probe_srv) = http_fixture(vec![("503 Service Unavailable", "down")]).await;
+    let (feishu_url, feishu_srv) = http_fixture(vec![("200 OK", r#"{"code":0}"#)]).await;
+    let (ding_url, ding_srv) = http_fixture(vec![("200 OK", r#"{"errcode":0}"#)]).await;
+    let (wecom_url, wecom_srv) = http_fixture(vec![("200 OK", r#"{"errcode":0}"#)]).await;
+    let (generic_url, generic_srv) = http_fixture(vec![("200 OK", "{}")]).await;
+
+    db.save_settings(
+        &AppSettings {
+            allow_private_network: true,
+            delivery_targets: vec![
+                DeliveryTarget {
+                    id: "dt_feishu".into(),
+                    name: "飞书告警群".into(),
+                    channel: "feishu".into(),
+                    url: feishu_url,
+                    app_id: String::new(),
+                    app_secret: String::new(),
+                    target_kind: String::new(),
+                    target: String::new(),
+                    enabled: true,
+                },
+                DeliveryTarget {
+                    id: "dt_ding".into(),
+                    name: "钉钉告警群".into(),
+                    channel: "dingtalk".into(),
+                    url: ding_url,
+                    app_id: String::new(),
+                    app_secret: String::new(),
+                    target_kind: String::new(),
+                    target: String::new(),
+                    enabled: true,
+                },
+                DeliveryTarget {
+                    id: "dt_wecom".into(),
+                    name: "企微告警群".into(),
+                    channel: "wecom".into(),
+                    url: wecom_url,
+                    app_id: String::new(),
+                    app_secret: String::new(),
+                    target_kind: String::new(),
+                    target: String::new(),
+                    enabled: true,
+                },
+                DeliveryTarget {
+                    id: "dt_generic".into(),
+                    name: "通用回调".into(),
+                    channel: "generic".into(),
+                    url: generic_url,
+                    app_id: String::new(),
+                    app_secret: String::new(),
+                    target_kind: String::new(),
+                    target: String::new(),
+                    enabled: true,
+                },
+                DeliveryTarget {
+                    id: "dt_tuitui".into(),
+                    name: "推推机器人".into(),
+                    channel: "tuitui".into(),
+                    url: String::new(),
+                    app_id: "app_1".into(),
+                    app_secret: "sec_1".into(),
+                    target_kind: "group".into(),
+                    target: "grp_ops".into(),
+                    enabled: true,
+                },
+            ],
+            ..AppSettings::default()
+        },
+        now,
+    )
+    .unwrap();
+
+    let spec = BotSpec {
+        sources: vec![SourceSpec {
+            id: "probe".into(),
+            adapter: "http-probe".into(),
+            target: probe_url.clone(),
+            params: json!({ "name": "核心 API", "expect_status": 200 }),
+            ..SourceSpec::default()
+        }],
+        judge: JudgeSpec {
+            predicates: vec![Predicate {
+                metric: "failed".into(),
+                op: faro_core::models::CompareOp::Gt,
+                value: 0.0,
+                severity: Severity::High,
+                require_windows: 1,
+                title_template: "接口不可用".into(),
+            }],
+            ..JudgeSpec::default()
+        },
+        routes: vec![RouteSpec {
+            min_severity: Severity::High,
+            channels: vec![
+                "file".into(),
+                "dt_feishu".into(),
+                "dt_ding".into(),
+                "dt_wecom".into(),
+                "dt_generic".into(),
+            ],
+            ..RouteSpec::default()
+        }],
+    };
+
+    db.upsert_bot_with_spec(
+        "site_watch",
+        "官网可用性巡检",
+        "",
+        "custom",
+        true,
+        &BotConfig::default(),
+        Some(&spec),
+        now,
+    )
+    .unwrap();
+
+    let opts = BotRunOptions {
+        date: Some("2026-12-16".into()),
+        ..BotRunOptions::default()
+    };
+    let run = run_bot(&db, &paths, "site_watch", &opts).await.unwrap();
+    for ch in ["file", "dt_feishu", "dt_ding", "dt_wecom", "dt_generic"] {
+        assert_eq!(
+            run.deliveries
+                .iter()
+                .find(|d| d.channel_id == ch)
+                .map(|d| d.status.as_str()),
+            Some("sent"),
+            "channel {ch} failed: {:?}",
+            run.deliveries
+        );
+    }
+
+    let _ = probe_srv.await.unwrap();
+    let feishu_body: serde_json::Value =
+        serde_json::from_str(&feishu_srv.await.unwrap()[0]).unwrap();
+    assert_eq!(feishu_body["msg_type"], "interactive");
+    assert_eq!(feishu_body["card"]["schema"], "2.0");
+    assert_eq!(feishu_body["card"]["header"]["template"], "orange");
+    assert!(feishu_body["card"]["body"]["elements"].is_array());
+    let feishu_str = feishu_body.to_string();
+    assert!(feishu_str.contains("核心 API"));
+    assert!(feishu_str.contains("状态码 503"));
+    assert!(feishu_str.contains(&probe_url));
+
+    let ding_body: serde_json::Value = serde_json::from_str(&ding_srv.await.unwrap()[0]).unwrap();
+    assert_eq!(ding_body["msgtype"], "actionCard");
+    assert_eq!(ding_body["actionCard"]["btns"][0]["actionURL"], probe_url);
+    assert!(ding_body["actionCard"]["text"]
+        .as_str()
+        .unwrap()
+        .contains("核心 API"));
+
+    let wecom_body: serde_json::Value =
+        serde_json::from_str(&wecom_srv.await.unwrap()[0]).unwrap();
+    assert_eq!(wecom_body["msgtype"], "markdown");
+    let wecom_md = wecom_body["markdown"]["content"].as_str().unwrap();
+    assert!(wecom_md.contains("<font color=\"warning\">[高危]</font>"));
+    assert!(wecom_md.contains("核心 API"));
+    assert!(wecom_md.contains("状态码 503"));
+
+    let generic_body: serde_json::Value =
+        serde_json::from_str(&generic_srv.await.unwrap()[0]).unwrap();
+    assert_eq!(generic_body["title"], "官网可用性巡检");
+    assert_eq!(generic_body["severity"], "high");
+    assert_eq!(generic_body["item_count"], 1);
+    assert!(generic_body["items"][0]["summary"]
+        .as_str()
+        .unwrap()
+        .contains("核心 API"));
+
+    let saved_file = std::fs::read_to_string(paths.reports_dir.join("site_watch/2026-12-16.md"))
+        .unwrap();
+    assert!(saved_file.contains("核心 API"));
+    assert!(saved_file.contains("状态码 503"));
+
+    // Verify tuitui dry_run produces interactive card JSON preview without network call.
+    let tuitui_spec = BotSpec {
+        sources: vec![SourceSpec {
+            id: "t".into(),
+            adapter: "test".into(),
+            params: json!({
+                "samples": [{ "subject": "svc-1", "urgent": 1, "summary": "连接超时" }]
+            }),
+            ..SourceSpec::default()
+        }],
+        judge: JudgeSpec {
+            predicates: vec![Predicate {
+                metric: "urgent".into(),
+                op: faro_core::models::CompareOp::Gt,
+                value: 0.0,
+                severity: Severity::Critical,
+                require_windows: 1,
+                title_template: "服务异常".into(),
+            }],
+            ..JudgeSpec::default()
+        },
+        routes: vec![RouteSpec {
+            min_severity: Severity::High,
+            channels: vec!["dt_tuitui".into()],
+            ..RouteSpec::default()
+        }],
+    };
+    db.upsert_bot_with_spec(
+        "tuitui_preview",
+        "推推卡片预览",
+        "",
+        "custom",
+        true,
+        &BotConfig::default(),
+        Some(&tuitui_spec),
+        now,
+    )
+    .unwrap();
+    let preview_run = run_bot(
+        &db,
+        &paths,
+        "tuitui_preview",
+        &BotRunOptions {
+            date: Some("2026-12-16".into()),
+            dry_run: true,
+            ..BotRunOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(preview_run.deliveries.len(), 1);
+    assert_eq!(preview_run.deliveries[0].channel_id, "dt_tuitui");
+    assert_eq!(preview_run.deliveries[0].status, "preview");
+    assert!(preview_run.deliveries[0].detail.contains("\"head\""));
+    assert!(preview_run.deliveries[0].detail.contains("#D93025"));
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn always_mode_delivers_normal_cli_and_agent_reports_and_respects_day_dedupe_and_quiet() {
+    use faro_core::config::{DeliveryTarget, ResolvedAgentRuntime};
+    use faro_core::models::{BotSpec, JudgeSpec, Predicate, RouteSpec, Severity, SourceSpec};
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp_dir("always_delivery_mode");
+    let paths = RuntimePaths::from_data_dir(&dir);
+    let db = Database::open(&paths.db_path).unwrap();
+    let now = "2026-12-16T09:00:00+08:00";
+
+    // Expect 2 sends from the CLI "every run" route and 1 from the "day" deduped route + 1 from the Agent run.
+    let (feishu_url, feishu_srv) = http_fixture(vec![
+        ("200 OK", r#"{"code":0}"#),
+        ("200 OK", r#"{"code":0}"#),
+        ("200 OK", r#"{"code":0}"#),
+        ("200 OK", r#"{"code":0}"#),
+    ])
+    .await;
+
+    db.save_settings(
+        &AppSettings {
+            allow_private_network: true,
+            delivery_targets: vec![DeliveryTarget {
+                id: "dt_feishu".into(),
+                name: "值班飞书群".into(),
+                channel: "feishu".into(),
+                url: feishu_url,
+                app_id: String::new(),
+                app_secret: String::new(),
+                target_kind: String::new(),
+                target: String::new(),
+                enabled: true,
+            }],
+            ..AppSettings::default()
+        },
+        now,
+    )
+    .unwrap();
+
+    // 1) Normal CLI disk check with threshold > 85 (not triggered at 45%)
+    let disk_script = dir.join("disk-check.sh");
+    std::fs::write(
+        &disk_script,
+        "#!/bin/sh\nprintf 'FARO_METRIC disk_pct=45\\n'\nprintf '/dev/disk3s1 45%% used (healthy)\\n'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&disk_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let cli_spec = BotSpec {
+        sources: vec![SourceSpec {
+            id: "cli".into(),
+            adapter: "cli".into(),
+            params: json!({
+                "script_command": disk_script.to_string_lossy(),
+                "script_args": []
+            }),
+            ..SourceSpec::default()
+        }],
+        judge: JudgeSpec {
+            predicates: vec![Predicate {
+                metric: "disk_pct".into(),
+                op: faro_core::models::CompareOp::Gt,
+                value: 85.0,
+                severity: Severity::High,
+                require_windows: 1,
+                title_template: "磁盘告警".into(),
+            }],
+            ..JudgeSpec::default()
+        },
+        routes: vec![RouteSpec {
+            min_severity: Severity::High,
+            channels: vec!["dt_feishu".into()],
+            dedupe: "none".into(),
+            mode: "always".into(),
+            throttle_per_hour: 0,
+        }],
+    };
+    db.upsert_bot_with_spec(
+        "disk_every",
+        "每日磁盘巡检",
+        "",
+        "cli_task",
+        true,
+        &BotConfig::default(),
+        Some(&cli_spec),
+        now,
+    )
+    .unwrap();
+
+    let opts = BotRunOptions {
+        date: Some("2026-12-16".into()),
+        ..BotRunOptions::default()
+    };
+    let r1 = run_bot(&db, &paths, "disk_every", &opts).await.unwrap();
+    let r2 = run_bot(&db, &paths, "disk_every", &opts).await.unwrap();
+    assert_eq!(r1.deliveries[0].status, "sent");
+    assert_eq!(r2.deliveries[0].status, "sent");
+
+    // 2) Same CLI disk check with dedupe="day": delivered once on the same day, skipped on 2nd run
+    let mut day_spec = cli_spec;
+    day_spec.routes[0].dedupe = "day".into();
+    db.upsert_bot_with_spec(
+        "disk_daily",
+        "每日一次磁盘巡检",
+        "",
+        "cli_task",
+        true,
+        &BotConfig::default(),
+        Some(&day_spec),
+        now,
+    )
+    .unwrap();
+    let d1 = run_bot(&db, &paths, "disk_daily", &opts).await.unwrap();
+    let d2 = run_bot(&db, &paths, "disk_daily", &opts).await.unwrap();
+    assert_eq!(d1.deliveries[0].status, "sent");
+    assert!(d2.deliveries.is_empty());
+
+    // 3) Normal Agent report with mode="always" and quiet_when_unchanged=true
+    let stub = dir.join("claude");
+    std::fs::write(
+        &stub,
+        r#"#!/bin/sh
+printf '%s\n' '{"type":"system","subtype":"init","session_id":"s-1","model":"sonnet"}'
+printf '%s\n' '{"type":"result","session_id":"s-1","result":"今日竞品动态正常汇总。\n\n<!-- faro:delta=changed -->\n<!-- faro:memory -->\nbaseline\n<!-- /faro:memory -->"}'
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let agent_cfg = BotConfig {
+        agent_runtime: Some(ResolvedAgentRuntime {
+            cli_id: "claude".into(),
+            command: stub.to_string_lossy().into_owned(),
+            model: "sonnet".into(),
+            env: Default::default(),
+        }),
+        quiet_when_unchanged: true,
+        ..BotConfig::default()
+    };
+    let agent_spec = BotSpec {
+        sources: vec![SourceSpec {
+            id: "agent".into(),
+            adapter: "agent".into(),
+            params: json!({ "instruction": "生成日报" }),
+            ..SourceSpec::default()
+        }],
+        judge: JudgeSpec::default(),
+        routes: vec![RouteSpec {
+            min_severity: Severity::High,
+            channels: vec!["dt_feishu".into()],
+            dedupe: "none".into(),
+            mode: "always".into(),
+            throttle_per_hour: 0,
+        }],
+    };
+    db.upsert_bot_with_spec(
+        "agent_daily",
+        "AI 日报助手",
+        "",
+        "agent_task",
+        true,
+        &agent_cfg,
+        Some(&agent_spec),
+        now,
+    )
+    .unwrap();
+
+    let a1 = run_bot(&db, &paths, "agent_daily", &opts).await.unwrap();
+    assert_eq!(a1.deliveries[0].status, "sent");
+
+    // Second run returns unchanged -> quiet_when_unchanged silences delivery
+    std::fs::write(
+        &stub,
+        r#"#!/bin/sh
+printf '%s\n' '{"type":"system","subtype":"init","session_id":"s-2","model":"sonnet"}'
+printf '%s\n' '{"type":"result","session_id":"s-2","result":"无变化。\n\n<!-- faro:delta=unchanged -->\n<!-- faro:memory -->\nbaseline\n<!-- /faro:memory -->"}'
+"#,
+    )
+    .unwrap();
+    let a2 = run_bot(&db, &paths, "agent_daily", &opts).await.unwrap();
+    assert_eq!(a2.deliveries[0].status, "skipped_unchanged");
+
+    let bodies = feishu_srv.await.unwrap();
+    assert_eq!(bodies.len(), 4);
+    for body_raw in &bodies[..3] {
+        let v: serde_json::Value = serde_json::from_str(body_raw).unwrap();
+        assert_eq!(v["msg_type"], "interactive");
+        assert_eq!(v["card"]["schema"], "2.0");
+        assert_eq!(v["card"]["header"]["template"], "green");
+        assert!(v["card"]["body"]["elements"].is_array());
+        let s = v.to_string();
+        assert!(s.contains("disk_pct = 45"));
+        assert!(s.contains("/dev/disk3s1 45% used (healthy)"));
+    }
+    let agent_v: serde_json::Value = serde_json::from_str(&bodies[3]).unwrap();
+    assert_eq!(agent_v["card"]["schema"], "2.0");
+    assert_eq!(agent_v["card"]["header"]["template"], "green");
+    assert!(agent_v.to_string().contains("今日竞品动态正常汇总"));
+
+    let _ = std::fs::remove_dir_all(dir);
+}

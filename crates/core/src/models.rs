@@ -656,9 +656,22 @@ impl Default for JudgeSpec {
 pub struct RouteSpec {
     pub min_severity: Severity,
     pub channels: Vec<String>,
-    /// fingerprint | day
+    /// fingerprint | day | none
     pub dedupe: String,
+    /// "alerts" (default: only deliver qualifying findings) | "always" (deliver every run result, including normal runs & Agent reports)
+    #[serde(default = "default_route_mode")]
+    pub mode: String,
     pub throttle_per_hour: u32,
+}
+
+fn default_route_mode() -> String {
+    "alerts".to_string()
+}
+
+impl RouteSpec {
+    pub fn is_always(&self) -> bool {
+        self.mode.trim().eq_ignore_ascii_case("always")
+    }
 }
 
 impl Default for RouteSpec {
@@ -667,6 +680,7 @@ impl Default for RouteSpec {
             min_severity: Severity::High,
             channels: vec!["file".to_string()],
             dedupe: "fingerprint".to_string(),
+            mode: default_route_mode(),
             throttle_per_hour: 0,
         }
     }

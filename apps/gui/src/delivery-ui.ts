@@ -23,6 +23,16 @@ function channelLabel(ch: DeliveryChannelMeta): string {
   return state.language === "en-US" ? ch.labelEn : ch.label;
 }
 
+export const ROUTE_MODE_OPTIONS: Array<{ value: "alerts" | "always"; label: string; labelEn: string }> = [
+  { value: "alerts", label: "仅异常 / 命中规则时投递（监控告警）", labelEn: "Only on alerts / matched rules (Monitoring)" },
+  { value: "always", label: "每次运行都投递结果（日报 / 巡检模式）", labelEn: "Deliver every run result (Daily digest)" },
+];
+
+export const ROUTE_ALWAYS_DEDUPE_OPTIONS: Array<{ value: "none" | "day"; label: string; labelEn: string }> = [
+  { value: "none", label: "每次运行都推送", labelEn: "Every run" },
+  { value: "day", label: "每天最多推送一次", labelEn: "At most once per day" },
+];
+
 export const ROUTE_BOUNDARY_OPTIONS: Array<{ value: Severity; label: string }> = [
   { value: "info", label: "全部结论（提示及以上 · 5 级全投递）" },
   { value: "low", label: "低及以上（低 / 中 / 高 / 严重）" },
@@ -230,17 +240,35 @@ export function renderBotDeliverySection(opts: {
   const rows = externalIds.length
     ? externalIds.map((id, i) => renderBotDeliveryTargetRow(id, opts.targets, externalIds.length > 1 || i > 0)).join("")
     : renderBotDeliveryTargetRow("", opts.targets, false);
+  const mode = opts.route.mode === "always" ? "always" : "alerts";
+  const alwaysDedupe = opts.route.dedupe === "day" ? "day" : "none";
 
   return `
     <div class="insp-section">
-      <h4 class="insp-section-title">投递规则 ${helpTip("结论按严重度分 5 级：提示 &lt; 低 &lt; 中 &lt; 高 &lt; 严重。<br />未配自定义告警条件时，执行或请求失败默认记为「高」；选「高及以上」即「高」和「严重」都会触发投递。<br />同一问题按内容指纹去重：内容没变不重发，变了才发。")}</h4>
+      <h4 class="insp-section-title">投递规则 ${helpTip("支持两种模式：<br />1. <b>监控告警</b>：仅在命中告警条件并达到最低级别时投递，按内容指纹去重；<br />2. <b>日报 / 巡检模式</b>：即使运行正常无告警，也会把脚本输出或 AI 报告推送出去。<br />飞书、钉钉、推推会发送交互卡片，企业微信发送彩色 Markdown。")}</h4>
       ${opts.legacy ? "" : `
         <div class="field" style="margin:0 0 10px">
-          <label style="font-size:11px">触发投递边界</label>
-          <select id="route-minsv">
-            ${ROUTE_BOUNDARY_OPTIONS.map((opt) => `<option value="${opt.value}" ${opt.value === opts.route.min_severity ? "selected" : ""}>${opt.label}</option>`).join("")}
+          <label style="font-size:11px">投递模式</label>
+          <select id="route-mode">
+            ${ROUTE_MODE_OPTIONS.map((opt) => `<option value="${opt.value}" ${opt.value === mode ? "selected" : ""}>${esc(state.language === "en-US" ? opt.labelEn : opt.label)}</option>`).join("")}
           </select>
         </div>
+        ${mode === "always" ? `
+          <div class="field" style="margin:0 0 10px">
+            <label style="font-size:11px">推送频率</label>
+            <select id="route-dedupe">
+              ${ROUTE_ALWAYS_DEDUPE_OPTIONS.map((opt) => `<option value="${opt.value}" ${opt.value === alwaysDedupe ? "selected" : ""}>${esc(state.language === "en-US" ? opt.labelEn : opt.label)}</option>`).join("")}
+            </select>
+            <div class="pref-hint" style="margin-top:4px">正常结果、脚本输出与 AI 分析报告也会推送（若 Agent 开启无变化静默，无新变化时自动跳过）。</div>
+          </div>
+        ` : `
+          <div class="field" style="margin:0 0 10px">
+            <label style="font-size:11px">触发投递边界</label>
+            <select id="route-minsv">
+              ${ROUTE_BOUNDARY_OPTIONS.map((opt) => `<option value="${opt.value}" ${opt.value === opts.route.min_severity ? "selected" : ""}>${opt.label}</option>`).join("")}
+            </select>
+          </div>
+        `}
       `}
       <div class="field" style="margin:0">
         <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:5px">

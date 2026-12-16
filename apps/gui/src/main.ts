@@ -319,13 +319,20 @@ function render(): void {
 
   const editor = state.inspectorCollapsed ? undefined : bot?.id;
   const inspectorScroll = document.querySelector(".insp-body")?.scrollTop ?? 0;
-  const advancedOpen = document.querySelector<HTMLDetailsElement>(".bot-advanced")?.open;
+  const inspectorDetailsOpen = Array.from(
+    document.querySelectorAll<HTMLDetailsElement>(".insp-body details"),
+    (el) => el.open,
+  );
   if (updateRegion("editor", renderRightInspector())) {
     if (editor && bot) {
       bindInspectorEvents(bot);
       if (previousEditor === editor) {
-        document.querySelector(".insp-body")?.scrollTo(0, inspectorScroll);
-        if (advancedOpen) document.querySelector<HTMLDetailsElement>(".bot-advanced")!.open = true;
+        const nextDetails = document.querySelectorAll<HTMLDetailsElement>(".insp-body details");
+        inspectorDetailsOpen.forEach((isOpen, idx) => {
+          if (isOpen && nextDetails[idx]) nextDetails[idx].open = true;
+        });
+        const inspBody = document.querySelector<HTMLElement>(".insp-body");
+        if (inspBody) inspBody.scrollTop = inspectorScroll;
       } else animateIn(document.querySelector(".inspector"), "drawer");
     }
   }
@@ -476,9 +483,13 @@ async function init(): Promise<void> {
           if (countEl) countEl.textContent = String(next.length);
           const elapsedEl = document.getElementById("bot-run-elapsed");
           if (elapsedEl) elapsedEl.textContent = formatElapsedSeconds(state.runningStartedAt[ev.bot_id]);
-          document.querySelectorAll<HTMLElement>(".bot-run-progress-steps span").forEach((el, idx) => {
-            el.classList.toggle("active", idx <= stepIdx);
-          });
+          const stepsEl = document.querySelector<HTMLElement>(".bot-run-progress-steps");
+          if (stepsEl && Number(stepsEl.dataset.stepIdx ?? "-1") !== stepIdx) {
+            stepsEl.dataset.stepIdx = String(stepIdx);
+            stepsEl.querySelectorAll<HTMLElement>("span").forEach((el, idx) => {
+              el.classList.toggle("active", idx <= stepIdx);
+            });
+          }
         } else if (!state.selectedSnapshot) {
           render();
         }

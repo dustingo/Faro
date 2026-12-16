@@ -195,12 +195,12 @@ export function renderBotTimeline(bot: BotRecord): string {
             <span id="bot-run-caption" class="bot-run-progress-caption">${esc(latestMsg)}</span>
           </div>
           <div class="bot-run-progress-track"><span></span></div>
-          <div class="bot-run-progress-steps">
+          <div class="bot-run-progress-steps" data-step-idx="${stepIdx}">
             <span class="${stepIdx >= 0 ? "active" : ""}">${t("开始执行", "Start")}</span>
             <span class="${stepIdx >= 1 ? "active" : ""}">${t("处理任务", "Process")}</span>
             <span class="${stepIdx >= 2 ? "active" : ""}">${t("生成结果")}</span>
           </div>
-          <details class="bot-run-log-details">
+          <details class="bot-run-log-details" open>
             <summary>${t("执行日志", "Execution log")} (<span id="bot-run-log-count" class="num">${logs.length}</span>)</summary>
             <div id="bot-run-log" class="bot-run-log">${renderRunLogRows(logs)}</div>
           </details>
