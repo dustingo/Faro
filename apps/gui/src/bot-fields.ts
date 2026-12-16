@@ -130,7 +130,9 @@ export function parseEnvText(raw: string, validate = false): Record<string, stri
         while (j < line.length && (line[j] === " " || line[j] === "\t" || line[j] === ";")) j += 1;
         const rest = line.slice(j);
         const seg = line.slice(start, i).trim();
-        if (seg.includes("=") && /^(?:export\s+)?[A-Za-z_][A-Za-z_0-9]*=/.test(rest)) {
+        const isExportNext = /^export\s+[A-Za-z_][A-Za-z_0-9]*=/.test(rest);
+        const isCompactPair = !/\s/.test(seg) && /^[A-Za-z_][A-Za-z_0-9]*=/.test(rest);
+        if (seg.includes("=") && (isExportNext || isCompactPair)) {
           out.push(seg);
           start = j;
           i = j;

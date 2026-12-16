@@ -80,4 +80,12 @@ describe("environment variable parser", () => {
       },
     );
   });
+
+  it("does not split GIT_SSH_COMMAND values containing -o Key=Value options", () => {
+    const cmd = "ssh -o Hostname=ssh.github.com -o Port=443 -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10";
+    assert.deepEqual(
+      { ...parseEnvText(`GIT_SSH_COMMAND=${cmd}`, true) },
+      { GIT_SSH_COMMAND: cmd },
+    );
+  });
 });
