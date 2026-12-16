@@ -144,6 +144,7 @@ const MESSAGES: Record<string, Message> = {
   "失败": { zh: "失败", en: "Failed" },
   "标准输出": { zh: "标准输出", en: "Standard output" },
   "错误输出": { zh: "错误输出", en: "Error output" },
+  "诊断输出 (stderr)": { zh: "诊断输出 (stderr)", en: "Diagnostic output (stderr)" },
   "输出已截断": { zh: "输出已截断", en: "Output truncated" },
   "这次运行没有输出。": { zh: "这次运行没有输出。", en: "This run produced no output." },
   "无更多执行详情": { zh: "无更多执行详情", en: "No more execution details" },

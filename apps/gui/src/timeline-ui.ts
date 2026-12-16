@@ -89,9 +89,15 @@ export function renderScriptOutput(payload: Record<string, unknown>, prioritizeS
     typeof payload.stdout === "string" && payload.stdout.trim()
       ? `<div class="task-log"><h3>${t("标准输出")}</h3><pre>${esc(payload.stdout)}</pre></div>`
       : "";
+  const stderrIsError =
+    prioritizeStderr ||
+    (typeof payload.exit_code === "number" && payload.exit_code !== 0) ||
+    (typeof payload.error === "string" && payload.error.trim().length > 0);
   const stderrBlock =
     typeof payload.stderr === "string" && payload.stderr.trim()
-      ? `<div class="task-log task-log-err"><h3>${t("错误输出")}</h3><pre>${esc(payload.stderr)}</pre></div>`
+      ? `<div class="task-log ${stderrIsError ? "task-log-err" : "task-log-diag"}"><h3>${
+          stderrIsError ? t("错误输出") : t("诊断输出 (stderr)", "Diagnostic output (stderr)")
+        }</h3><pre>${esc(payload.stderr)}</pre></div>`
       : "";
   const parts = prioritizeStderr ? stderrBlock + stdoutBlock : stdoutBlock + stderrBlock;
   return `<div class="task-result">

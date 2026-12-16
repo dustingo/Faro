@@ -2162,6 +2162,10 @@ body.is-col-resizing * {
   color: var(--crit);
 }
 
+.task-log-diag h3 {
+  color: var(--ink-secondary);
+}
+
 .rail-hist-badge {
   display: inline-flex;
   align-items: center;

@@ -808,18 +808,146 @@ pub fn build_tuitui_card(
     }
 }
 
-pub fn build_tuitui_markdown(msg: &NotificationMessage) -> String {
-    let trimmed = msg.markdown.trim();
-    if trimmed.starts_with("# ") {
-        trimmed.to_string()
-    } else if msg.summary_line.trim().is_empty() {
-        format!("# {} ({})\n\n{}", msg.bot_name, msg.digest_date, trimmed)
-    } else {
-        format!(
-            "# {} ({})\n\n> {}\n\n{}",
-            msg.bot_name, msg.digest_date, msg.summary_line, trimmed
-        )
+pub fn tuitui_should_use_interactive(msg: &NotificationMessage) -> bool {
+    if msg.items.is_empty() || msg.is_normal_report || msg.items.len() > 3 {
+        return false;
     }
+    msg.items.iter().all(|item| {
+        let trimmed = item.summary.trim();
+        let line_count = trimmed.lines().filter(|l| !l.trim().is_empty()).count();
+        line_count <= 2 && trimmed.chars().count() <= 120
+    })
+}
+
+fn format_tuitui_cli_meta(first_line: &str) -> String {
+    let parts: Vec<String> = first_line
+        .split(" · ")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|seg| {
+            if let Some((k, v)) = seg.split_once('：') {
+                if k == "指标" {
+                    format!("**{k}**：`{v}`")
+                } else {
+                    format!("**{k}**：{v}")
+                }
+            } else if let Some(v) = seg.strip_prefix("耗时 ") {
+                format!("**耗时**：{v}")
+            } else if seg.starts_with("退出码 ") {
+                format!("**状态**：`{seg}`")
+            } else {
+                seg.to_string()
+            }
+        })
+        .collect();
+    if parts.is_empty() {
+        first_line.to_string()
+    } else {
+        parts.join(" ｜ ")
+    }
+}
+
+fn looks_like_rich_markdown(text: &str) -> bool {
+    text.contains("**")
+        || text.lines().any(|line| {
+            let t = line.trim_start();
+            t.starts_with("```")
+                || t.starts_with("# ")
+                || t.starts_with("## ")
+                || t.starts_with("### ")
+                || t.starts_with("- ")
+                || t.starts_with("* ")
+                || t.starts_with("> ")
+        })
+}
+
+fn append_tuitui_item_summary(md: &mut String, raw_summary: &str) {
+    let summary = raw_summary.trim();
+    if summary.is_empty() {
+        return;
+    }
+    let (first_line, rest) = summary.split_once('\n').unwrap_or((summary, ""));
+    let is_cli_meta = first_line.starts_with("状态：") || first_line.starts_with("退出码 ");
+    if is_cli_meta {
+        md.push_str(&format!("- {}\n", format_tuitui_cli_meta(first_line)));
+        let body = rest.trim();
+        if !body.is_empty() {
+            if looks_like_rich_markdown(body) {
+                md.push_str(&format!("\n{body}\n\n"));
+            } else {
+                md.push_str(&format!("\n```text\n{body}\n```\n\n"));
+            }
+        }
+        return;
+    }
+    if summary.contains('\n') {
+        md.push_str(&format!("\n{summary}\n\n"));
+    } else {
+        md.push_str(&format!("- **详情**：{summary}\n"));
+    }
+}
+
+pub fn build_tuitui_markdown(msg: &NotificationMessage) -> String {
+    if msg.items.is_empty() {
+        let trimmed = msg.markdown.trim();
+        return if trimmed.starts_with("# ") {
+            trimmed.to_string()
+        } else if msg.summary_line.trim().is_empty() {
+            format!("# {} ({})\n\n{}", msg.bot_name, msg.digest_date, trimmed)
+        } else {
+            format!(
+                "# {} ({})\n\n> {}\n\n{}",
+                msg.bot_name, msg.digest_date, msg.summary_line, trimmed
+            )
+        };
+    }
+
+    const MAX_MARKDOWN_ITEMS: usize = 10;
+    let style = message_style(msg);
+    let time_str = short_time(&msg.sent_at);
+    let mut md = format!(
+        "## {} {}\n\n> **概览**：{}\n> **时间**：{}\n\n---\n\n",
+        style.emoji, msg.bot_name, msg.summary_line, time_str
+    );
+
+    for (idx, item) in msg.items.iter().take(MAX_MARKDOWN_ITEMS).enumerate() {
+        let item_style = item_style_for(msg, item);
+        if msg.items.len() > 1 {
+            md.push_str(&format!(
+                "### {}. {} [{}] {}\n\n",
+                idx + 1,
+                item_style.emoji,
+                item_style.label,
+                item.title
+            ));
+        } else {
+            md.push_str(&format!(
+                "### {} [{}] {}\n\n",
+                item_style.emoji, item_style.label, item.title
+            ));
+        }
+        if show_subject(item) {
+            md.push_str(&format!("- **对象**：`{}`\n", item.subject.trim()));
+        }
+        append_tuitui_item_summary(&mut md, &item.summary);
+        if let Some(url) = item.url.as_deref().map(str::trim).filter(|u| is_http_url(u)) {
+            md.push_str(&format!("- **链接**：[查看原文]({url})\n"));
+        }
+        md.push('\n');
+    }
+
+    if msg.items.len() > MAX_MARKDOWN_ITEMS {
+        md.push_str(&format!(
+            "> 其余 {} 条结论请查看 Faro 收件箱\n\n",
+            msg.items.len() - MAX_MARKDOWN_ITEMS
+        ));
+    }
+    md.push_str(&format!("---\n*由 Faro 自动推送 · {time_str}*"));
+    truncate_chars(
+        &md,
+        4000,
+        "\n\n……内容较长已截断，完整内容请查看 Faro 收件箱",
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1064,7 +1192,7 @@ async fn send_tuitui(
         });
     }
 
-    let use_interactive = !msg.items.is_empty();
+    let use_interactive = tuitui_should_use_interactive(msg);
     let (card_opt, text_opt, preview) = if use_interactive {
         let card = build_tuitui_card(msg, sent_ts);
         let preview = serde_json::to_string(&card).unwrap_or_default();
@@ -1650,5 +1778,84 @@ mod tests {
         assert!(build_feishu_payload(&msg_meaningful)
             .to_string()
             .contains("prod-node-1"));
+    }
+
+    #[test]
+    fn tuitui_routes_short_alerts_to_card_and_reports_to_rich_markdown() {
+        let short_alert = sample_finding(Severity::Critical, "服务异常", "svc-1", "连接超时", None);
+        let short_msg = NotificationMessage::from_findings(
+            "b1",
+            "服务探测",
+            "2026-12-16",
+            "2026-12-16T18:00:00+08:00",
+            &[&short_alert],
+        );
+        assert!(tuitui_should_use_interactive(&short_msg));
+
+        let push_body = format!(
+            "状态：正常 · 耗时 8.2s · 指标：ahead_commits = 1\n分支: main | 领先远端: 1 个提交\n\n待推送提交：\nf7b99d7 feat(learning): {}\n\n已成功推送 1 个提交到 origin/main",
+            "detail ".repeat(80)
+        );
+        let normal_msg = NotificationMessage::from_run_report(
+            "faro_push",
+            "Faro 仓库推送",
+            "2026-12-16",
+            "2026-12-16T18:11:40+08:00",
+            "运行正常 · 共完成 1 项检查（无告警）",
+            vec![NotificationItem {
+                severity: Severity::Info,
+                title: "执行结果".into(),
+                subject: String::new(),
+                summary: push_body,
+                url: None,
+                observed_at: Some("2026-12-16T18:11:40+08:00".into()),
+            }],
+        );
+        assert!(!tuitui_should_use_interactive(&normal_msg));
+        let md = build_tuitui_markdown(&normal_msg);
+        assert!(md.contains("## ✅ Faro 仓库推送"));
+        assert!(md.contains("> **概览**：运行正常"));
+        assert!(md.contains("**状态**：正常 ｜ **耗时**：8.2s ｜ **指标**：`ahead_commits = 1`"));
+        assert!(md.contains("```text\n分支: main"));
+        assert!(md.contains("已成功推送 1 个提交到 origin/main"));
+        assert!(md.chars().count() > 600);
+
+        let multiline_alert = sample_finding(
+            Severity::High,
+            "执行失败",
+            "cli#0",
+            "退出码 1 · 耗时 44ms\nfatal: error line 1\nfatal: error line 2",
+            None,
+        );
+        let alert_msg = NotificationMessage::from_findings(
+            "b_fail",
+            "构建任务",
+            "2026-12-16",
+            "2026-12-16T18:00:00+08:00",
+            &[&multiline_alert],
+        );
+        assert!(!tuitui_should_use_interactive(&alert_msg));
+        let alert_md = build_tuitui_markdown(&alert_msg);
+        assert!(alert_md.contains("**状态**：`退出码 1` ｜ **耗时**：44ms"));
+        assert!(alert_md.contains("```text\nfatal: error line 1"));
+
+        let ai_report = NotificationMessage::from_run_report(
+            "ai_daily",
+            "AI 日报",
+            "2026-12-16",
+            "2026-12-16T18:00:00+08:00",
+            "运行正常",
+            vec![NotificationItem {
+                severity: Severity::Info,
+                title: "AI 分析报告".into(),
+                subject: String::new(),
+                summary: "### 今日要点\n- **完成重构**：学习中心上线\n- 新增 CLI 脚本能力".into(),
+                url: None,
+                observed_at: None,
+            }],
+        );
+        let ai_md = build_tuitui_markdown(&ai_report);
+        assert!(ai_md.contains("### 今日要点"));
+        assert!(!ai_md.contains("```text"));
     }
 }
