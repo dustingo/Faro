@@ -61,6 +61,72 @@ export function openContextMenu(menu: ContextMenuState): void {
   requestRender();
 }
 
+const hydratedRunBots: string[] = [];
+const hydratingRunIds = new Set<string>();
+const MAX_HYDRATED_BOTS = 4;
+
+function isSlimRun(run: BotRunRecord | undefined): boolean {
+  return Boolean((run?.output?.payload as Record<string, unknown> | undefined)?._slim);
+}
+
+function dehydrateRun(run: BotRunRecord): BotRunRecord {
+  const payload: Record<string, unknown> = { ...(run.output.payload ?? {}), _slim: true };
+  if (Array.isArray(payload.observations)) {
+    payload.observations = payload.observations.map((obs) => {
+      if (!obs || typeof obs !== "object") return obs;
+      const o = obs as Record<string, unknown>;
+      if (!o.payload || typeof o.payload !== "object") return o;
+      const p = { ...(o.payload as Record<string, unknown>) };
+      for (const k of ["stdout", "stderr", "text", "raw"]) delete p[k];
+      return { ...o, payload: p };
+    });
+  }
+  return { ...run, output: { ...run.output, markdown: "", payload } };
+}
+
+function pruneInactiveMemory(keepBotId?: string): void {
+  const currentId = keepBotId ?? activeBot()?.id;
+  for (const id of Object.keys(state.runLogs)) {
+    if (id !== currentId && !state.runningBots.has(id)) delete state.runLogs[id];
+  }
+  while (hydratedRunBots.length > MAX_HYDRATED_BOTS) {
+    const idx = hydratedRunBots.findIndex((id) => id !== currentId && !state.runningBots.has(id));
+    if (idx < 0) break;
+    const [evictId] = hydratedRunBots.splice(idx, 1);
+    const old = state.latestRuns[evictId];
+    if (old && !isSlimRun(old)) state.latestRuns[evictId] = dehydrateRun(old);
+  }
+}
+
+function recordHydratedBot(botId: string): void {
+  const idx = hydratedRunBots.indexOf(botId);
+  if (idx >= 0) hydratedRunBots.splice(idx, 1);
+  hydratedRunBots.push(botId);
+  pruneInactiveMemory(botId);
+}
+
+export async function ensureRunHydrated(botId: string): Promise<void> {
+  const latest = state.latestRuns[botId];
+  if (!latest || !isSlimRun(latest) || hydratingRunIds.has(botId)) {
+    if (latest && !isSlimRun(latest)) recordHydratedBot(botId);
+    return;
+  }
+  hydratingRunIds.add(botId);
+  const expectedId = latest.id;
+  try {
+    const full = await api.readRun(botId, expectedId);
+    if (state.latestRuns[botId]?.id === expectedId) {
+      state.latestRuns[botId] = full;
+      recordHydratedBot(botId);
+      if (state.center.kind === "bot" && state.center.botId === botId) requestRender();
+    }
+  } catch {
+    // Run may have been deleted/pruned between bootstrap and hydration.
+  } finally {
+    hydratingRunIds.delete(botId);
+  }
+}
+
 // Present the cached result immediately. Never let a late history read change navigation.
 export async function showBot(id: string, finding: string | null = null): Promise<void> {
   state.center = { kind: "bot", botId: id };
@@ -70,7 +136,9 @@ export async function showBot(id: string, finding: string | null = null): Promis
   state.editDraft = null;
   state.contextMenu = null;
   state.cfgNotifyExpanded = null;
+  pruneInactiveMemory(id);
   requestRender();
+  void ensureRunHydrated(id);
   const latest = state.latestRuns[id];
   if (latest && !state.runningBots.has(id) && state.entries.some(e => e.id === latest.id && !e.read)) {
     try {
@@ -167,6 +235,7 @@ export async function runBot(botId: string): Promise<void> {
     state.status = res.status;
     state.scheduler = res.scheduler;
     state.latestRuns[botId] = res.run;
+    recordHydratedBot(botId);
     if (activeBot()?.id===botId && !state.selectedSnapshot && document.hasFocus() && res.run.id>0) {
       await api.markRun(botId,res.run.id,{read:true}).catch(err=>notify(String(err)));
     }
@@ -553,7 +622,15 @@ export async function refreshWorkspace(): Promise<void> {
   state.schedules = boot.schedules;
   state.settings = boot.settings;
   if (state.language !== getLanguage()) state.language = getLanguage();
-  state.latestRuns = boot.latest_runs;
+  const prevRuns = state.latestRuns;
+  const nextRuns = boot.latest_runs;
+  for (const [id, run] of Object.entries(nextRuns)) {
+    const prev = prevRuns[id];
+    if (prev && prev.id === run.id && !isSlimRun(prev) && isSlimRun(run)) {
+      nextRuns[id] = prev;
+    }
+  }
+  state.latestRuns = nextRuns;
   state.status = boot.status;
   state.scheduler = boot.scheduler;
   state.reportsDir = boot.reports_dir;
@@ -562,5 +639,10 @@ export async function refreshWorkspace(): Promise<void> {
     if (state.bots[0]) {
       state.center = { kind: "bot", botId: state.bots[0].id };
     }
+  }
+  if (state.center.kind === "bot") {
+    const curId = (state.center as { botId: string }).botId;
+    pruneInactiveMemory(curId);
+    void ensureRunHydrated(curId);
   }
 }

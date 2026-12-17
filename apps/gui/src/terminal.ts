@@ -24,6 +24,7 @@ const LIGHT_THEME: ITheme = {
 let hostEl: HTMLDivElement | null = null;
 let term: Terminal | null = null;
 let fitAddon: FitAddon | null = null;
+let webglAddon: import("@xterm/addon-webgl").WebglAddon | null = null;
 let resizeObserver: ResizeObserver | null = null;
 let activeSessionId: string | null = null;
 let launchQueue = Promise.resolve();
@@ -45,7 +46,11 @@ async function enableGpu(terminal: Terminal) {
     if (term !== terminal || !terminal.element?.isConnected) return;
     const renderer = new WebglAddon();
     addon = renderer;
-    renderer.onContextLoss(() => renderer.dispose());
+    webglAddon = renderer;
+    renderer.onContextLoss(() => {
+      if (webglAddon === renderer) webglAddon = null;
+      renderer.dispose();
+    });
     terminal.loadAddon(renderer);
   } catch {
     // The built-in DOM renderer also works on WebViews without WebGL2.
@@ -70,7 +75,7 @@ export function attachTerminal(
       fontSize,
       lineHeight: 1.26,
       fontFamily: 'ui-monospace, "SF Mono", Menlo, Consolas, monospace',
-      scrollback: 5000,
+      scrollback: 2000,
       theme: theme === "light" ? LIGHT_THEME : DARK_THEME,
     });
     term.loadAddon(fitAddon);
@@ -253,6 +258,8 @@ function releaseTerminal(): void {
   }
   resizeObserver?.disconnect();
   resizeObserver = null;
+  webglAddon?.dispose();
+  webglAddon = null;
   term?.dispose();
   term = null;
   fitAddon = null;

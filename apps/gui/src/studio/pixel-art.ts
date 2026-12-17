@@ -2,6 +2,19 @@ import { buildColorMap, resolveAnimalSpecies } from "./animal-sprites";
 import type { BotRole } from "./types";
 
 const cache = new Map<string, HTMLCanvasElement>();
+const MAX_SPRITE_CACHE = 256;
+
+function cacheSprite(key: string, sprite: HTMLCanvasElement): void {
+  if (cache.size >= MAX_SPRITE_CACHE) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+  cache.set(key, sprite);
+}
+
+export function clearSpriteCache(): void {
+  cache.clear();
+}
 
 function compileSprite(rows: string[], pal: Record<string, string>): HTMLCanvasElement {
   const h = rows.length;
@@ -286,7 +299,7 @@ export function getPonySprite(
 
   const pal = buildColorMap(species.palette, roleAccentColor(role));
   const sprite = compileSprite(rows, pal);
-  cache.set(key, sprite);
+  cacheSprite(key, sprite);
   return sprite;
 }
 

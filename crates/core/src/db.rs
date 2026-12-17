@@ -1,5 +1,6 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -183,6 +184,40 @@ CREATE TABLE IF NOT EXISTS bot_memory (
 );
 "#;
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct DbFileIdentity {
+    path: PathBuf,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(not(unix))]
+    created_len: u64,
+}
+
+static INITIALIZED_DBS: OnceLock<Mutex<HashSet<DbFileIdentity>>> = OnceLock::new();
+
+fn db_file_identity(path: &Path) -> Option<DbFileIdentity> {
+    let canonical = std::fs::canonicalize(path).ok()?;
+    let meta = std::fs::metadata(&canonical).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(DbFileIdentity {
+            path: canonical,
+            dev: meta.dev(),
+            ino: meta.ino(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Some(DbFileIdentity {
+            path: canonical,
+            created_len: meta.len(),
+        })
+    }
+}
+
 #[derive(Clone)]
 pub struct Database {
     db_path: PathBuf,
@@ -191,6 +226,13 @@ pub struct Database {
 impl Database {
     pub fn open(db_path: impl AsRef<Path>) -> Result<Self> {
         let path = db_path.as_ref().to_path_buf();
+        if let Some(ident) = db_file_identity(&path) {
+            if let Ok(guard) = INITIALIZED_DBS.get_or_init(Default::default).lock() {
+                if guard.contains(&ident) {
+                    return Ok(Self { db_path: path });
+                }
+            }
+        }
         if let Some(parent) = path.parent() {
             let existed = parent.exists();
             std::fs::create_dir_all(parent)
@@ -208,6 +250,11 @@ impl Database {
             let sidecar_path = PathBuf::from(sidecar);
             if sidecar_path.exists() {
                 crate::privacy::enforce_private_file(&sidecar_path);
+            }
+        }
+        if let Some(ident) = db_file_identity(&db.db_path) {
+            if let Ok(mut guard) = INITIALIZED_DBS.get_or_init(Default::default).lock() {
+                guard.insert(ident);
             }
         }
         Ok(db)
@@ -244,13 +291,20 @@ impl Database {
             .with_context(|| format!("failed to open sqlite db {}", self.db_path.display()))?;
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.execute_batch(
-            "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;",
+            "PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON; PRAGMA cache_size=-4000;",
         )?;
         Ok(conn)
     }
 
+    pub fn maintenance_checkpoint(&self) -> Result<()> {
+        let conn = self.connect()?;
+        conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE); PRAGMA optimize;")?;
+        Ok(())
+    }
+
     fn init_schema(&self) -> Result<()> {
         let mut conn = self.connect()?;
+        conn.execute_batch("PRAGMA journal_mode=WAL;")?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tx.execute_batch(SCHEMA_SQL)?;
         // Additive migrations for databases created before a column existed.
@@ -921,8 +975,9 @@ impl Database {
              FROM bot_runs r JOIN bots b ON b.id = r.bot_id
              WHERE ?1 = '' OR instr(lower(b.name),lower(?1)) OR instr(lower(r.excerpt),lower(?1))
                 OR instr(lower(r.error),lower(?1)) OR instr(r.finished_at,?1)
-                OR EXISTS (SELECT 1 FROM json_tree(CASE WHEN json_valid(r.digest_json) THEN r.digest_json ELSE '{}' END)
-                           WHERE type='text' AND instr(lower(atom),lower(?1)))
+                OR (instr(lower(r.digest_json),lower(?1)) > 0
+                    AND EXISTS (SELECT 1 FROM json_tree(CASE WHEN json_valid(r.digest_json) THEN r.digest_json ELSE '{}' END)
+                                WHERE type='text' AND instr(lower(atom),lower(?1))))
              ORDER BY r.id DESC")?;
         let rows = stmt.query_map([query.trim()], |row| {
             Ok(serde_json::json!({
@@ -1118,6 +1173,16 @@ impl Database {
         for r in rows {
             let rec = r?;
             map.insert(rec.bot_id.clone(), rec);
+        }
+        Ok(map)
+    }
+
+    /// Lightweight variant for workspace bootstrap: preserves status, findings, delta, and
+    /// metadata while stripping bulky markdown/stdout/stderr/text payloads for lazy hydration.
+    pub fn get_latest_bot_runs_slim_map(&self) -> Result<HashMap<String, BotRunRecord>> {
+        let mut map = self.get_latest_bot_runs_map()?;
+        for rec in map.values_mut() {
+            slim_bot_run(rec);
         }
         Ok(map)
     }
@@ -1846,4 +1911,111 @@ fn row_to_schedule_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduleRec
         created_at: r.get("created_at")?,
         updated_at: r.get("updated_at")?,
     })
+}
+
+fn slim_bot_run(rec: &mut BotRunRecord) {
+    rec.output.markdown.clear();
+    if !rec.output.payload.is_object() {
+        rec.output.payload = serde_json::json!({});
+    }
+    if let Some(root) = rec.output.payload.as_object_mut() {
+        if let Some(obs_list) = root.get_mut("observations").and_then(Value::as_array_mut) {
+            for obs in obs_list {
+                if let Some(payload) = obs.get_mut("payload").and_then(Value::as_object_mut) {
+                    for bulky in ["stdout", "stderr", "text", "raw"] {
+                        payload.remove(bulky);
+                    }
+                }
+            }
+        }
+        root.insert("_slim".to_string(), Value::Bool(true));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn open_caches_initialized_identity_and_reinitializes_after_recreate() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("cache.db");
+        let db1 = Database::open(&path)?;
+        db1.maintenance_checkpoint()?;
+
+        // Second open on the same file reuses cached initialization cleanly.
+        let db2 = Database::open(&path)?;
+        assert!(db2.list_bots()?.is_empty());
+
+        // Deleting and recreating the DB at the same path re-initializes schema.
+        std::fs::remove_file(&path)?;
+        let db3 = Database::open(&path)?;
+        assert!(db3.list_bots()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn slim_latest_runs_strips_bulky_text_and_keeps_findings() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let db = Database::open(tmp.path().join("slim.db"))?;
+        db.upsert_bot(
+            "b1",
+            "Bot 1",
+            "",
+            "cli_task",
+            true,
+            &BotConfig::default(),
+            "2026-12-17T10:00:00+08:00",
+        )?;
+        let bulky = "line\n".repeat(500);
+        let output = BotRunOutput {
+            kind: "observation".into(),
+            title: "t".into(),
+            summary: "ok".into(),
+            item_count: 1,
+            markdown: bulky.clone(),
+            payload: json!({
+                "task_version": "v1",
+                "findings": [{"id": "f1", "title": "High alert", "severity": "high"}],
+                "observations": [{
+                    "subject": "cli",
+                    "kind": "cli",
+                    "payload": {
+                        "exit_code": 0,
+                        "stdout": bulky,
+                        "stderr": "diag",
+                        "delta": "changed"
+                    }
+                }]
+            }),
+        };
+        db.save_bot_run(
+            "b1",
+            None,
+            "manual",
+            "2026-12-17T10:00:00+08:00",
+            "2026-12-17T10:00:01+08:00",
+            "ok",
+            "2026-12-17",
+            "",
+            "",
+            1,
+            0,
+            false,
+            &output,
+            &[],
+            None,
+        )?;
+        let slim = db.get_latest_bot_runs_slim_map()?;
+        let rec = &slim["b1"];
+        assert!(rec.output.markdown.is_empty());
+        assert_eq!(rec.output.payload["_slim"], json!(true));
+        assert_eq!(rec.output.payload["findings"][0]["id"], "f1");
+        let obs_p = &rec.output.payload["observations"][0]["payload"];
+        assert!(obs_p.get("stdout").is_none());
+        assert!(obs_p.get("stderr").is_none());
+        assert_eq!(obs_p["delta"], "changed");
+        Ok(())
+    }
 }

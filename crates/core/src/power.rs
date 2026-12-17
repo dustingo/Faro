@@ -5,7 +5,8 @@
 //! alive for active Bot runs or optional AC-powered watch mode.
 
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 #[derive(Default)]
 struct PowerState {
@@ -48,11 +49,19 @@ fn spawn_caffeinate() -> Option<Child> {
 }
 
 /// Check whether the Mac is currently on AC power using `pmset -g batt`.
-/// Only called when the user enables AC watch mode.
+/// Cached for 60 seconds so scheduler ticks avoid spawning `pmset` repeatedly.
 pub fn is_on_ac_power() -> bool {
     #[cfg(target_os = "macos")]
     {
-        Command::new("/usr/bin/pmset")
+        static AC_CACHE: OnceLock<Mutex<(Instant, bool)>> = OnceLock::new();
+        if let Some(cache) = AC_CACHE.get() {
+            if let Ok(guard) = cache.lock() {
+                if guard.0.elapsed() < Duration::from_secs(60) {
+                    return guard.1;
+                }
+            }
+        }
+        let on_ac = Command::new("/usr/bin/pmset")
             .args(["-g", "batt"])
             .stdin(Stdio::null())
             .stderr(Stdio::null())
@@ -61,7 +70,12 @@ pub fn is_on_ac_power() -> bool {
             .is_some_and(|out| {
                 let s = String::from_utf8_lossy(&out.stdout);
                 s.contains("AC Power")
-            })
+            });
+        let cell = AC_CACHE.get_or_init(|| Mutex::new((Instant::now(), on_ac)));
+        if let Ok(mut guard) = cell.lock() {
+            *guard = (Instant::now(), on_ac);
+        }
+        on_ac
     }
     #[cfg(not(target_os = "macos"))]
     {

@@ -3848,3 +3848,8 @@ button:focus-visible, summary:focus-visible, .switch input:focus-visible + .slid
   0% { background-position: 200% 0; }
   100% { background-position: -200% 0; }
 }
+body.window-hidden *,
+body.window-hidden *::before,
+body.window-hidden *::after {
+  animation-play-state: paused !important;
+}

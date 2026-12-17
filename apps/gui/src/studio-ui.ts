@@ -28,13 +28,52 @@ let lastFrameMs = 0;
 let resizeObs: ResizeObserver | null = null;
 let idleStrollTimer: number | null = null;
 let idleWake: number | null = null;
+let windowVisible = true;
 const reduced = matchMedia("(prefers-reduced-motion: reduce)");
 
 function wakeStudio(): void {
   if (idleWake !== null) window.clearTimeout(idleWake);
   idleWake = null;
-  if (rafId !== null || document.hidden || !document.getElementById("faro-studio-canvas")) return;
+  if (!windowVisible || rafId !== null || document.hidden || !document.getElementById("faro-studio-canvas")) return;
   rafId = requestAnimationFrame(tick);
+}
+
+function startIdleStrollTimer(): void {
+  if (idleStrollTimer !== null) return;
+  idleStrollTimer = window.setInterval(() => {
+    if (!windowVisible || document.hidden || reduced.matches || !document.getElementById("faro-studio-canvas")) return;
+    if (!world.hasUrgentMotion() && world.triggerIdleStroll()) {
+      wakeStudio();
+    }
+  }, 7000);
+}
+
+function stopIdleTimers(): void {
+  if (idleWake !== null) {
+    window.clearTimeout(idleWake);
+    idleWake = null;
+  }
+  if (rafId !== null) {
+    cancelAnimationFrame(rafId);
+    rafId = null;
+  }
+  if (idleStrollTimer !== null) {
+    window.clearInterval(idleStrollTimer);
+    idleStrollTimer = null;
+  }
+}
+
+export function setStudioWindowVisible(visible: boolean): void {
+  windowVisible = visible;
+  if (!visible) {
+    lastFrameMs = 0;
+    stopIdleTimers();
+    return;
+  }
+  if (document.getElementById("faro-studio-canvas")) {
+    startIdleStrollTimer();
+    wakeStudio();
+  }
 }
 
 function visibilityChanged(): void {
@@ -59,7 +98,7 @@ function drawOnce(canvas: HTMLCanvasElement): void {
 function tick(nowMs: number): void {
   rafId = null;
   const canvas = document.getElementById("faro-studio-canvas") as HTMLCanvasElement | null;
-  if (!canvas || document.hidden) return;
+  if (!canvas || !windowVisible || document.hidden) return;
 
   // Integrate elapsed time in bounded steps, including after a low-rate idle tick.
   let remaining = lastFrameMs ? Math.min(0.2, (nowMs - lastFrameMs) / 1000) : 0;
@@ -333,14 +372,7 @@ export function mountStudio(): void {
   document.addEventListener("visibilitychange", visibilityChanged);
   reduced.addEventListener("change", visibilityChanged);
 
-  if (idleStrollTimer === null) {
-    idleStrollTimer = window.setInterval(() => {
-      if (document.hidden || reduced.matches || !document.getElementById("faro-studio-canvas")) return;
-      if (!world.hasUrgentMotion() && world.triggerIdleStroll()) {
-        wakeStudio();
-      }
-    }, 7000);
-  }
+  if (windowVisible) startIdleStrollTimer();
 
   wakeStudio();
 }
@@ -353,16 +385,13 @@ export function unmountStudio(): void {
   document.removeEventListener("visibilitychange", visibilityChanged);
   reduced.removeEventListener("change", visibilityChanged);
   lastFrameMs = 0;
-  if (idleWake !== null) window.clearTimeout(idleWake);
-  idleWake = null;
-  if (rafId !== null) {
-    cancelAnimationFrame(rafId);
-    rafId = null;
-  }
-  if (idleStrollTimer !== null) {
-    window.clearInterval(idleStrollTimer);
-    idleStrollTimer = null;
-  }
+  stopIdleTimers();
   resizeObs?.disconnect();
   resizeObs = null;
+  const canvas = document.getElementById("faro-studio-canvas") as HTMLCanvasElement | null;
+  if (canvas) {
+    canvas.width = 0;
+    canvas.height = 0;
+  }
+  renderer.disposeBuffers();
 }

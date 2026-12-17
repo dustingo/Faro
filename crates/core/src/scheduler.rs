@@ -581,8 +581,9 @@ pub async fn run_scheduler_loop_with_callbacks<F>(
 ) where
     F: FnMut(ScheduleTickEvent) + Send,
 {
+    let mut last_maintenance = std::time::Instant::now();
     loop {
-        let mut next_wait_secs: u64 = 15;
+        let mut next_wait_secs: u64 = 300;
         if let Ok(db) = Database::open(&paths.db_path) {
             let _ = ensure_initialized(&db, &paths);
             let settings = db.get_settings().unwrap_or_default();
@@ -594,12 +595,15 @@ pub async fn run_scheduler_loop_with_callbacks<F>(
                 controller
                     .power
                     .sync_policy(settings.keep_awake_while_running, watch_active);
+                let max_idle_secs: u64 = if watch_active { 60 } else { 300 };
+                next_wait_secs = max_idle_secs;
 
                 let now = beijing_now();
-                for sched in schedules {
+                let mut ran_any = false;
+                for sched in &schedules {
                     let Some(due_date) = is_schedule_record_due_with_catchup(
                         now,
-                        &sched,
+                        sched,
                         settings.schedule_catch_up_hours,
                     ) else {
                         continue;
@@ -611,6 +615,7 @@ pub async fn run_scheduler_loop_with_callbacks<F>(
                     {
                         continue;
                     }
+                    ran_any = true;
                     let res = execute_schedule(
                         &db,
                         &paths,
@@ -627,7 +632,7 @@ pub async fn run_scheduler_loop_with_callbacks<F>(
                         Ok((runs, status)) if status.is_some() || !runs.is_empty() => {
                             on_event(ScheduleTickEvent {
                                 event: "schedule_run_update".to_string(),
-                                schedule_id: sched.id,
+                                schedule_id: sched.id.clone(),
                                 runs,
                                 status,
                                 error: None,
@@ -637,7 +642,7 @@ pub async fn run_scheduler_loop_with_callbacks<F>(
                         Err(err) => {
                             on_event(ScheduleTickEvent {
                                 event: "schedule_run_err".to_string(),
-                                schedule_id: sched.id,
+                                schedule_id: sched.id.clone(),
                                 runs: Vec::new(),
                                 status: None,
                                 error: Some(err.to_string()),
@@ -645,17 +650,25 @@ pub async fn run_scheduler_loop_with_callbacks<F>(
                         }
                     }
                 }
-            }
-            if let Ok(refreshed) = db.list_schedules() {
-                let now = beijing_now();
-                if let Some(earliest_secs) = refreshed
+                let refreshed = if ran_any {
+                    db.list_schedules().ok()
+                } else {
+                    None
+                };
+                let active_list = refreshed.as_deref().unwrap_or(&schedules);
+                let now_after = if ran_any { beijing_now() } else { now };
+                if let Some(earliest_secs) = active_list
                     .iter()
-                    .filter_map(|s| next_schedule_run_for_record(now, s))
-                    .map(|dt| (dt - now).num_seconds().max(1) as u64)
+                    .filter_map(|s| next_schedule_run_for_record(now_after, s))
+                    .map(|dt| (dt - now_after).num_seconds().max(1) as u64)
                     .min()
                 {
-                    next_wait_secs = earliest_secs.clamp(1, 15);
+                    next_wait_secs = earliest_secs.clamp(1, max_idle_secs);
                 }
+            }
+            if last_maintenance.elapsed() >= std::time::Duration::from_secs(86_400) {
+                let _ = db.maintenance_checkpoint();
+                last_maintenance = std::time::Instant::now();
             }
         }
 

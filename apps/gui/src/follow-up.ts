@@ -151,7 +151,18 @@ async function launch(d: Dock, question?: string) {
       cliId: d.cliId, model: d.model, runtimeId: d.runtimeId, question,
       onFirstOutput: () => { d.hasOutput = true; refresh(); },
       onHint: message => { d.error = message; refresh(); },
-      onExit: () => { d.status = "exited"; d.sessionId = null; refresh(); },
+      onExit: () => {
+        d.status = "exited";
+        d.sessionId = null;
+        refresh();
+        window.setTimeout(() => {
+          if (state.terminalDock === d && d.status === "exited" && (d.layout === "fold" || current()?.id !== d.runId)) {
+            disposeTerminal();
+            state.terminalDock = null;
+            syncFollowUp();
+          }
+        }, 60_000);
+      },
     });
     if (!payload || state.terminalDock !== d) return;
     if (d.status === "starting") {
@@ -271,6 +282,10 @@ function mount(d: Dock) {
     <div class="follow-body"><div id="terminal-wait"></div><div id="terminal-mount"></div></div>`;
   bindSplitter(pane().querySelector<HTMLElement>(".splitter")!);
   function change(layout: Dock["layout"]) {
+    if (layout === "fold" && (d.status === "exited" || d.status === "error")) {
+      end(d.status === "error");
+      return;
+    }
     d.layout = layout;
     syncFollowUp();
     if (layout==="fold") byId("resume-terminal").focus({preventScroll:true});

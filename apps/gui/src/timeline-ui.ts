@@ -261,7 +261,10 @@ export function renderBotTimeline(bot: BotRecord): string {
   let proseHtml = "";
 
   let showWorkDetails = true;
-  if (run.output.kind === "observation") {
+  if ((run.output.payload as { _slim?: boolean } | undefined)?._slim) {
+    showWorkDetails = false;
+    proseHtml = `<p class="pref-hint">${esc(run.output.summary || t("正在加载详细内容…", "Loading details…"))}</p>`;
+  } else if (run.output.kind === "observation") {
     const observations = (run.output.payload?.observations ?? []) as Array<{
       subject: string; source_id: string; kind: string; payload: Record<string, unknown>;
     }>;

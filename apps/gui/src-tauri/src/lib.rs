@@ -242,7 +242,7 @@ async fn bootstrap_workspace(
     let bots = workspace_bots(&db)?;
     let schedules = list_schedules_with_next(&db).map_err(|e| e.to_string())?;
     let settings = db.get_settings().map_err(|e| e.to_string())?;
-    let latest_runs = db.get_latest_bot_runs_map().map_err(|e| e.to_string())?;
+    let latest_runs = db.get_latest_bot_runs_slim_map().map_err(|e| e.to_string())?;
     let status = db.status_summary().map_err(|e| e.to_string())?;
     let scheduler =
         current_scheduler_state(&db, state.scheduler.is_running()).map_err(|e| e.to_string())?;
@@ -940,6 +940,7 @@ fn show_main_window(app: &AppHandle) {
         let _ = win.show();
         let _ = win.unminimize();
         let _ = win.set_focus();
+        let _ = app.emit("window-visibility", true);
     }
 }
 
@@ -1102,6 +1103,7 @@ pub fn run() {
         })
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
+                let _ = window.app_handle().emit("window-visibility", false);
                 let _ = window.hide();
                 api.prevent_close();
             }

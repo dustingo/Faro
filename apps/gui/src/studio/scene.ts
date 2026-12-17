@@ -17,7 +17,7 @@ import {
   getPixelDeskSprite,
 } from "./pixel-props";
 import type { DioramaWorld } from "./sim";
-import type { BotActor, ConduitPacket } from "./types";
+import type { BotActor, ConduitPacket, DeskSlot } from "./types";
 
 function packetPoint(pkt: ConduitPacket): { x: number; y: number } {
   const segs = pkt.path.length - 1;
@@ -77,8 +77,15 @@ function drawRoundedPill(
 
 export class DioramaRenderer {
   private pixelCanvas: HTMLCanvasElement | null = null;
+  private staticCanvas: HTMLCanvasElement | null = null;
+  private staticKey = "";
   private darkBg: HTMLImageElement;
   private lightBg: HTMLImageElement;
+  private darkBgRequested = false;
+  private lightBgRequested = false;
+  private deskById = new Map<string, DeskSlot>();
+  private actorById = new Map<string, BotActor>();
+  private placed: Array<{ x: number; y: number; w: number; h: number }> = [];
   private lastVp: StudioViewport = { scale: 1, offsetX: 0, offsetY: 0 };
   private nameplateRects: Array<{ botId: string; x: number; y: number; w: number; h: number }> = [];
   private onAssetLoadCallback: (() => void) | null = null;
@@ -86,11 +93,42 @@ export class DioramaRenderer {
   constructor() {
     this.darkBg = new Image();
     this.lightBg = new Image();
-    const fire = () => this.onAssetLoadCallback?.();
+    const fire = () => {
+      this.staticKey = "";
+      this.onAssetLoadCallback?.();
+    };
     this.darkBg.onload = fire;
     this.lightBg.onload = fire;
-    this.darkBg.src = officeDarkUrl;
-    this.lightBg.src = officeLightUrl;
+  }
+
+  private ensureBg(theme: "dark" | "light"): HTMLImageElement {
+    if (theme === "light") {
+      if (!this.lightBgRequested) {
+        this.lightBgRequested = true;
+        this.lightBg.src = officeLightUrl;
+      }
+      return this.lightBg;
+    }
+    if (!this.darkBgRequested) {
+      this.darkBgRequested = true;
+      this.darkBg.src = officeDarkUrl;
+    }
+    return this.darkBg;
+  }
+
+  disposeBuffers(): void {
+    if (this.pixelCanvas) {
+      this.pixelCanvas.width = 0;
+      this.pixelCanvas.height = 0;
+      this.pixelCanvas = null;
+    }
+    if (this.staticCanvas) {
+      this.staticCanvas.width = 0;
+      this.staticCanvas.height = 0;
+      this.staticCanvas = null;
+    }
+    this.staticKey = "";
+    this.nameplateRects.length = 0;
   }
 
   setOnAssetLoad(cb: () => void): void {
@@ -148,24 +186,41 @@ export class DioramaRenderer {
     this.lastVp = vp;
     const isLight = theme === "light";
 
-    // 1. Office room pixel backdrop (full-bleed 480x270)
-    const bgImg = isLight ? this.lightBg : this.darkBg;
-    pctx.fillStyle = isLight ? "#ded5c4" : "#222026";
-    pctx.fillRect(0, 0, WORLD_W, WORLD_H);
-    if (bgImg.complete && bgImg.naturalWidth > 0) {
-      pctx.drawImage(bgImg, 0, 0, WORLD_W, WORLD_H);
-    }
-
-    // 2. Orthogonal floor chain cables
-    const deskById = new Map(world.desks.map((d) => [d.botId, d]));
+    // 1–2. Static room backdrop + orthogonal floor cables (cached offscreen unless layout/theme changes)
+    const bgImg = this.ensureBg(theme);
+    const bgLoaded = bgImg.complete && bgImg.naturalWidth > 0 ? 1 : 0;
+    let cableSig = `${theme}:${bgLoaded}:`;
+    this.deskById.clear();
     for (const desk of world.desks) {
-      if (desk.chainUpstreamId) {
-        const up = deskById.get(desk.chainUpstreamId);
-        if (up) {
-          drawFloorCable(pctx, buildOrthogonalCable(up, desk), theme);
+      this.deskById.set(desk.botId, desk);
+      cableSig += `${desk.botId}@${desk.x},${desk.y}>${desk.chainUpstreamId ?? ""};`;
+    }
+    if (!this.staticCanvas) {
+      this.staticCanvas = document.createElement("canvas");
+      this.staticCanvas.width = WORLD_W;
+      this.staticCanvas.height = WORLD_H;
+    }
+    if (this.staticKey !== cableSig) {
+      const sctx = this.staticCanvas.getContext("2d");
+      if (sctx) {
+        sctx.imageSmoothingEnabled = false;
+        sctx.fillStyle = isLight ? "#ded5c4" : "#222026";
+        sctx.fillRect(0, 0, WORLD_W, WORLD_H);
+        if (bgLoaded) {
+          sctx.drawImage(bgImg, 0, 0, WORLD_W, WORLD_H);
         }
+        for (const desk of world.desks) {
+          if (desk.chainUpstreamId) {
+            const up = this.deskById.get(desk.chainUpstreamId);
+            if (up) {
+              drawFloorCable(sctx, buildOrthogonalCable(up, desk), theme);
+            }
+          }
+        }
+        this.staticKey = cableSig;
       }
     }
+    pctx.drawImage(this.staticCanvas, 0, 0);
 
     // 3. Server rack LEDs in upper-right console
     drawServerConsoleLeds(pctx, world.pylons, world.timeSec);
@@ -182,7 +237,11 @@ export class DioramaRenderer {
     }
 
     // 5. Y-sorted Chairs, Ponies, and Desks
-    const actorById = new Map(world.actors.map((a) => [a.botId, a]));
+    this.actorById.clear();
+    for (const actor of world.actors) {
+      this.actorById.set(actor.botId, actor);
+    }
+    const actorById = this.actorById;
     const chairSprite = getPixelChairSprite(theme);
 
     interface DrawItem {
@@ -316,7 +375,8 @@ export class DioramaRenderer {
       y: vp.offsetY + wy * vp.scale,
     });
 
-    const placed: Array<{ x: number; y: number; w: number; h: number }> = [];
+    const placed = this.placed;
+    placed.length = 0;
     const overlaps = (x: number, y: number, w: number, h: number) =>
       placed.some(
         (p) => x < p.x + p.w + 4 && x + w + 4 > p.x && y < p.y + p.h + 3 && y + h + 3 > p.y,

@@ -49,6 +49,7 @@ import { syncFollowUp } from "./follow-up";
 import {
   mountStudio,
   renderCenterStudio,
+  setStudioWindowVisible,
   studioPushChain,
   studioPushProgress,
   studioSyncState,
@@ -361,6 +362,7 @@ function render(): void {
     clampContextMenu();
   }
   desktopSync();
+  syncElapsedTimer();
   previousPage = page;
   if (!settingsOpen || !mountedContentPage) previousResult = result;
   previousEditor = editor;
@@ -375,14 +377,29 @@ setupModelPickers();
 setupConnectionTest();
 registerRender(render);
 
-window.setInterval(() => {
-  const el = document.getElementById("bot-run-elapsed");
-  if (!el) return;
-  const startedAt = Number(el.dataset.startedAt);
-  if (Number.isFinite(startedAt) && startedAt > 0) {
-    el.textContent = formatElapsedSeconds(startedAt);
+let elapsedTimer: number | null = null;
+function syncElapsedTimer(): void {
+  if (state.runningBots.size === 0) {
+    if (elapsedTimer !== null) {
+      window.clearInterval(elapsedTimer);
+      elapsedTimer = null;
+    }
+    return;
   }
-}, 1000);
+  if (elapsedTimer !== null) return;
+  elapsedTimer = window.setInterval(() => {
+    if (state.runningBots.size === 0) {
+      syncElapsedTimer();
+      return;
+    }
+    const el = document.getElementById("bot-run-elapsed");
+    if (!el) return;
+    const startedAt = Number(el.dataset.startedAt);
+    if (Number.isFinite(startedAt) && startedAt > 0) {
+      el.textContent = formatElapsedSeconds(startedAt);
+    }
+  }, 1000);
+}
 
 window.addEventListener("error", (ev) => notify(`界面错误: ${ev.message || "未知错误"}`));
 window.addEventListener("unhandledrejection", (ev) => notify(`异步错误: ${ev.reason ?? "未知错误"}`));
@@ -451,6 +468,10 @@ async function init(): Promise<void> {
   }
 
   try {
+    await api.onWindowVisibility((visible) => {
+      document.body.classList.toggle("window-hidden", !visible);
+      setStudioWindowVisible(visible);
+    });
     await api.onTrayRunNow(() => {
       const b = activeBot();
       if (b) void runBot(b.id);

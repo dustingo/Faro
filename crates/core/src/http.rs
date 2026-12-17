@@ -1,5 +1,6 @@
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
@@ -119,6 +120,44 @@ fn strip_redirect_credentials(headers: &mut HeaderMap, from: &Url, to: &Url) {
     }
 }
 
+type ClientPoolKey = (u64, Option<String>, bool);
+
+fn cached_reqwest_client(
+    timeout_secs: u64,
+    clean_proxy: Option<&str>,
+    allow_private: bool,
+) -> Result<Client> {
+    static POOL: OnceLock<Mutex<HashMap<ClientPoolKey, Client>>> = OnceLock::new();
+    let timeout_clamped = timeout_secs.max(5);
+    let key: ClientPoolKey = (timeout_clamped, clean_proxy.map(str::to_string), allow_private);
+    if let Ok(guard) = POOL.get_or_init(Default::default).lock() {
+        if let Some(client) = guard.get(&key) {
+            return Ok(client.clone());
+        }
+    }
+
+    let mut builder = Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(timeout_clamped))
+        .connect_timeout(Duration::from_secs(10))
+        .redirect(Policy::none());
+
+    if let Some(p) = clean_proxy {
+        builder = builder.proxy(Proxy::all(p).context("invalid egress proxy URL")?);
+    } else if !allow_private {
+        builder = builder.dns_resolver(Arc::new(PublicDns));
+    }
+    let client = builder.build().context("failed to build reqwest client")?;
+
+    if let Ok(mut guard) = POOL.get_or_init(Default::default).lock() {
+        if guard.len() >= 8 {
+            guard.clear();
+        }
+        guard.insert(key, client.clone());
+    }
+    Ok(client)
+}
+
 #[derive(Clone)]
 pub struct HttpClient {
     client: Client,
@@ -140,21 +179,11 @@ impl HttpClient {
         allow_private: bool,
         proxy_filters_destinations: bool,
     ) -> Result<Self> {
-        let mut builder = Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_secs(timeout_secs.max(5)))
-            .connect_timeout(Duration::from_secs(10))
-            .redirect(Policy::none());
-
         let clean_proxy = proxy_url
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        if let Some(p) = &clean_proxy {
-            builder = builder.proxy(Proxy::all(p).context("invalid egress proxy URL")?);
-        } else if !allow_private {
-            builder = builder.dns_resolver(Arc::new(PublicDns));
-        }
-        let client = builder.build().context("failed to build reqwest client")?;
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let client = cached_reqwest_client(timeout_secs, clean_proxy.as_deref(), allow_private)?;
         Ok(Self {
             client,
             timeout: Duration::from_secs(timeout_secs.max(5)),
@@ -362,5 +391,13 @@ mod tests {
         }
         assert!(ordinary.checked_url("https://example.test/").is_err());
         assert!(filtered.checked_url("https://example.test/").is_ok());
+    }
+
+    #[test]
+    fn http_client_reuses_pooled_configuration() {
+        let a = HttpClient::new(15, None, false).unwrap();
+        let b = HttpClient::new(15, None, false).unwrap();
+        assert_eq!(a.timeout, b.timeout);
+        assert_eq!(a.allow_private, b.allow_private);
     }
 }

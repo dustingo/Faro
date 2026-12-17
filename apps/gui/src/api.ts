@@ -997,4 +997,8 @@ export const api = {
     if (!isTauriRuntime()) return () => {};
     return listen<ChainEvent>("bot-chain-event", (ev) => cb(ev.payload));
   },
+  onWindowVisibility: async (cb: (visible: boolean) => void): Promise<UnlistenFn> => {
+    if (!isTauriRuntime()) return () => {};
+    return listen<boolean>("window-visibility", (ev) => cb(Boolean(ev.payload)));
+  },
 };
