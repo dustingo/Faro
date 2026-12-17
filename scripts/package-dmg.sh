@@ -16,6 +16,7 @@ Options:
   --output <path>    Output .dmg path (default: <repo>/dist/<Name>-<Version>-<Arch>.dmg)
   --volname <name>   Mounted DMG volume name (default: CFBundleName from Info.plist)
   --build            Run scripts/package-app.sh first to build the .app bundle
+  --gpui             Build the native GPUI app (forwarded to package-app.sh with --build)
   --skip-checks      Forward --skip-checks to package-app.sh (only with --build)
   -h, --help         Show this help message
 
@@ -35,9 +36,14 @@ OUTPUT_DMG=""
 VOLNAME=""
 RUN_BUILD=0
 SKIP_CHECKS=0
+GPUI=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
+    --gpui)
+      GPUI=1
+      shift
+      ;;
     --app)
       [ $# -ge 2 ] || { echo "ERROR: --app requires an argument" >&2; exit 1; }
       case "$2" in
@@ -103,6 +109,9 @@ if [ "$RUN_BUILD" -eq 1 ]; then
   fi
   if [ "$SKIP_CHECKS" -eq 1 ]; then
     BUILD_ARGS+=(--skip-checks)
+  fi
+  if [ "$GPUI" -eq 1 ]; then
+    BUILD_ARGS+=(--gpui)
   fi
   echo "==> Running package-app.sh first..."
   bash "$ROOT_DIR/scripts/package-app.sh" ${BUILD_ARGS[@]+"${BUILD_ARGS[@]}"}

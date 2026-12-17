@@ -1,0 +1,28 @@
+[package]
+name = "faro_gpui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+faro_core = { path = "../../crates/core" }
+gpui = { version = "=0.3.0", features = ["font-kit"] }
+gpui_platform = { version = "=0.3.0", features = ["font-kit", "runtime_shaders"] }
+gpui-component = "1.0.0"
+anyhow.workspace = true
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+async-channel = "2"
+portable-pty = "0.9"
+alacritty_terminal = "0.26"
+tempfile = "3"
+image = { version = "0.25", default-features = false, features = ["webp", "png"] }
+smallvec = "1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSStatusBar", "NSStatusItem", "NSStatusBarButton", "NSMenu", "NSMenuItem", "NSImage", "NSImageRep", "NSView", "NSControl", "NSButton", "NSCell", "NSResponder", "NSFontDescriptor", "NSApplication", "NSWindow", "NSAlert"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSObject", "NSString", "NSArray", "NSData", "NSGeometry", "NSUserNotification"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["CFCGTypes"] }
