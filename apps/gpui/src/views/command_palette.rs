@@ -15,6 +15,7 @@ use crate::ui;
 #[derive(Clone)]
 enum PaletteChoice {
     Inbox,
+    Overview,
     NewBot,
     Studio,
     Automations,
@@ -34,8 +35,17 @@ fn base_choices(app: &AppState, query: &str) -> Vec<(String, PaletteChoice, Stri
             PaletteChoice::Inbox,
             "⌘I".into(),
         ),
+        (
+            t_en(lang, "数据概览", "Overview"),
+            PaletteChoice::Overview,
+            "⌘4".into(),
+        ),
         (t(lang, "新建 Bot"), PaletteChoice::NewBot, "⌘N".into()),
-        (t(lang, "值班室"), PaletteChoice::Studio, String::new()),
+    ];
+    if app.prefs.studio_enabled {
+        out.push((t(lang, "值班室"), PaletteChoice::Studio, String::new()));
+    }
+    out.extend([
         (
             t(lang, "定时计划"),
             PaletteChoice::Automations,
@@ -46,7 +56,7 @@ fn base_choices(app: &AppState, query: &str) -> Vec<(String, PaletteChoice, Stri
             PaletteChoice::Settings,
             "⌘,".into(),
         ),
-    ];
+    ]);
     for b in &app.bots {
         out.push((
             b.name.clone(),
@@ -170,6 +180,7 @@ impl AppState {
     fn run_palette_choice(&mut self, choice: PaletteChoice, window: &mut Window, cx: &mut Context<Self>) {
         match choice {
             PaletteChoice::Inbox => self.navigate(CenterMode::Inbox, cx),
+            PaletteChoice::Overview => self.navigate(CenterMode::Overview, cx),
             PaletteChoice::NewBot => self.open_create_bot_modal_request(cx),
             PaletteChoice::Studio => self.navigate(CenterMode::Studio, cx),
             PaletteChoice::Automations => self.navigate(CenterMode::Automations, cx),

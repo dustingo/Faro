@@ -34,8 +34,8 @@ use gpui_component::input::{Copy, Cut, Paste, Redo, SelectAll, Undo};
 
 use crate::app::{
     GlobalEscapeAction, NewBotAction, NextBotAction, OpenPaletteAction, OpenSettingsAction,
-    PrevBotAction, QuitAppAction, ShowAutomationsAction, ShowInboxAction, ShowStudioAction,
-    TerminalEscapeAction, ToggleThemeAction,
+    PrevBotAction, QuitAppAction, ShowAutomationsAction, ShowInboxAction, ShowOverviewAction,
+    ShowStudioAction, TerminalEscapeAction, ToggleThemeAction,
 };
 use crate::assets::AppAssets;
 use crate::bridge::Bridge;
@@ -80,6 +80,7 @@ fn main() {
                 KeyBinding::new("cmd-1", ShowStudioAction, None),
                 KeyBinding::new("cmd-2", ShowInboxAction, None),
                 KeyBinding::new("cmd-3", ShowAutomationsAction, None),
+                KeyBinding::new("cmd-4", ShowOverviewAction, None),
                 KeyBinding::new("cmd-i", ShowInboxAction, None),
                 KeyBinding::new("cmd-,", OpenSettingsAction, None),
                 KeyBinding::new("alt-down", NextBotAction, None),
@@ -122,6 +123,7 @@ fn main() {
                     name: "View".into(),
                     disabled: false,
                     items: vec![
+                        MenuItem::action("Overview", ShowOverviewAction),
                         MenuItem::action("Watchroom", ShowStudioAction),
                         MenuItem::action("Inbox", ShowInboxAction),
                         MenuItem::action("Automations", ShowAutomationsAction),

@@ -31,6 +31,7 @@ actions!(
         OpenPaletteAction,
         NewBotAction,
         ShowInboxAction,
+        ShowOverviewAction,
         OpenSettingsAction,
         GlobalEscapeAction,
         TerminalEscapeAction
@@ -521,6 +522,7 @@ impl AppState {
         }
         match effective_center {
             CenterMode::Inbox => views::inbox::render_inbox(self, window, cx),
+            CenterMode::Overview => views::overview::render_overview(self, window, cx),
             CenterMode::Bot { bot_id } => {
                 let bot = self
                     .bots
@@ -786,6 +788,7 @@ impl Render for AppState {
                 .unwrap_or_else(|| t(self.language, "Bot").to_string()),
             CenterMode::Studio => t(self.language, "值班室"),
             CenterMode::Inbox => t_en(self.language, "收件箱", "Inbox"),
+            CenterMode::Overview => t_en(self.language, "数据概览", "Overview"),
             CenterMode::Automations => t(self.language, "定时计划"),
             CenterMode::Settings => t_en(self.language, "全局设置", "Settings"),
         };
@@ -859,35 +862,6 @@ impl Render for AppState {
                                         })),
                                     t_en(self.language, "命令面板 (⌘K)", "Command palette (⌘K)"),
                                 ),
-                            )
-                            .child(
-                                ui::with_tooltip(
-                                    div()
-                                        .id("titlebar-theme")
-                                        .size(px(22.))
-                                        .rounded(px(6.))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .cursor_pointer()
-                                        .hover(move |s| s.bg(pal.hover_bg))
-                                        .child(icons::icon(
-                                            if self.theme == theme::ThemeKind::Dark {
-                                                "sun"
-                                            } else {
-                                                "moon"
-                                            },
-                                            13.,
-                                            pal.ink_secondary,
-                                        ))
-                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                            cx.stop_propagation();
-                                        })
-                                        .on_click(cx.listener(|this, _ev, _window, cx| {
-                                            this.toggle_theme(cx);
-                                        })),
-                                    t_en(self.language, "切换主题", "Toggle theme"),
-                                ),
                             ),
                     ),
             );
@@ -939,7 +913,28 @@ impl Render for AppState {
                     && this.compare.is_none()
                     && this.palette.is_none()
                 {
-                    this.navigate(CenterMode::Studio, cx);
+                    if this.prefs.studio_enabled {
+                        this.navigate(CenterMode::Studio, cx);
+                    } else {
+                        this.settings_section = "general".to_string();
+                        this.toast(t_en(
+                            this.language,
+                            "值班室已在设置中关闭，可在通用设置里开启",
+                            "Watchroom is off. Enable it in General settings.",
+                        ));
+                        this.navigate(CenterMode::Settings, cx);
+                    }
+                }
+            }))
+            .on_action(cx.listener(move |this, _: &ShowOverviewAction, _window, cx| {
+                if launch_done
+                    && this.create_draft.is_none()
+                    && this.schedule_modal.is_none()
+                    && this.confirm_dialog.is_none()
+                    && this.compare.is_none()
+                    && this.palette.is_none()
+                {
+                    this.navigate(CenterMode::Overview, cx);
                 }
             }))
             .on_action(cx.listener(move |this, _: &ShowAutomationsAction, _window, cx| {
@@ -1043,13 +1038,15 @@ impl Render for AppState {
                 }
             }))
             .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _window, cx| {
-                let Some(drag) = this.active_drag else {
+                let Some(drag) = this.active_drag.clone() else {
                     return;
                 };
                 if ev.pressed_button != Some(MouseButton::Left) {
-                    this.prefs.follow_up_split_ratio = this.follow_up_split_ratio;
-                    this.prefs.inspector_width = this.inspector_width;
-                    this.save_prefs();
+                    if !matches!(drag, ActiveDrag::TextareaHeight { .. }) {
+                        this.prefs.follow_up_split_ratio = this.follow_up_split_ratio;
+                        this.prefs.inspector_width = this.inspector_width;
+                        this.save_prefs();
+                    }
                     this.active_drag = None;
                     cx.notify();
                     return;
@@ -1085,15 +1082,31 @@ impl Render for AppState {
                         this.inspector_width = (start_width + (start_x - x)).clamp(280.0, 640.0);
                         cx.notify();
                     }
+                    ActiveDrag::TextareaHeight {
+                        key,
+                        start_y,
+                        start_height,
+                        min_height,
+                    } => {
+                        let y: f32 = ev.position.y.into();
+                        let next_h = crate::state::clamp_textarea_height(
+                            start_height + (y - start_y),
+                            min_height,
+                        );
+                        this.textarea_heights.insert(key, next_h);
+                        cx.notify();
+                    }
                 }
             }))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _ev: &gpui::MouseUpEvent, _window, cx| {
-                    if this.active_drag.take().is_some() {
-                        this.prefs.follow_up_split_ratio = this.follow_up_split_ratio;
-                        this.prefs.inspector_width = this.inspector_width;
-                        this.save_prefs();
+                    if let Some(drag) = this.active_drag.take() {
+                        if !matches!(drag, ActiveDrag::TextareaHeight { .. }) {
+                            this.prefs.follow_up_split_ratio = this.follow_up_split_ratio;
+                            this.prefs.inspector_width = this.inspector_width;
+                            this.save_prefs();
+                        }
                         cx.notify();
                     }
                 }),

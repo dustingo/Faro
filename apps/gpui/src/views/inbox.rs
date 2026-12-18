@@ -4,16 +4,43 @@ use std::rc::Rc;
 use gpui::prelude::*;
 use gpui::{
     div, px, size, AnyElement, Context, FontWeight, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
+    ParentElement, Rgba, SharedString, StatefulInteractiveElement, Styled, Window,
 };
+use chrono::{Datelike, NaiveDate};
 use gpui_component::scroll::Scrollbar;
 use gpui_component::v_virtual_list;
 
 use crate::i18n::{t, t_en, UiLanguage};
+use crate::icons;
 use crate::models::*;
 use crate::state::AppState;
 use crate::theme::{self, Palette};
 use crate::ui;
+
+const INBOX_DAY_HEADER_H: f32 = 42.0;
+const INBOX_RUN_ROW_H: f32 = 104.0;
+
+fn run_status_style(status: &str, pal: &Palette) -> (&'static str, Rgba, Rgba) {
+    match status {
+        "ok" => ("check", pal.ok, pal.ok_tint),
+        "partial" => ("activity", pal.amber, pal.amber_tint),
+        "skipped" => ("clock", pal.ink_muted, pal.pill_bg),
+        _ => ("x", pal.crit, pal.crit_tint),
+    }
+}
+
+fn day_label(day: &str, lang: UiLanguage) -> String {
+    let Ok(date) = NaiveDate::parse_from_str(day, "%Y-%m-%d") else {
+        return day.to_string();
+    };
+    if lang == UiLanguage::En {
+        const WD: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+        format!("{day} · {}", WD[date.weekday().num_days_from_monday() as usize])
+    } else {
+        const WD: [&str; 7] = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"];
+        format!("{day} · {}", WD[date.weekday().num_days_from_monday() as usize])
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum RunRowsSection {
@@ -136,16 +163,22 @@ pub fn render_inbox(
 
     let tools = div()
         .flex()
-        .flex_wrap()
         .items_center()
-        .gap(px(8.))
-        .my(px(8.))
-        .child(segmented)
+        .justify_between()
+        .gap(px(10.))
+        .my(px(10.))
         .child(
             div()
-                .text_size(px(13.))
-                .text_color(pal.ink_muted)
-                .child(count_label),
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .child(segmented)
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .text_color(pal.ink_muted)
+                        .child(count_label),
+                ),
         )
         .child(
             ui::button(
@@ -155,6 +188,8 @@ pub fn render_inbox(
                 ui::BtnKind::Ghost,
                 false,
             )
+            .h(px(30.))
+            .px(px(10.))
             .on_click(cx.listener(|this, _ev, _window, _cx| {
                 this.bridge.bootstrap();
                 this.bridge.refresh_entries();
@@ -170,8 +205,8 @@ pub fn render_inbox(
         .max_w(px(1080.))
         .mx_auto()
         .px(px(32.))
-        .pt(px(26.))
-        .pb(px(16.))
+        .pt(px(22.))
+        .pb(px(18.))
         .child(tools);
     wrap = wrap.child(rows);
     wrap.into_any_element()
@@ -188,16 +223,41 @@ pub fn render_run_rows(
     let lang = app.language;
     if items.is_empty() {
         return div()
-            .py(px(40.))
+            .py(px(56.))
             .w_full()
-            .text_center()
-            .text_size(px(13.))
-            .text_color(pal.ink_muted)
-            .child(t_en(
-                lang,
-                "没有符合条件的运行记录",
-                "No matching run records",
-            ))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(8.))
+            .child(
+                div()
+                    .size(px(42.))
+                    .rounded(px(14.))
+                    .bg(pal.pill_bg)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .mb(px(2.))
+                    .child(icons::icon("inbox", 19., pal.ink_muted)),
+            )
+            .child(
+                div()
+                    .text_size(px(14.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(pal.ink)
+                    .child(t_en(lang, "还没有运行报告", "No run reports yet")),
+            )
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .text_color(pal.ink_muted)
+                    .child(t_en(
+                        lang,
+                        "创建 Bot 并点击「立即运行」，结果会出现在这里。",
+                        "Create a Bot and click Run now — reports will appear here.",
+                    )),
+            )
             .into_any_element();
     }
     let rows_data = build_inbox_rows(items, section);
@@ -205,8 +265,8 @@ pub fn render_run_rows(
         rows_data
             .iter()
             .map(|r| match r {
-                RunListRow::DayHeader(_) => size(px(1080.), px(36.)),
-                RunListRow::Run { .. } => size(px(1080.), px(62.)),
+                RunListRow::DayHeader(_) => size(px(1080.), px(INBOX_DAY_HEADER_H)),
+                RunListRow::Run { .. } => size(px(1080.), px(INBOX_RUN_ROW_H)),
             })
             .collect(),
     );
@@ -247,20 +307,26 @@ pub fn render_run_rows(
                     RunListRow::DayHeader(day) => {
                         out.push(
                             div()
-                                .h(px(36.))
+                                .h(px(INBOX_DAY_HEADER_H))
                                 .w_full()
                                 .flex()
                                 .items_end()
-                                .pb(px(6.))
-                                .text_size(px(13.))
-                                .text_color(pal_copy.ink_secondary)
-                                .child(day.clone())
+                                .pb(px(8.))
+                                .gap(px(10.))
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(pal_copy.ink_secondary)
+                                        .child(day_label(day, lang)),
+                                )
+                                .child(div().flex_1().h(px(1.)).mb(px(4.)).bg(pal_copy.hairline))
                                 .into_any_element(),
                         );
                     }
                     RunListRow::Run { entry: row, run_idx } => {
                         let title = if section == RunRowsSection::History {
-                            row.finished_at.get(0..19).unwrap_or("").replace('T', " ")
+                            row.finished_at.get(5..16).unwrap_or("").replace('T', " ")
                         } else {
                             names
                                 .get(&row.bot_id)
@@ -283,22 +349,94 @@ pub fn render_run_rows(
                             other => other.to_string(),
                         };
                         let right_label = if section == RunRowsSection::History {
-                            trigger_label
+                            format!("#{}", row.id)
                         } else {
                             row.finished_at.get(11..16).unwrap_or("").to_string()
                         };
                         let status_label = run_status_label(lang, &row.status);
-                        let status_color =
-                            if section == RunRowsSection::History && is_error_status(&row.status) {
-                                pal_copy.crit
-                            } else {
-                                pal_copy.ink_muted
-                            };
-
+                        let (status_icon, status_fg, status_bg) =
+                            run_status_style(&row.status, &pal_copy);
+                        let is_unread = section == RunRowsSection::Inbox && !row.read;
+                        let focus_count = row.focus_count;
                         let bot_id = row.bot_id.clone();
                         let run_id = row.id;
                         let run_idx = *run_idx;
                         let is_kb_selected = kb_sel == Some(run_idx);
+                        let is_selected = selected == Some(row.id) || is_kb_selected;
+                        let title_color = if is_unread {
+                            pal_copy.ink
+                        } else {
+                            pal_copy.ink_secondary
+                        };
+                        let title_weight = if is_unread {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        };
+                        let excerpt_color = if is_unread {
+                            pal_copy.ink_secondary
+                        } else {
+                            pal_copy.ink_muted
+                        };
+                        let border_color = if is_selected {
+                            pal_copy.sky
+                        } else if is_unread {
+                            pal_copy.hairline_strong
+                        } else {
+                            pal_copy.hairline
+                        };
+
+                        let mut sub_meta = div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .text_size(px(11.))
+                            .text_color(pal_copy.ink_muted)
+                            .child(trigger_label);
+                        if focus_count > 0 {
+                            sub_meta = sub_meta.child(
+                                div()
+                                    .px(px(5.))
+                                    .py(px(1.))
+                                    .rounded(px(5.))
+                                    .bg(pal_copy.amber_tint)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(pal_copy.amber)
+                                    .child(if lang == UiLanguage::En {
+                                        format!("{focus_count} flagged")
+                                    } else {
+                                        format!("{focus_count} 项关注")
+                                    }),
+                            );
+                        }
+                        let right_meta = div()
+                            .flex()
+                            .flex_col()
+                            .items_end()
+                            .justify_center()
+                            .gap(px(5.))
+                            .flex_shrink_0()
+                            .min_w(px(86.))
+                            .child(
+                                div()
+                                    .font_family(theme::mono_font())
+                                    .text_size(px(12.))
+                                    .text_color(pal_copy.ink_secondary)
+                                    .child(right_label),
+                            )
+                            .child(
+                                div()
+                                    .px(px(7.))
+                                    .py(px(2.))
+                                    .rounded(px(6.))
+                                    .bg(status_bg)
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(status_fg)
+                                    .child(status_label),
+                            )
+                            .child(sub_meta);
+
                         let open_btn = div()
                             .id(SharedString::from(format!(
                                 "run-open-{}-{}",
@@ -306,21 +444,21 @@ pub fn render_run_rows(
                             )))
                             .flex_1()
                             .min_w(px(0.))
+                            .h_full()
                             .flex()
                             .items_center()
                             .gap(px(12.))
                             .cursor_pointer()
-                            .when(row.read, |this| this.opacity(0.78))
                             .child(
                                 div()
-                                    .size(px(7.))
-                                    .rounded(px(3.5))
+                                    .size(px(36.))
+                                    .rounded(px(11.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
                                     .flex_shrink_0()
-                                    .bg(if row.read {
-                                        crate::theme::clear()
-                                    } else {
-                                        pal_copy.ink
-                                    }),
+                                    .bg(status_bg)
+                                    .child(icons::icon(status_icon, 16., status_fg)),
                             )
                             .child(
                                 div()
@@ -328,46 +466,49 @@ pub fn render_run_rows(
                                     .min_w(px(0.))
                                     .flex()
                                     .flex_col()
-                                    .gap(px(2.))
+                                    .gap(px(5.))
                                     .child(
                                         div()
-                                            .overflow_hidden()
-                                            .text_ellipsis()
-                                            .whitespace_nowrap()
-                                            .text_size(px(14.))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(pal_copy.ink)
-                                            .child(title),
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(7.))
+                                            .min_w(px(0.))
+                                            .child(
+                                                div()
+                                                    .size(px(6.))
+                                                    .rounded(px(3.))
+                                                    .flex_shrink_0()
+                                                    .bg(if is_unread {
+                                                        pal_copy.sky
+                                                    } else {
+                                                        crate::theme::clear()
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w(px(0.))
+                                                    .overflow_hidden()
+                                                    .text_ellipsis()
+                                                    .whitespace_nowrap()
+                                                    .text_size(px(14.5))
+                                                    .font_weight(title_weight)
+                                                    .text_color(title_color)
+                                                    .child(title),
+                                            ),
                                     )
                                     .child(
                                         div()
+                                            .whitespace_normal()
+                                            .line_clamp(2)
                                             .overflow_hidden()
-                                            .text_ellipsis()
-                                            .whitespace_nowrap()
                                             .text_size(px(13.))
-                                            .text_color(pal_copy.ink_muted)
+                                            .line_height(px(19.))
+                                            .text_color(excerpt_color)
                                             .child(excerpt),
                                     ),
                             )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .items_end()
-                                    .flex_shrink_0()
-                                    .child(
-                                        div()
-                                            .text_size(px(13.))
-                                            .text_color(pal_copy.ink_secondary)
-                                            .child(right_label),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(12.))
-                                            .text_color(status_color)
-                                            .child(status_label),
-                                    ),
-                            )
+                            .child(right_meta)
                             .on_click(cx.listener(move |this, _ev, _window, cx| {
                                 if section == RunRowsSection::Inbox {
                                     this.inbox_selected_index = Some(run_idx);
@@ -392,43 +533,46 @@ pub fn render_run_rows(
                                 }),
                             );
 
-                        let mut row_el = div()
-                            .h(px(62.))
+                        let mut card = div()
+                            .h(px(96.))
                             .w_full()
+                            .rounded(px(13.))
+                            .border_1()
+                            .border_color(border_color)
+                            .bg(pal_copy.well_bg)
                             .flex()
                             .items_center()
-                            .gap(px(2.))
-                            .px(px(8.))
-                            .border_b_1()
-                            .border_color(pal_copy.hairline)
-                            .when(selected == Some(row.id) || is_kb_selected, |this| {
-                                this.bg(pal_copy.hover_bg)
+                            .gap(px(4.))
+                            .px(px(14.))
+                            .when(is_selected, |this| this.bg(pal_copy.hover_bg))
+                            .hover(move |style| {
+                                style
+                                    .bg(pal_copy.hover_bg)
+                                    .border_color(pal_copy.hairline_strong)
                             })
-                            .when(is_kb_selected, |this| {
-                                this.border_l_2().border_color(pal_copy.sky)
-                            })
-                            .hover(move |s| s.bg(pal_copy.hover_bg))
                             .child(open_btn);
                         if section == RunRowsSection::Inbox {
                             let starred = row.starred;
-                            row_el = row_el.child(
+                            card = card.child(
                                 div()
                                     .id(SharedString::from(format!(
                                         "run-star-{}-{}",
                                         row.bot_id, row.id
                                     )))
-                                    .size(px(28.))
-                                    .rounded(px(7.))
+                                    .size(px(30.))
+                                    .rounded(px(9.))
                                     .flex()
                                     .items_center()
                                     .justify_center()
+                                    .flex_shrink_0()
                                     .cursor_pointer()
-                                    .text_size(px(20.))
+                                    .text_size(px(18.))
                                     .text_color(if starred {
                                         pal_copy.amber
                                     } else {
                                         pal_copy.ink_muted
                                     })
+                                    .hover(move |style| style.bg(pal_copy.active_bg))
                                     .child(if starred { "★" } else { "☆" })
                                     .on_click({
                                         let bot_id_star = row.bot_id.clone();
@@ -443,15 +587,25 @@ pub fn render_run_rows(
                                     }),
                             );
                         } else if row.starred {
-                            row_el = row_el.child(
+                            card = card.child(
                                 div()
-                                    .px(px(6.))
-                                    .text_size(px(16.))
+                                    .w(px(22.))
+                                    .flex()
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .text_size(px(15.))
                                     .text_color(pal_copy.amber)
                                     .child("★"),
                             );
                         }
-                        out.push(row_el.into_any_element());
+                        out.push(
+                            div()
+                                .h(px(INBOX_RUN_ROW_H))
+                                .w_full()
+                                .pb(px(8.))
+                                .child(card)
+                                .into_any_element(),
+                        );
                     }
                 }
             }
@@ -485,7 +639,6 @@ mod tests {
             focus_count: 0,
             read: false,
             starred: false,
-            task_version: None,
         }
     }
 

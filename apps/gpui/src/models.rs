@@ -28,8 +28,6 @@ pub struct RunEntry {
     pub starred: bool,
     pub summary: String,
     pub focus_count: i64,
-    #[serde(default)]
-    pub task_version: Option<String>,
 }
 
 impl RunEntry {
@@ -52,6 +50,7 @@ pub enum CenterMode {
     Bot { bot_id: String },
     Studio,
     Inbox,
+    Overview,
     Automations,
     Settings,
 }
@@ -62,6 +61,7 @@ impl CenterMode {
             CenterMode::Bot { .. } => "bot",
             CenterMode::Studio => "studio",
             CenterMode::Inbox => "inbox",
+            CenterMode::Overview => "overview",
             CenterMode::Automations => "automations",
             CenterMode::Settings => "settings",
         }

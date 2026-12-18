@@ -119,12 +119,14 @@ impl Adapter for AgentAdapter {
                     memory_enabled,
                 );
                 let resolved_env = ctx.execution.resolve_environment_with(&rt.env).await?;
+                let session_dir = crate::agent_cli::pi_sessions_dir(&paths.data_dir);
                 let res = crate::agent_cli::execute_cli(crate::agent_cli::CliExecRequest {
                     runtime: rt,
                     bot_id: ctx.bot_id,
                     instruction: &effective_instruction,
                     system_prompt: &system_prompt,
                     cwd: Some(cwd),
+                    session_dir: Some(&session_dir),
                     env: resolved_env.values,
                     text_only: false,
                     timeout_seconds: Some(agent_timeout(ap.timeout_seconds)),

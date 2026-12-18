@@ -29,7 +29,7 @@ backup="$HOME/Faro-backups/$(date +%Y%m%d-%H%M%S)/faro.db"
 python3 scripts/store-copy.py "$db" "$backup"
 ```
 
-数据库包含 Bot、配置、计划、运行记录和收藏。请另外备份报告目录、运行目录、外部脚本与自行指定的输出目录。模型账号、系统钥匙串与 CLI 原生会话不包含在 SQLite 备份中。工位位置和主题保存在 WebView 中。
+数据库包含 Bot、配置、计划、运行记录和收藏。请另外备份报告目录、运行目录、外部脚本与自行指定的输出目录。模型账号、系统钥匙串与 CLI 原生会话不包含在 SQLite 备份中。工位位置、主题与值班室开关保存在本地 `gui_prefs.json` 中。
 
 **兼容性提醒**　若旧库包含早期版本的钥匙串加密配置（`faro-sealed-v1:`），首次打开新版时会在原账户登录钥匙串下自动解封一次并转存到 `0600` 权限的 `faro.db`，此后启动不再弹窗。升级前仍建议保留备份。
 
@@ -64,4 +64,4 @@ FARO_DB="$restore/faro.db" ./target/release/faro --data-dir "$restore" schedules
 
 ## 卸载
 
-先从菜单栏退出并停止守护进程，移除自己安装的 Faro.app 和 CLI。默认保留数据。需要彻底清理时，确认备份可恢复后再删除对应数据目录、导出、WebView 偏好与不再使用的 Faro 钥匙串条目。不要移除其他 CLI、模型账号或用户自己的脚本。
+先从菜单栏退出并停止守护进程，移除自己安装的 Faro.app 和 CLI。默认保留数据。需要彻底清理时，确认备份可恢复后再删除对应数据目录、导出、GUI 偏好（`gui_prefs.json`）与不再使用的 Faro 钥匙串条目。不要移除其他 CLI、模型账号或用户自己的脚本。

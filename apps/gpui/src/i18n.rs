@@ -1,4 +1,4 @@
-//! Static UI translations ported 1:1 from apps/gui/src/i18n.ts.
+//! Static UI translations for the native GPUI desktop app.
 //! Learning-center-only entries are intentionally omitted.
 
 use std::collections::HashMap;

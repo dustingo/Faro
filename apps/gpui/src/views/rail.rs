@@ -142,8 +142,9 @@ pub fn render_rail(app: &AppState, window: &mut Window, cx: &mut Context<AppStat
             ),
         );
 
-    // ---- studio tiles (inbox + watchroom; learning center removed) ----
+    // ---- top-level tiles (inbox + overview + optional watchroom) ----
     let inbox_active = matches!(center_kind, CenterMode::Inbox);
+    let overview_active = matches!(center_kind, CenterMode::Overview);
     let studio_active = matches!(center_kind, CenterMode::Studio);
     let tile = |id: &'static str,
                 icon_name: &'static str,
@@ -207,7 +208,7 @@ pub fn render_rail(app: &AppState, window: &mut Window, cx: &mut Context<AppStat
         None
     };
 
-    let tiles = div()
+    let mut tiles = div()
         .flex()
         .flex_col()
         .gap(px(2.))
@@ -228,6 +229,19 @@ pub fn render_rail(app: &AppState, window: &mut Window, cx: &mut Context<AppStat
         )
         .child(
             tile(
+                "rail-overview",
+                "barChart",
+                t_en(lang, "数据概览", "Overview"),
+                overview_active,
+                None,
+            )
+            .on_click(cx.listener(|this, _ev, _window, cx| {
+                this.navigate(CenterMode::Overview, cx);
+            })),
+        );
+    if app.prefs.studio_enabled {
+        tiles = tiles.child(
+            tile(
                 "rail-studio",
                 "radar",
                 t(lang, "值班室"),
@@ -238,6 +252,7 @@ pub fn render_rail(app: &AppState, window: &mut Window, cx: &mut Context<AppStat
                 this.navigate(CenterMode::Studio, cx);
             })),
         );
+    }
 
     // ---- bots tree ----
     let bot_tree = if !app.bots_expanded {

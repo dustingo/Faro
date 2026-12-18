@@ -1,4 +1,4 @@
-//! Pixel Watchroom ("studio") diorama: pure logic ported 1:1 from `apps/gui/src/studio/*.ts`.
+//! Pixel Watchroom ("studio") diorama for the native GPUI desktop app.
 
 pub mod animal_sprites;
 pub mod canvas_view;

@@ -1,7 +1,7 @@
 use gpui::{px, svg, SharedString, Styled, Svg};
 use crate::theme::Palette;
 
-/// Embedded SVG icon paths ported 1:1 from apps/gui/src/icons.ts.
+/// Embedded SVG icon paths for the native GPUI desktop app.
 pub fn icon_paths(name: &str) -> Option<&'static str> {
     Some(match name {
         "maximize" => r#"<path d="M8 3H3v5m13-5h5v5M3 16v5h5m13-5v5h-5"/>"#,
@@ -9,6 +9,8 @@ pub fn icon_paths(name: &str) -> Option<&'static str> {
         "arrowUp" => r#"<path d="M12 20V4M5 11l7-7 7 7"/>"#,
         "inbox" => r#"<path d="M3 13 6 5h12l3 8v6H3z"/><path d="M3 13h5l2 3h4l2-3h5"/>"#,
         "radar" => r#"<circle cx="12" cy="12" r="9"/><path d="M12 12 17.5 6.5"/><circle cx="12" cy="12" r="4.5"/><circle cx="12" cy="12" r="1.2" fill="currentColor" stroke="none"/>"#,
+        "barChart" => r#"<path d="M5 20V11"/><path d="M12 20V4"/><path d="M19 20v-7"/><path d="M3 20h18"/>"#,
+        "alertTriangle" => r#"<path d="M12 4 2.8 19h18.4L12 4z"/><path d="M12 9.5v4"/><circle cx="12" cy="16" r="0.8" fill="currentColor" stroke="none"/>"#,
         "shield" => r#"<path d="M12 3 4.5 6.2v5.4c0 4.6 3.2 8.7 7.5 9.9 4.3-1.2 7.5-5.3 7.5-9.9V6.2L12 3z"/><path d="M12 8.5v4"/><circle cx="12" cy="15.5" r="0.8" fill="currentColor" stroke="none"/>"#,
         "rss" => r#"<path d="M5 19a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3z" fill="currentColor" stroke="none"/><path d="M4 11a9 9 0 0 1 9 9"/><path d="M4 5a15 15 0 0 1 15 15"/>"#,
         "activity" => r#"<path d="M3 12h4l3-7 4 14 3-7h4"/>"#,

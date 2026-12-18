@@ -1,5 +1,4 @@
-//! Native GPUI renderer for the pixel Watchroom ("studio"), ported 1:1 from
-//! apps/gui/src/studio/scene.ts.
+//! Native GPUI renderer for the pixel Watchroom ("studio").
 
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -12,7 +11,7 @@ use gpui::{
     FontWeight, Pixels, Point, RenderImage, Rgba, SharedString, TextAlign, TextRun, Window,
 };
 
-use crate::assets::{decode_image_bytes, rgba_to_render_image, OFFICE_DARK_BYTES, OFFICE_LIGHT_BYTES};
+use crate::assets::{decode_rgba_bytes, rgba_into_render_image, OFFICE_DARK_BYTES, OFFICE_LIGHT_BYTES};
 use crate::studio::layout::{
     build_orthogonal_cable, compute_viewport, seat_for_desk, StudioViewport, WORLD_H, WORLD_W,
 };
@@ -63,23 +62,16 @@ impl StudioCanvasCache {
             StudioTheme::Dark => &mut self.base_dark,
         };
         if slot.is_none() {
-            let decoded = decode_image_bytes(match theme {
+            let bytes = match theme {
                 StudioTheme::Light => OFFICE_LIGHT_BYTES,
                 StudioTheme::Dark => OFFICE_DARK_BYTES,
-            })?;
-            // Decode to raw RGBA so we can nearest-upscale ourselves.
-            let img = image::load_from_memory(match theme {
-                StudioTheme::Light => OFFICE_LIGHT_BYTES,
-                StudioTheme::Dark => OFFICE_DARK_BYTES,
-            })
-            .ok()?;
-            let rgba = img.to_rgba8();
-            let _ = decoded;
-            if rgba.width() == WORLD_W as u32 && rgba.height() == WORLD_H as u32 {
-                *slot = Some(rgba.into_raw());
-            } else {
+            };
+            // Keep raw RGBA so we can nearest-upscale without decoding twice.
+            let (width, height, rgba) = decode_rgba_bytes(bytes)?;
+            if width != WORLD_W as u32 || height != WORLD_H as u32 {
                 return None;
             }
+            *slot = Some(rgba);
         }
         slot.as_deref()
     }
@@ -91,7 +83,7 @@ impl StudioCanvasCache {
             }
         }
         let base = self.base_for(theme)?.to_vec();
-        let image = rgba_to_render_image(WORLD_W as u32, WORLD_H as u32, &base)?;
+        let image = rgba_into_render_image(WORLD_W as u32, WORLD_H as u32, base)?;
         self.backdrop = Some((theme, image.clone()));
         Some(image)
     }
@@ -102,25 +94,28 @@ impl StudioCanvasCache {
                 return Some(bg.image.clone());
             }
         }
-        let base = self.base_for(theme)?.to_vec();
         let w = WORLD_W as u32;
         let h = WORLD_H as u32;
-        let mut up = vec![0u8; (w * k) as usize * (h * k) as usize * 4];
-        let kw = (w * k) as usize;
-        for sy in 0..h as usize {
-            for sx in 0..w as usize {
-                let si = (sy * w as usize + sx) * 4;
-                let pixel = &base[si..si + 4];
-                for dy in 0..k as usize {
-                    let row = (sy * k as usize + dy) * kw;
-                    for dx in 0..k as usize {
-                        let di = (row + sx * k as usize + dx) * 4;
-                        up[di..di + 4].copy_from_slice(pixel);
+        let up = {
+            let base = self.base_for(theme)?;
+            let mut up = vec![0u8; (w * k) as usize * (h * k) as usize * 4];
+            let kw = (w * k) as usize;
+            for sy in 0..h as usize {
+                for sx in 0..w as usize {
+                    let si = (sy * w as usize + sx) * 4;
+                    let pixel = &base[si..si + 4];
+                    for dy in 0..k as usize {
+                        let row = (sy * k as usize + dy) * kw;
+                        for dx in 0..k as usize {
+                            let di = (row + sx * k as usize + dx) * 4;
+                            up[di..di + 4].copy_from_slice(pixel);
+                        }
                     }
                 }
             }
-        }
-        let image = rgba_to_render_image(w * k, h * k, &up)?;
+            up
+        };
+        let image = rgba_into_render_image(w * k, h * k, up)?;
         self.cached_bg = Some(CachedBg {
             theme,
             k,

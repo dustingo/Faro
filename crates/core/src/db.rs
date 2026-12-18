@@ -313,7 +313,6 @@ impl Database {
             ("tools", "exclusive", "INTEGER NOT NULL DEFAULT 0"),
             ("bots", "spec_json", "TEXT"),
             ("bot_runs", "is_read", "INTEGER NOT NULL DEFAULT 0"),
-            ("bot_runs", "task_version", "TEXT"),
             ("schedules", "recurrence", "TEXT NOT NULL DEFAULT ''"),
             ("bot_runs", "starred", "INTEGER NOT NULL DEFAULT 0"),
             ("bot_runs", "excerpt", "TEXT NOT NULL DEFAULT ''"),
@@ -759,6 +758,15 @@ impl Database {
     pub fn delete_bot(&self, bot_id: &str, now_iso: &str) -> Result<bool> {
         let mut conn = self.connect()?;
         let tx = conn.transaction()?;
+        let session_paths = {
+            let mut stmt = tx.prepare(
+                "SELECT digest_json FROM bot_runs WHERE bot_id = ? AND instr(digest_json, 'pi-session-') > 0",
+            )?;
+            let rows = stmt
+                .query_map(params![bot_id], |r| r.get::<_, String>(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            collect_pi_sessions_for_query(rows)
+        };
         let changed = tx.execute("DELETE FROM bots WHERE id = ?", params![bot_id])?;
         if changed > 0 {
             let mut stmt = tx.prepare("SELECT id, bot_ids_json FROM schedules")?;
@@ -780,6 +788,9 @@ impl Database {
             }
         }
         tx.commit()?;
+        if changed > 0 {
+            remove_pi_session_files(session_paths);
+        }
         Ok(changed > 0)
     }
 
@@ -867,8 +878,8 @@ impl Database {
             "INSERT INTO bot_runs (
                bot_id, schedule_id, trigger_type, started_at, finished_at, status,
                digest_date, window_start, window_end, focus_count, secondary_count,
-               all_sources_failed, digest_json, deliveries_json, error, excerpt, task_version
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+               all_sources_failed, digest_json, deliveries_json, error, excerpt
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             params![
                 bot_id,
                 schedule_id,
@@ -885,8 +896,7 @@ impl Database {
                 output_json,
                 deliveries_json,
                 error,
-                excerpt,
-                output.payload["task_version"].as_str()
+                excerpt
             ],
         )?;
         Ok(conn.last_insert_rowid())
@@ -971,7 +981,7 @@ impl Database {
         let conn = self.connect()?;
         let mut stmt = conn.prepare(
             "SELECT r.id, r.bot_id, r.status, r.trigger_type, r.finished_at,
-                    r.is_read, r.starred, r.excerpt, r.focus_count, r.task_version
+                    r.is_read, r.starred, r.excerpt, r.focus_count
              FROM bot_runs r JOIN bots b ON b.id = r.bot_id
              WHERE ?1 = '' OR instr(lower(b.name),lower(?1)) OR instr(lower(r.excerpt),lower(?1))
                 OR instr(lower(r.error),lower(?1)) OR instr(r.finished_at,?1)
@@ -985,48 +995,12 @@ impl Database {
                 "status": row.get::<_, String>(2)?, "trigger_type": row.get::<_, String>(3)?,
                 "finished_at": row.get::<_, String>(4)?, "read": row.get::<_, bool>(5)?,
                 "starred": row.get::<_, bool>(6)?, "summary": row.get::<_, String>(7)?,
-                "focus_count": row.get::<_, i64>(8)?, "task_version": row.get::<_, Option<String>>(9)?
+                "focus_count": row.get::<_, i64>(8)?
             }))
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    pub fn learning_stats(&self) -> Result<Vec<crate::learning::LearningStat>> {
-        use crate::learning::{task_version, LearningStat};
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(
-            "SELECT count(*), count(*) FILTER (WHERE status='ok'),
-                    count(DISTINCT date(finished_at,'+8 hours')),
-                    avg(max(0,unixepoch(finished_at)-unixepoch(started_at))),
-                    count(*) FILTER (WHERE task_version=?2),
-                    count(*) FILTER (WHERE task_version=?2 AND status='ok'),
-                    count(DISTINCT date(finished_at,'+8 hours')) FILTER (WHERE task_version=?2)
-             FROM bot_runs WHERE bot_id=?1 AND status IN ('ok','partial','failed')
-               AND unixepoch(finished_at) BETWEEN unixepoch('now','-30 days') AND unixepoch('now')",
-        )?;
-        self.list_bots()?
-            .iter()
-            .map(|bot| {
-                let version = task_version(bot);
-                let stats = stmt.query_row(params![bot.id, version], |r| {
-                    Ok(LearningStat {
-                        bot_id: bot.id.clone(),
-                        bot_name: bot.name.clone(),
-                        bot_type: bot.bot_type.clone(),
-                        runs: r.get(0)?,
-                        successful_runs: r.get(1)?,
-                        active_days: r.get(2)?,
-                        average_seconds: r.get(3)?,
-                        matched: r.get(4)?,
-                        matched_ok: r.get(5)?,
-                        matched_days: r.get(6)?,
-                        version: version.clone(),
-                    })
-                })?;
-                Ok(stats)
-            })
-            .collect()
-    }
     pub fn mark_run(
         &self,
         bot_id: &str,
@@ -1115,9 +1089,35 @@ impl Database {
         Ok(())
     }
 
+    pub fn list_active_pi_session_paths(&self) -> Result<HashSet<PathBuf>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT digest_json FROM bot_runs WHERE instr(digest_json, 'pi-session-') > 0",
+        )?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut out = HashSet::new();
+        for digest_json in rows {
+            for path in crate::agent_cli::extract_pi_session_paths_from_digest_json(&digest_json) {
+                out.insert(PathBuf::from(path));
+            }
+        }
+        Ok(out)
+    }
+
     pub fn delete_bot_run(&self, bot_id: &str, run_id: i64) -> Result<bool> {
         let mut conn = self.connect()?;
         let tx = conn.transaction()?;
+        let session_paths = {
+            let mut stmt = tx.prepare(
+                "SELECT digest_json FROM bot_runs WHERE id = ? AND bot_id = ? AND instr(digest_json, 'pi-session-') > 0",
+            )?;
+            let rows = stmt
+                .query_map(params![run_id, bot_id], |r| r.get::<_, String>(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            collect_pi_sessions_for_query(rows)
+        };
         let changed = tx.execute(
             "DELETE FROM bot_runs WHERE id = ? AND bot_id = ?",
             params![run_id, bot_id],
@@ -1126,17 +1126,32 @@ impl Database {
             Self::sync_bot_last_run_from_history(&tx, bot_id)?;
         }
         tx.commit()?;
+        if changed > 0 {
+            remove_pi_session_files(session_paths);
+        }
         Ok(changed > 0)
     }
 
     pub fn clear_bot_runs(&self, bot_id: &str) -> Result<usize> {
         let mut conn = self.connect()?;
         let tx = conn.transaction()?;
+        let session_paths = {
+            let mut stmt = tx.prepare(
+                "SELECT digest_json FROM bot_runs WHERE bot_id = ? AND instr(digest_json, 'pi-session-') > 0",
+            )?;
+            let rows = stmt
+                .query_map(params![bot_id], |r| r.get::<_, String>(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            collect_pi_sessions_for_query(rows)
+        };
         let changed = tx.execute("DELETE FROM bot_runs WHERE bot_id = ?", params![bot_id])?;
         if changed > 0 {
             Self::sync_bot_last_run_from_history(&tx, bot_id)?;
         }
         tx.commit()?;
+        if changed > 0 {
+            remove_pi_session_files(session_paths);
+        }
         Ok(changed)
     }
 
@@ -1146,6 +1161,20 @@ impl Database {
         }
         let mut conn = self.connect()?;
         let tx = conn.transaction()?;
+        let session_paths = {
+            let mut stmt = tx.prepare(
+                "SELECT digest_json FROM bot_runs
+                 WHERE bot_id = ? AND starred = 0
+                   AND id NOT IN (
+                     SELECT id FROM bot_runs WHERE bot_id = ? ORDER BY id DESC LIMIT ?
+                   )
+                   AND instr(digest_json, 'pi-session-') > 0",
+            )?;
+            let rows = stmt
+                .query_map(params![bot_id, bot_id, keep_latest as i64], |r| r.get::<_, String>(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            collect_pi_sessions_for_query(rows)
+        };
         let changed = tx.execute(
             "DELETE FROM bot_runs
              WHERE bot_id = ? AND starred = 0
@@ -1158,6 +1187,9 @@ impl Database {
             Self::sync_bot_last_run_from_history(&tx, bot_id)?;
         }
         tx.commit()?;
+        if changed > 0 {
+            remove_pi_session_files(session_paths);
+        }
         Ok(changed)
     }
 
@@ -1932,6 +1964,22 @@ fn slim_bot_run(rec: &mut BotRunRecord) {
     }
 }
 
+fn collect_pi_sessions_for_query(rows: Vec<String>) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for digest_json in rows {
+        for path in crate::agent_cli::extract_pi_session_paths_from_digest_json(&digest_json) {
+            out.push(PathBuf::from(path));
+        }
+    }
+    out
+}
+
+fn remove_pi_session_files(paths: Vec<PathBuf>) {
+    for path in paths {
+        crate::agent_cli::remove_pi_session_file(&path);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1976,7 +2024,6 @@ mod tests {
             item_count: 1,
             markdown: bulky.clone(),
             payload: json!({
-                "task_version": "v1",
                 "findings": [{"id": "f1", "title": "High alert", "severity": "high"}],
                 "observations": [{
                     "subject": "cli",
@@ -2016,6 +2063,121 @@ mod tests {
         assert!(obs_p.get("stdout").is_none());
         assert!(obs_p.get("stderr").is_none());
         assert_eq!(obs_p["delta"], "changed");
+        Ok(())
+    }
+
+    #[test]
+    fn pi_session_files_are_cleaned_on_delete_prune_clear_bot_delete_and_orphan_sweep() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(&data_dir)?;
+        let db = Database::open(data_dir.join("faro.db"))?;
+        let sess_dir = crate::agent_cli::pi_sessions_dir(&data_dir);
+        let legacy_dir = data_dir.join("runs/b1/2026-12-18");
+        std::fs::create_dir_all(&sess_dir)?;
+        std::fs::create_dir_all(&legacy_dir)?;
+
+        for bot_id in ["b1", "b2"] {
+            db.upsert_bot(
+                bot_id,
+                bot_id,
+                "",
+                "agent_task",
+                true,
+                &BotConfig::default(),
+                "2026-12-18T10:00:00+08:00",
+            )?;
+        }
+
+        let make_run = |bot_id: &str, path: &Path| -> Result<i64> {
+            std::fs::write(path, "{}\n")?;
+            let output = BotRunOutput {
+                kind: "observation".into(),
+                title: "t".into(),
+                summary: "ok".into(),
+                item_count: 1,
+                markdown: "ok".into(),
+                payload: json!({
+                    "observations": [{
+                        "subject": "agent_report",
+                        "kind": "agent_text",
+                        "payload": {
+                            "text": "ok",
+                            "session": {
+                                "cli_id": "pi",
+                                "session_id": path.to_string_lossy(),
+                                "cwd": data_dir.to_string_lossy(),
+                                "model": "p/m"
+                            }
+                        }
+                    }]
+                }),
+            };
+            db.save_bot_run(
+                bot_id,
+                None,
+                "manual",
+                "2026-12-18T10:00:00+08:00",
+                "2026-12-18T10:00:01+08:00",
+                "ok",
+                "2026-12-18",
+                "",
+                "",
+                0,
+                0,
+                false,
+                &output,
+                &[],
+                None,
+            )
+        };
+
+        let f_del = sess_dir.join("pi-session-00000001.jsonl");
+        let f_prune_old = sess_dir.join("pi-session-00000002.jsonl");
+        let f_prune_star = sess_dir.join("pi-session-00000003.jsonl");
+        let f_keep_latest = sess_dir.join("pi-session-00000004.jsonl");
+        let f_bot2 = sess_dir.join("pi-session-00000005.jsonl");
+
+        let r_del = make_run("b1", &f_del)?;
+        let _r_old = make_run("b1", &f_prune_old)?;
+        let r_star = make_run("b1", &f_prune_star)?;
+        db.mark_run("b1", r_star, None, Some(true))?;
+        let _r_latest = make_run("b1", &f_keep_latest)?;
+        let _r_b2 = make_run("b2", &f_bot2)?;
+
+        assert!(db.delete_bot_run("b1", r_del)?);
+        assert!(!f_del.exists());
+
+        assert_eq!(db.prune_bot_runs("b1", 1)?, 1);
+        assert!(!f_prune_old.exists());
+        assert!(f_prune_star.exists());
+        assert!(f_keep_latest.exists());
+
+        assert_eq!(db.clear_bot_runs("b1")?, 2);
+        assert!(!f_prune_star.exists());
+        assert!(!f_keep_latest.exists());
+        assert!(f_bot2.exists());
+
+        let orphan_new = sess_dir.join("pi-session-deadbeef.jsonl");
+        let orphan_legacy = legacy_dir.join("pi-session-cafebabe.jsonl");
+        let unrelated = sess_dir.join("notes.jsonl");
+        std::fs::write(&orphan_new, "{}\n")?;
+        std::fs::write(&orphan_legacy, "{}\n")?;
+        std::fs::write(&unrelated, "keep\n")?;
+
+        let swept = crate::agent_cli::cleanup_orphaned_pi_sessions(
+            &db,
+            &data_dir,
+            std::time::Duration::ZERO,
+        )?;
+        assert_eq!(swept, 2);
+        assert!(!orphan_new.exists());
+        assert!(!orphan_legacy.exists());
+        assert!(unrelated.exists());
+        assert!(f_bot2.exists());
+
+        assert!(db.delete_bot("b2", "2026-12-18T10:05:00+08:00")?);
+        assert!(!f_bot2.exists());
         Ok(())
     }
 }

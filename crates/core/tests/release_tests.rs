@@ -80,6 +80,7 @@ async fn stop_real_background_clis() {
             instruction: "Return OK",
             system_prompt: "Do not use tools.",
             cwd: None,
+            session_dir: None,
             text_only: false,
             timeout_seconds: Some(10),
             progress: Some(progress),

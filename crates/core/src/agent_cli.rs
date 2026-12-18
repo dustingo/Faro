@@ -311,57 +311,6 @@ async fn list_codex(path: &Path, path_env: &str) -> Option<Vec<AgentModel>> {
     }
 }
 
-/// Read the native catalog in a neutral directory without submitting a model turn.
-pub async fn discover_skill(cli: &str, name: &str, manifest: &Path) -> anyhow::Result<()> {
-    use anyhow::{ensure, Context};
-    let (path, _, env) = resolve_cli_command(cli)?;
-    let dir = tempfile::tempdir()?;
-    let mut cmd = probe_command(&path, &env);
-    cmd.current_dir(dir.path()).stderr(Stdio::null());
-    let found = tokio::time::timeout(PROBE_TIMEOUT, async {
-        let same_file=|v:&Value|v.as_str().and_then(|p|Path::new(p).canonicalize().ok()).is_some_and(|p|Some(p)==manifest.canonicalize().ok());
-        if cli=="gemini" {
-            let out=cmd.args(["skills","list"]).output().await.ok()?;
-            let text=String::from_utf8_lossy(&out.stdout);
-            return Some(out.status.success() && text.split("\n\n").any(|block|
-                block.lines().any(|l|l.trim()==format!("{name} [Enabled]")) &&
-                block.lines().filter_map(|l|l.trim().strip_prefix("Location:")).any(|p|same_file(&json!(p.trim())))));
-        }
-        let (args,request):(&[&str],Value)=match cli{
-            "codex"=>(&["app-server"],json!({"method":"initialize","id":0,"params":{"clientInfo":{"name":"faro","version":env!("CARGO_PKG_VERSION")}}})),
-            "claude"=>(&["-p","--input-format","stream-json","--output-format","stream-json","--verbose","--no-session-persistence"],json!({"type":"control_request","request_id":"1","request":{"subtype":"initialize"}})),
-            "pi"=>(&["--mode","rpc","--no-session"],json!({"type":"get_commands"})),
-            _=>return None,
-        };
-        let mut child=cmd.args(args).stdin(Stdio::piped()).spawn().ok()?;
-        let mut input=child.stdin.take()?;
-        let mut lines=BufReader::new(child.stdout.take()?).lines();
-        send_json(&mut input,request).await?;
-        match cli{
-            "codex"=>{
-                read_json_reply(&mut lines,|v|v["id"]==0).await?.get("result")?;
-                send_json(&mut input,json!({"method":"initialized"})).await?;
-                send_json(&mut input,json!({"id":1,"method":"skills/list","params":{"cwds":[dir.path()],"forceReload":true}})).await?;
-                let v=read_json_reply(&mut lines,|v|v["id"]==1).await?;
-                Some(v["result"]["data"][0]["skills"].as_array()?.iter().any(|s|s["name"]==name && s["enabled"]!=false && same_file(&s["path"])))
-            }
-            "pi"=>{
-                let v=read_json_reply(&mut lines,|v|v["command"]=="get_commands").await?;
-                Some(v["data"]["commands"].as_array()?.iter().any(|s|s["name"]==format!("skill:{name}") && s["source"]=="skill" && same_file(&s["sourceInfo"]["path"])))
-            }
-            _=>{
-                let v=read_json_reply(&mut lines,|v|v["response"]["request_id"]=="1").await?;
-                Some(v["response"]["response"]["commands"].as_array()?.iter().any(|s|s["name"]==name))
-            }
-        }
-    }).await.context("查询技能列表超时")?.context("CLI 未返回有效的技能列表")?;
-    ensure!(
-        found,
-        "{cli} 未识别该 Skill，请检查 CLI 版本、同名冲突或启用状态"
-    );
-    Ok(())
-}
-
 fn pi_models(stdout: &str) -> Vec<AgentModel> {
     let mut rows = stdout
         .lines()
@@ -802,6 +751,150 @@ pub fn remove_legacy_explore_files(data_dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Stable directory under `data_dir` where managed `pi` session files are stored.
+pub fn pi_sessions_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("sessions").join("pi")
+}
+
+/// Returns true only for Faro-managed `pi-session-<8-hex>.jsonl` filenames.
+pub fn is_faro_pi_session_filename(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    name.len() == 25
+        && name.starts_with("pi-session-")
+        && name.ends_with(".jsonl")
+        && name[11..19].bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Extracts `pi` CLI session file paths recorded in a serialized `BotRunOutput` JSON payload.
+pub fn extract_pi_session_paths_from_digest_json(digest_json: &str) -> Vec<String> {
+    let Ok(root) = serde_json::from_str::<Value>(digest_json) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut push_session = |val: &Value| {
+        if val["cli_id"].as_str().map(str::trim) == Some("pi") {
+            if let Some(sid) = val["session_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                out.push(sid.to_string());
+            }
+        }
+    };
+    let payload = &root["payload"];
+    if let Some(obs) = payload["observations"].as_array() {
+        for item in obs {
+            push_session(&item["payload"]["session"]);
+        }
+    }
+    push_session(&payload["session"]);
+    out
+}
+
+/// Removes a Faro-managed `pi-session-*.jsonl` regular file without following symlinks.
+pub fn remove_pi_session_file(path: &Path) {
+    if !is_faro_pi_session_filename(path) {
+        return;
+    }
+    if path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Removes orphaned `pi-session-*.jsonl` files in `<data_dir>/sessions/pi/` and legacy
+/// `<data_dir>/runs/<bot>/<date>/` directories that are no longer referenced by any `bot_runs` row
+/// and have aged at least `min_age`.
+pub fn cleanup_orphaned_pi_sessions(
+    db: &crate::Database,
+    data_dir: &Path,
+    min_age: Duration,
+) -> std::io::Result<usize> {
+    let Ok(raw_active) = db.list_active_pi_session_paths() else {
+        return Ok(0);
+    };
+    let mut active = std::collections::HashSet::with_capacity(raw_active.len() * 2);
+    for path in raw_active {
+        if let Ok(canonical) = std::fs::canonicalize(&path) {
+            active.insert(canonical);
+        }
+        active.insert(path);
+    }
+
+    let now = std::time::SystemTime::now();
+    let mut removed = 0usize;
+
+    let mut sweep_dir = |dir: &Path| -> std::io::Result<()> {
+        let Ok(meta) = dir.symlink_metadata() else {
+            return Ok(());
+        };
+        if !meta.is_dir() {
+            return Ok(());
+        }
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if !file_type.is_file() || !is_faro_pi_session_filename(&path) {
+                continue;
+            }
+            if active.contains(&path)
+                || std::fs::canonicalize(&path)
+                    .ok()
+                    .is_some_and(|c| active.contains(&c))
+            {
+                continue;
+            }
+            if !min_age.is_zero() {
+                let Ok(file_meta) = entry.metadata() else {
+                    continue;
+                };
+                let Ok(modified) = file_meta.modified() else {
+                    continue;
+                };
+                let Ok(age) = now.duration_since(modified) else {
+                    continue;
+                };
+                if age < min_age {
+                    continue;
+                }
+            }
+            if std::fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+        }
+        Ok(())
+    };
+
+    sweep_dir(&pi_sessions_dir(data_dir))?;
+
+    let legacy_runs = data_dir.join("runs");
+    if legacy_runs
+        .symlink_metadata()
+        .is_ok_and(|meta| meta.is_dir())
+    {
+        for bot_entry in std::fs::read_dir(&legacy_runs)? {
+            let bot_entry = bot_entry?;
+            if !bot_entry.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            for date_entry in std::fs::read_dir(bot_entry.path())? {
+                let date_entry = date_entry?;
+                if !date_entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    continue;
+                }
+                sweep_dir(&date_entry.path())?;
+            }
+        }
+    }
+
+    Ok(removed)
+}
+
 pub struct CliExecRequest<'a> {
     pub env: std::collections::BTreeMap<String, String>,
     pub runtime: &'a crate::config::ResolvedAgentRuntime,
@@ -809,6 +902,7 @@ pub struct CliExecRequest<'a> {
     pub instruction: &'a str,
     pub system_prompt: &'a str,
     pub cwd: Option<&'a Path>,
+    pub session_dir: Option<&'a Path>,
     pub text_only: bool,
     pub timeout_seconds: Option<u64>,
     pub progress: Option<crate::pipeline::ProgressCallback>,
@@ -1260,14 +1354,32 @@ pub async fn execute_cli(req: CliExecRequest<'_>) -> anyhow::Result<CliExecResul
     } else if cli_id == "gemini" {
         generate_uuid_v4()
     } else if cli_id == "pi" {
-        let base = cwd;
-        let uid = generate_uuid_v4();
-        base.join(format!("pi-session-{}.jsonl", &uid[..8]))
-            .to_string_lossy()
-            .into_owned()
+        if let Some(sess_dir) = req.session_dir {
+            std::fs::create_dir_all(sess_dir)?;
+            crate::privacy::enforce_private_file(sess_dir);
+            let uid = generate_uuid_v4();
+            sess_dir
+                .join(format!("pi-session-{}.jsonl", &uid[..8]))
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            String::new()
+        }
     } else {
         String::new()
     };
+
+    struct PiSessionGuard(Option<PathBuf>);
+    impl Drop for PiSessionGuard {
+        fn drop(&mut self) {
+            if let Some(path) = self.0.take() {
+                remove_pi_session_file(&path);
+            }
+        }
+    }
+    let mut pi_session_guard = PiSessionGuard(
+        (cli_id == "pi" && !session_hint.is_empty()).then(|| PathBuf::from(&session_hint)),
+    );
 
     let args = build_headless_cli_args(
         cli_id,
@@ -1867,37 +1979,14 @@ pub async fn execute_cli(req: CliExecRequest<'_>) -> anyhow::Result<CliExecResul
     if text.is_empty() {
         bail!("本机 CLI {cli_id} 未返回文本");
     }
+    if let Some(path) = pi_session_guard.0.take() {
+        crate::privacy::enforce_private_file(&path);
+    }
     Ok(CliExecResult {
         text: clean(&text),
         tool_events,
         session,
     })
-}
-
-/// Invoke the chosen CLI in text-only mode for brief, summary and judgment prompts.
-pub(crate) async fn complete_text(
-    runtime: &crate::config::ResolvedAgentRuntime,
-    system: &str,
-    instruction: &str,
-    timeout_seconds: u64,
-) -> anyhow::Result<String> {
-    let res = execute_cli(CliExecRequest {
-        env: Default::default(),
-        runtime,
-        bot_id: "_text",
-        instruction,
-        system_prompt: system,
-        cwd: None,
-        text_only: true,
-        timeout_seconds: Some(timeout_seconds.clamp(5, 1800)),
-        progress: None,
-        cancel: None,
-    })
-    .await?;
-    if res.text.trim().is_empty() {
-        anyhow::bail!("本机 CLI {} 未返回文本", runtime.cli_id);
-    }
-    Ok(res.text)
 }
 
 #[cfg(test)]
@@ -2309,6 +2398,7 @@ printf '%s\n' '{"type":"result","session_id":"sess-99","result":"final answer"}'
             instruction: "check",
             system_prompt: "",
             cwd: Some(&dir),
+            session_dir: None,
             text_only: false,
             timeout_seconds: Some(10),
             progress: Some(crate::pipeline::ProgressCallback::new(move |ev| {
@@ -2366,6 +2456,7 @@ echo '{"event":"result","result":{"conversation_id":"conv-agy-1","status":"SUCCE
             instruction: "check",
             system_prompt: "",
             cwd: Some(&dir),
+            session_dir: None,
             text_only: false,
             timeout_seconds: Some(10),
             progress: Some(crate::pipeline::ProgressCallback::new(move |ev| {
@@ -2417,6 +2508,7 @@ echo '{"type":"item.completed","item":{"type":"agent_message","text":"done"}}'
             instruction: "check",
             system_prompt: "",
             cwd: Some(&dir),
+            session_dir: None,
             text_only: false,
             timeout_seconds: Some(10),
             progress: None,
@@ -2431,5 +2523,125 @@ echo '{"type":"item.completed","item":{"type":"agent_message","text":"done"}}'
         assert!(!res.tool_events[0].contains("secret-xyz"));
         assert!(res.tool_events[0].contains("[REDACTED]"));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn execute_cli_isolates_pi_session_and_cleans_up_on_failure() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let repo_dir = tmp.path().join("repo");
+        let sess_dir = tmp.path().join("data/sessions/pi");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+
+        let bin = tmp.path().join("stub-pi");
+        std::fs::write(
+            &bin,
+            r#"#!/bin/sh
+sess=""
+no_sess=0
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--session" ]; then
+    sess="$arg"
+  fi
+  if [ "$arg" = "--no-session" ]; then
+    no_sess=1
+  fi
+  prev="$arg"
+done
+if [ -n "$sess" ]; then
+  echo '{"type":"session","version":3}' > "$sess"
+fi
+if [ "$PI_FAIL" = "1" ]; then
+  exit 1
+fi
+if [ "$no_sess" = "1" ]; then
+  echo "no-session-ok"
+else
+  echo "session-ok"
+fi
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let runtime = crate::config::ResolvedAgentRuntime {
+            cli_id: "pi".into(),
+            command: bin.to_string_lossy().into_owned(),
+            model: "p/m".into(),
+            env: Default::default(),
+        };
+
+        // Case A: managed session_dir keeps pi-session out of cwd.
+        let res = execute_cli(CliExecRequest {
+            env: Default::default(),
+            runtime: &runtime,
+            bot_id: "b_pi",
+            instruction: "check",
+            system_prompt: "",
+            cwd: Some(&repo_dir),
+            session_dir: Some(&sess_dir),
+            text_only: false,
+            timeout_seconds: Some(10),
+            progress: None,
+            cancel: None,
+        })
+        .await
+        .unwrap();
+        assert_eq!(res.text, "session-ok");
+        let sess = res.session.unwrap();
+        let sess_path = PathBuf::from(&sess.session_id);
+        assert!(sess_path.starts_with(&sess_dir));
+        assert!(is_faro_pi_session_filename(&sess_path));
+        assert!(sess_path.is_file());
+        assert_eq!(PathBuf::from(&sess.cwd), repo_dir);
+        assert_eq!(std::fs::read_dir(&repo_dir).unwrap().count(), 0);
+
+        // Case B: failed run removes newly created pi-session file via RAII guard.
+        let mut fail_env = std::collections::BTreeMap::new();
+        fail_env.insert("PI_FAIL".into(), "1".into());
+        let err = execute_cli(CliExecRequest {
+            env: fail_env,
+            runtime: &runtime,
+            bot_id: "b_pi",
+            instruction: "check",
+            system_prompt: "",
+            cwd: Some(&repo_dir),
+            session_dir: Some(&sess_dir),
+            text_only: false,
+            timeout_seconds: Some(10),
+            progress: None,
+            cancel: None,
+        })
+        .await;
+        assert!(err.is_err());
+        let remaining: Vec<_> = std::fs::read_dir(&sess_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .collect();
+        assert_eq!(remaining, vec![sess_path]);
+
+        // Case C: session_dir=None uses --no-session and leaves no files anywhere.
+        let no_sess_res = execute_cli(CliExecRequest {
+            env: Default::default(),
+            runtime: &runtime,
+            bot_id: "b_pi",
+            instruction: "check",
+            system_prompt: "",
+            cwd: Some(&repo_dir),
+            session_dir: None,
+            text_only: false,
+            timeout_seconds: Some(10),
+            progress: None,
+            cancel: None,
+        })
+        .await
+        .unwrap();
+        assert_eq!(no_sess_res.text, "no-session-ok");
+        assert!(no_sess_res.session.is_none());
+        assert_eq!(std::fs::read_dir(&repo_dir).unwrap().count(), 0);
     }
 }

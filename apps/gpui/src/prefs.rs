@@ -18,6 +18,7 @@ pub struct FollowUpPref {
 pub struct GuiPrefs {
     pub theme: Option<String>,
     pub language: Option<String>,
+    pub studio_enabled: bool,
     pub studio_floor_index: usize,
     pub notices: String, // off | errors | all
     pub inspector_width: f32,
@@ -98,6 +99,12 @@ impl GuiPrefs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_prefs_default_studio_disabled() {
+        let prefs: GuiPrefs = serde_json::from_str(r#"{"notices":"off"}"#).unwrap();
+        assert!(!prefs.studio_enabled);
+    }
 
     #[test]
     fn normalize_clamps_follow_up_split_ratio() {

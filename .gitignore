@@ -14,7 +14,6 @@ data/
 *.log
 __pycache__/
 *.pyc
-pi-session-*.jsonl
 dist/
 
 # Local implementation checklists and release evidence

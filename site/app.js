@@ -116,20 +116,21 @@ const UI_TEXT = {
     navFlow: "核心能力",
     navClis: "本机环境",
     navInstall: "安装",
+    navScreens: "界面一览",
     heroTitle: "让本地脚本和 AI 组队值守",
-    heroSub: "平时跑轻量脚本巡检，发现异常再自动拉起 AI 排查，随时分屏追问，还能把常用套路存成 Skill。",
+    heroSub: "平时跑轻量脚本巡检，发现异常再自动拉起 AI 排查；数据概览看清 14 天运行脉搏，收件箱报告清晰易读，可选像素值班室按需开启，纯原生 Rust 桌面端静默值守。",
     heroCta: "前往 GitHub",
     appInbox: "收件箱",
+    appOverview: "数据概览",
     appWatchroom: "值班室",
-    appLearning: "学习中心",
     appSettings: "设置",
     appChainTree: "含联动编排",
-    demoHint: "试试在上方点选联动节点与「立即运行」，在底部提问拉起左右分屏终端，或切到值班室与学习中心。",
-    flowTitle: "把巡检、追问和经验复用串起来",
+    demoHint: "试试点选左侧「数据概览」与「收件箱」，在设置里开启可选的像素值班室，或点击 Bot 节点体验联动、追问与历史对比。",
+    flowTitle: "把巡检、数据概览、追问和历史对比串起来",
     flowSub: "切换下面三个场景，看看 Faro 怎么把单次脚本变成会协作的值守小队。",
     flowTabChain: "多 Bot 联动编排",
     flowTabSplit: "左右对照分屏追问",
-    flowTabSkill: "学习中心沉淀 Skill",
+    flowTabNative: "数据概览与原生体验",
     clisTitle: "直接复用你本机装好的 AI CLI",
     clisBody: "不用再填一遍 API Key。Faro 直接拉起你终端里已经登录的本地 AI CLI，原有账号、工具、MCP 和 Skills 都能接着用。",
     clisCommon: "常见支持：Claude Code、Codex、Gemini CLI、Cursor Agent、Pi 等。",
@@ -143,7 +144,7 @@ const UI_TEXT = {
     archRightBody: "没有云端中转，不收集任何遥测。所有运行记录、配置和历史会话都安安静静留在你自己的设备里。",
     archRightBody2: "用到的密钥只在运行前注入内存，日志和导出内容自动打码，不把明文留在磁盘上。",
     installTitle: "几条命令即可运行",
-    installSub: "桌面端面向 Apple Silicon Mac，从源码构建需要 Xcode 命令行工具、Rust 1.85+ 和 Node.js 24。",
+    installSub: "桌面端基于 Rust（GPUI）原生构建，面向 Apple Silicon Mac，从源码启动只需 Xcode 命令行工具与 Rust 1.85+。",
     installTabDesktop: "桌面端源码启动",
     installTabCli: "命令行与守护进程",
     copyBtn: "复制命令",
@@ -169,26 +170,48 @@ const UI_TEXT = {
     metricBaseline: "基准",
     metricCurrent: "对比",
     metricDelta: "差值",
+    screensTitle: "界面一览",
+    screensSub: "新版数据概览、报告卡片、可选像素值班室与差异对比——全部由原生 GPUI 绘制。",
+    shotOverview: "数据概览：运行趋势、状态分布与 Bot 脉搏",
+    shotInbox: "收件箱：状态徽章、标签与两行摘要的报告卡",
+    shotWatchroom: "像素值班室：改为设置开关，默认关闭、按需开启",
+    shotCompare: "运行对比：Unified / Split 差异与指标趋势",
+    ovTitle: "运行脉搏",
+    ovSub: "最近 14 天运行趋势、状态分布与 Bot 健康度",
+    ovTrend: "运行趋势",
+    ovMix: "状态分布",
+    ovLegendOk: "成功",
+    ovLegendPartial: "部分",
+    ovLegendFailed: "失败",
+    ovBotsTitle: "Bot 脉搏",
+    ovBotsSub: "最近 12 次运行状态 · 点击卡片查看详情",
+    ovTotalRuns: "运行总数",
+    ovSuccessRate: "成功率",
+    ovAttention: "待关注",
+    ovActiveBots: "在岗 Bot",
+    studioOnToast: "已开启值班室，可在左侧进入",
+    studioOffToast: "已关闭值班室并释放缓存",
   },
   en: {
     navDemo: "Demo",
     navFlow: "Workflows",
     navClis: "Local CLI",
     navInstall: "Install",
+    navScreens: "Screens",
     heroTitle: "Your local crew of Bots, always on watch.",
-    heroSub: "Run lightweight scripts on a schedule, wake local AI CLIs when something breaks, follow up side by side, and save winning workflows as Skills.",
+    heroSub: "Run lightweight scripts on a schedule, wake local AI CLIs when something breaks, watch a 14-day pulse in Overview, read calm report cards, opt into the pixel Watchroom when you want it, and follow up side by side in a native Rust desktop app.",
     heroCta: "View on GitHub",
     appInbox: "Inbox",
+    appOverview: "Overview",
     appWatchroom: "Watchroom",
-    appLearning: "Learning",
     appSettings: "Settings",
     appChainTree: "Chained tree",
-    demoHint: "Click chained Bots and Run now above, ask a follow-up to launch the split terminal, or explore Watchroom and Learning Center.",
-    flowTitle: "Connect checks, follow-ups, and reusable Skills",
-    flowSub: "Switch between these three workflows to see how single scripts grow into a local crew.",
+    demoHint: "Try Overview and Inbox on the left, enable the optional pixel Watchroom in Settings, or click a Bot node to explore chaining, follow-ups, and run diffs.",
+    flowTitle: "Connect checks, overview, follow-ups, and historical diffs",
+    flowSub: "Switch between these three workflows to see how single scripts grow into a native local crew.",
     flowTabChain: "Chained Bot orchestration",
     flowTabSplit: "Side-by-side follow-up",
-    flowTabSkill: "Distill into Skills",
+    flowTabNative: "Overview & native desktop",
     clisTitle: "Uses the AI CLIs already on your Mac",
     clisBody: "No extra API keys needed. Faro calls the local AI CLIs already signed in on your machine, keeping your account, tools, MCP servers, and Skills.",
     clisCommon: "Works with Claude Code, Codex, Gemini CLI, Cursor Agent, Pi, and more.",
@@ -201,8 +224,8 @@ const UI_TEXT = {
     archRightTitle: "Stays on your machine, zero telemetry",
     archRightBody: "No cloud relay and no telemetry. Every run report, config, and session stays strictly on your own device.",
     archRightBody2: "Secrets are injected only when a Bot starts and redacted automatically from logs and exports.",
-    installTitle: "Run from source in three commands",
-    installSub: "Desktop app targets Apple Silicon Macs. Building from source requires Xcode Command Line Tools, Rust 1.85+, and Node.js 24.",
+    installTitle: "Run from source in one command",
+    installSub: "Desktop app is built natively in Rust (GPUI) for Apple Silicon Macs. Building from source requires Xcode Command Line Tools and Rust 1.85+.",
     installTabDesktop: "Desktop app",
     installTabCli: "CLI & daemon",
     copyBtn: "Copy",
@@ -228,6 +251,27 @@ const UI_TEXT = {
     metricBaseline: "Baseline",
     metricCurrent: "Current",
     metricDelta: "Delta",
+    screensTitle: "Screens",
+    screensSub: "Overview, report cards, the optional pixel Watchroom, and run diffs—all rendered natively with GPUI.",
+    shotOverview: "Overview: run trend, status mix, and Bot pulse",
+    shotInbox: "Inbox: report cards with status badges, tags, and a two-line summary",
+    shotWatchroom: "Pixel Watchroom: now a Settings switch, off by default",
+    shotCompare: "Run comparison: Unified / Split diff and metric trends",
+    ovTitle: "Run pulse",
+    ovSub: "14-day trends, status mix, and Bot health",
+    ovTrend: "Run trend",
+    ovMix: "Status mix",
+    ovLegendOk: "OK",
+    ovLegendPartial: "Partial",
+    ovLegendFailed: "Failed",
+    ovBotsTitle: "Bot pulse",
+    ovBotsSub: "Last 12 run statuses · click a card for details",
+    ovTotalRuns: "Total runs",
+    ovSuccessRate: "Success rate",
+    ovAttention: "Needs attention",
+    ovActiveBots: "Active Bots",
+    studioOnToast: "Watchroom enabled — open it from the sidebar.",
+    studioOffToast: "Watchroom disabled and caches released.",
   },
 };
 
@@ -321,42 +365,44 @@ const FLOW_SCENARIOS = {
       },
     ],
   },
-  skill: {
+  native: {
     zh: [
       {
-        title: "1. 自动挑出跑稳了的 Bot",
-        desc: "学习中心会盯着近 30 天的成功率和运行次数，攒够稳定样本就标上「建议学习」。",
-        code: "daily-brief\n12 runs · 6 days · 100% pass\nstatus: 建议学习",
-      },
-      {
-        title: "2. 选几条成功记录生成草案",
-        desc: "勾选满意的样本，检查脱敏后的节选内容，交给选好的本机模型整理成标准 Skill 草案。",
-        code: "picked: #102, #98, #94\noutput: nginx-triage/SKILL.md\nreview & edit before saving",
+        title: "1. 数据概览：运行脉搏一目了然",
+        desc: "4 张 KPI 卡、14 天堆叠趋势、状态分布与 Bot 脉搏；全部静态原生绘制，没有第三方图表库，待机不重绘。",
+        code: "kpi: runs · success · alerts · bots\ntrend: 14-day stacked bars\nbot pulse: last 12 run dots",
         tone: "emerald",
       },
       {
-        title: "3. 版本归档并同步给本机 CLI",
-        desc: "改完确认保存，工作区保留每个修改版本，还能一键链接到本机 Claude Code 等 CLI 的 Skill 目录。",
-        code: "saved: v2 in local library\nlinked: ~/.agents/skills/...\nlinked: ~/.claude/skills/...",
+        title: "2. 原生 Rust (GPUI) 与可选值班室",
+        desc: "不依赖 WebView / Electron；关闭值班室时 1800×1040 实测稳态约 87MB、待机 CPU 接近 0。像素值班室改为设置开关，默认关闭、按需开启。",
+        code: "idle (watchroom off): ~87 MB\ntrend charts: static GPUI\nwatchroom: Settings switch, off by default",
+        tone: "emerald",
+      },
+      {
+        title: "3. 对比、拖放与全键盘导航",
+        desc: "同 Bot 任意两次运行并排或行内比对输出差异，自动绘制历史指标趋势线；拖入文件或脚本即可继续追问或新建 Bot；快捷键 ⌘K、⌘1/2/3/4、⌥↑/⌥↓ 与 j/k。",
+        code: "diff: Unified / Split + metric trends\ndrop: file -> PTY / new script Bot\nkeys: ⌘K · ⌘1/2/3/4 · ⌥↑↓ · j/k",
         tone: "emerald",
       },
     ],
     en: [
       {
-        title: "1. Spot dependable workflows",
-        desc: "Learning Center tracks 30-day runs and pass rates, flagging reliable Bots as Ready to learn.",
-        code: "daily-brief\n12 runs · 6 days · 100% pass\nstatus: Ready to learn",
-      },
-      {
-        title: "2. Distill proven runs into a Skill",
-        desc: "Select 1 to 10 runs, inspect redacted excerpts, and draft a reusable SKILL.md with your chosen local CLI.",
-        code: "picked: #102, #98, #94\noutput: nginx-triage/SKILL.md\nreview & edit before saving",
+        title: "1. Overview: the run pulse at a glance",
+        desc: "Four KPI cards, a 14-day stacked trend, status mix, and Bot pulse cards—all static native GPUI primitives with no chart library and no idle repaint.",
+        code: "kpi: runs · success · alerts · bots\ntrend: 14-day stacked bars\nbot pulse: last 12 run dots",
         tone: "emerald",
       },
       {
-        title: "3. Version and link to local CLIs",
-        desc: "Keep versioned history in your local library and link or unlink Skills directly to local CLI folders.",
-        code: "saved: v2 in local library\nlinked: ~/.agents/skills/...\nlinked: ~/.claude/skills/...",
+        title: "2. Native Rust (GPUI) with an optional Watchroom",
+        desc: "No WebView or Electron process tree. With Watchroom off, a 7-Bot workspace measured about 87 MB steady at 1800×1040 and ~0% idle CPU. The pixel Watchroom is now a Settings switch, off by default.",
+        code: "idle (watchroom off): ~87 MB\ntrend charts: static GPUI\nwatchroom: Settings switch, off by default",
+        tone: "emerald",
+      },
+      {
+        title: "3. Diffs, drag-and-drop, and keyboard-first flow",
+        desc: "Compare any two runs inline or side by side with historical metric trends; drop files or scripts to follow up or create a Bot; move fast with ⌘K, ⌘1/2/3/4, ⌥↑/⌥↓, and j/k.",
+        code: "diff: Unified / Split + metric trends\ndrop: file -> PTY / new script Bot\nkeys: ⌘K · ⌘1/2/3/4 · ⌥↑↓ · j/k",
         tone: "emerald",
       },
     ],
@@ -365,8 +411,8 @@ const FLOW_SCENARIOS = {
 
 const INSTALL_SNIPPETS = {
   desktop: {
-    label: "macOS Apple Silicon · faro-gui",
-    code: `npm --prefix apps/gui ci\nnpm --prefix apps/gui run build\ncargo run --locked -p faro-gui`,
+    label: "macOS Apple Silicon · faro_gpui",
+    code: `cargo run --locked -p faro_gpui`,
   },
   cli: {
     label: "faro-cli · isolated workspace & daemon",
@@ -554,14 +600,14 @@ FARO_METRIC disk_pct=89`,
           metrics: [
             { label: { zh: "build_seconds", en: "build_seconds" }, value: "38 s", delta: { zh: "比上次快 14 秒", en: "14s faster" }, tone: "ok" },
             { label: { zh: "退出码", en: "Exit code" }, value: "0", delta: { zh: "构建通过", en: "Clean" }, tone: "ok" },
-            { label: { zh: "产物体积", en: "Bundle gzip" }, value: "184 kB", delta: { zh: "-3 kB", en: "-3 kB" }, tone: "ok" },
+            { label: { zh: "产物体积", en: "Binary size" }, value: "14.2 MB", delta: { zh: "-0.4 MB", en: "-0.4 MB" }, tone: "ok" },
           ],
-          heading: { zh: "前端构建耗时从 52 秒降到 38 秒", en: "Frontend build dropped from 52s to 38s" },
+          heading: { zh: "原生桌面端构建耗时从 52 秒降到 38 秒", en: "Native desktop build dropped from 52s to 38s" },
           bullets: {
-            zh: ["点击右上角「对比记录」可直接查看两次运行的指标差值、stdout diff 与 AI 差异分析。"],
-            en: ["Click Compare runs in the toolbar to inspect metric deltas, stdout diffs, and AI diff summary."],
+            zh: ["点击右上角「对比记录」可直接查看两次运行的指标差值、Unified / Split diff 与趋势变化。"],
+            en: ["Click Compare runs in the toolbar to inspect metric deltas, Unified/Split diffs, and trend charts."],
           },
-          stdout: `$ npm --prefix apps/gui run build\n✓ 58 modules transformed.\n耗时 38 秒\nFARO_METRIC build_seconds=38`,
+          stdout: `$ cargo build --release --locked -p faro_gpui\nFinished release target(s) in 38s\nFARO_METRIC build_seconds=38`,
           compareData: {
             baseLabel: "#99 · 2026-12-14 08:45:12",
             currLabel: "#106 · 2026-12-15 08:45:12",
@@ -570,11 +616,11 @@ FARO_METRIC disk_pct=89`,
               { metric: "duration_ms", base: "52000 ms", curr: "38000 ms", delta: "-14000 ms" },
               { metric: "build_seconds", base: "52", curr: "38", delta: "-14" },
             ],
-            diffDel: "- 耗时 52 秒\n- FARO_METRIC build_seconds=52",
-            diffAdd: "+ 耗时 38 秒\n+ FARO_METRIC build_seconds=38",
+            diffDel: "- Finished release target(s) in 52s\n- FARO_METRIC build_seconds=52",
+            diffAdd: "+ Finished release target(s) in 38s\n+ FARO_METRIC build_seconds=38",
             aiSummary: {
-              zh: "缓存命中并拆除了旧模板打包步骤后，构建耗时从 52 秒降至 38 秒（缩短 26.9%），无错误输出。",
-              en: "Build duration dropped 26.9% (52s -> 38s) with zero regressions.",
+              zh: "启用增量编译缓存并移除冗余构建步骤后，原生桌面端编译耗时从 52 秒降至 38 秒（缩短 26.9%），零警告通过。",
+              en: "Incremental Rust cache dropped native build duration 26.9% (52s -> 38s) with zero warnings.",
             },
           },
         },
@@ -590,14 +636,14 @@ FARO_METRIC disk_pct=89`,
           metrics: [
             { label: { zh: "build_seconds", en: "build_seconds" }, value: "52 s", delta: { zh: "基准记录", en: "Baseline" }, tone: "ok" },
             { label: { zh: "退出码", en: "Exit code" }, value: "0", delta: { zh: "正常", en: "Clean" }, tone: "ok" },
-            { label: { zh: "产物体积", en: "Bundle gzip" }, value: "187 kB", delta: { zh: "基准", en: "Baseline" }, tone: "ok" },
+            { label: { zh: "产物体积", en: "Binary size" }, value: "14.6 MB", delta: { zh: "基准", en: "Baseline" }, tone: "ok" },
           ],
           heading: { zh: "基准构建记录（52 秒）", en: "Baseline build record (52s)" },
           bullets: {
             zh: ["上一期构建完成。"],
             en: ["Baseline build finished cleanly."],
           },
-          stdout: `$ npm --prefix apps/gui run build\n耗时 52 秒\nFARO_METRIC build_seconds=52`,
+          stdout: `$ cargo build --release --locked -p faro_gpui\nFinished release target(s) in 52s\nFARO_METRIC build_seconds=52`,
         },
       ],
     },
@@ -698,10 +744,10 @@ FARO_METRIC disk_pct=89`,
           heading: { zh: "研发晨报 · 订单导出完成回归验证", en: "Morning brief: Order export verified" },
           bullets: {
             zh: [
-              "近 30 天已稳定运行 12 次（成功率 100%），可在左侧「学习中心」一键提炼为 Skill。",
+              "已开启「每次运行投递（日报模式）」，每日晨报完整推送飞书，同时自动记录跨次趋势与无变化静默。",
             ],
             en: [
-              "12 successful runs across 6 days in the last 30 days. Open Learning Center on the left to turn this Bot into a Skill.",
+              "Daily digest delivery sends every morning brief to Feishu while tracking cross-run trends and unchanged silencing.",
             ],
           },
           stdout: `[codex / gpt-5] summarized 8 merged PRs and nightly CI results`,
@@ -711,23 +757,14 @@ FARO_METRIC disk_pct=89`,
   ];
 }
 
-const LEARNING_STATS = [
-  { id: "daily-brief", name: { zh: "研发晨报", en: "Daily Brief" }, kind: { zh: "AI 任务", en: "AI task" }, runs: "12 次", runsEn: "12 runs", rate: "100%", avg: "14.2s", status: { zh: "建议学习", en: "Ready to learn" }, ready: true },
-  { id: "incident-analyst", name: { zh: "故障分析", en: "Incident Analyst" }, kind: { zh: "AI 任务", en: "AI task" }, runs: "8 次", runsEn: "8 runs", rate: "100%", avg: "6.4s", status: { zh: "已生成 Skill", en: "Skill created" }, ready: false },
-  { id: "ops-digest", name: { zh: "值班汇总", en: "Ops Digest" }, kind: { zh: "AI 任务", en: "AI task" }, runs: "8 次", runsEn: "8 runs", rate: "100%", avg: "3.1s", status: { zh: "当前版本样本不足", en: "Needs more runs" }, ready: false },
-  { id: "disk-watch", name: { zh: "磁盘巡检", en: "Disk Watch" }, kind: { zh: "脚本任务", en: "Script task" }, runs: "28 次", runsEn: "28 runs", rate: "93%", avg: "0.1s", status: { zh: "已脚本化", en: "Already scripted" }, ready: false },
-  { id: "build-perf", name: { zh: "构建性能", en: "Build Perf" }, kind: { zh: "脚本任务", en: "Script task" }, runs: "14 次", runsEn: "14 runs", rate: "100%", avg: "41.5s", status: { zh: "已脚本化", en: "Already scripted" }, ready: false },
-];
-
 const state = {
   lang: "zh",
   appTheme: "dark",
-  view: "bot", // bot | inbox | watchroom | learning
+  view: "overview", // bot | inbox | overview | watchroom
+  studioEnabled: false,
   selectedBotId: "incident-analyst",
   selectedRunIndex: 0,
   inboxFilter: "all",
-  learningTab: "stats", // stats | skills
-  skillTargets: { agents: true, claude: true },
   flowScenario: "chain",
   installTab: "desktop",
   isRunningChain: false,
@@ -827,8 +864,12 @@ function renderRail() {
   );
   document.getElementById("rail-unread-count").textContent = String(unread);
   document.getElementById("nav-inbox").classList.toggle("is-active", state.view === "inbox");
-  document.getElementById("nav-watchroom").classList.toggle("is-active", state.view === "watchroom");
-  document.getElementById("nav-learning").classList.toggle("is-active", state.view === "learning");
+  document.getElementById("nav-overview")?.classList.toggle("is-active", state.view === "overview");
+  const watchroomBtn = document.getElementById("nav-watchroom");
+  if (watchroomBtn) {
+    watchroomBtn.hidden = !state.studioEnabled;
+    watchroomBtn.classList.toggle("is-active", state.view === "watchroom");
+  }
 
   const roots = state.bots.filter((b) => !b.upstreamId);
   const listEl = document.getElementById("rail-bot-list");
@@ -862,6 +903,16 @@ function renderToolbar() {
     return;
   }
 
+  if (state.view === "overview") {
+    bar.innerHTML = `
+      <div class="toolbar-left">
+        <h2 class="toolbar-title">${tr("appOverview")}</h2>
+        <span class="toolbar-sub">${state.lang === "zh" ? "⌘4 · 近 14 天运行脉搏" : "⌘4 · 14-day run pulse"}</span>
+      </div>
+      <div class="toolbar-actions"></div>`;
+    return;
+  }
+
   if (state.view === "watchroom") {
     bar.innerHTML = `
       <div class="toolbar-left">
@@ -882,16 +933,6 @@ function renderToolbar() {
         );
       }
     });
-    return;
-  }
-
-  if (state.view === "learning") {
-    bar.innerHTML = `
-      <div class="toolbar-left">
-        <h2 class="toolbar-title">${tr("appLearning")}</h2>
-        <span class="toolbar-sub">${state.lang === "zh" ? "近 30 天运行分析与 Skill 分发" : "30-day stats & Skill distribution"}</span>
-      </div>
-      <div class="toolbar-actions"></div>`;
     return;
   }
 
@@ -1107,6 +1148,40 @@ function renderBotBody() {
   });
 }
 
+function shortTriggerLabel(run) {
+  const label = run.triggerLabel?.[state.lang] || "";
+  if (/定时|Scheduled/i.test(label)) return state.lang === "zh" ? "定时" : "Scheduled";
+  if (/协同|Chained/i.test(label)) return state.lang === "zh" ? "协同" : "Chained";
+  if (/手动|Manual/i.test(label)) return state.lang === "zh" ? "手动" : "Manual";
+  return label.split(/[ ·]/)[0] || "";
+}
+
+function formatDayHeading(timeStr) {
+  const day = String(timeStr || "").slice(0, 10);
+  const date = new Date(`${day}T00:00:00`);
+  if (!day || Number.isNaN(date.getTime())) return day;
+  const zhDays = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
+  const enDays = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+  return `${day} · ${(state.lang === "zh" ? zhDays : enDays)[date.getDay()]}`;
+}
+
+function runStatusMeta(run) {
+  const failed =
+    (run.statusLabel?.zh || "").includes("失败") || run.statusLabel?.en === "Failed";
+  if (run.status === "alert") return failed ? { kind: "crit" } : { kind: "warn" };
+  if (run.status === "ok") return { kind: "ok" };
+  return { kind: "muted" };
+}
+
+function statusBadgeSvg(kind) {
+  const open =
+    '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">';
+  if (kind === "ok") return `${open}<path d="m5.5 12.5 4 4 9-9"/></svg>`;
+  if (kind === "warn") return `${open}<path d="M3 12h4l3-7 4 14 3-7h4"/></svg>`;
+  if (kind === "crit") return `${open}<path d="M6 6l12 12"/><path d="M18 6 6 18"/></svg>`;
+  return `${open}<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.5 2"/></svg>`;
+}
+
 function renderInboxBody() {
   const rows = [];
   state.bots.forEach((bot) => {
@@ -1126,6 +1201,47 @@ function renderInboxBody() {
     ["starred", tr("filterStarred")],
   ];
 
+  const groups = [];
+  rows.forEach((item) => {
+    const day = String(item.run.time || "").slice(0, 10);
+    const last = groups[groups.length - 1];
+    if (!last || last.day !== day) groups.push({ day, items: [item] });
+    else last.items.push(item);
+  });
+
+  const rowsHtml = groups
+    .map(
+      (group) => `
+      <div class="inbox-day-header"><span>${escapeHtml(formatDayHeading(group.day))}</span><i></i></div>
+      ${group.items
+        .map(({ bot, run, runIndex }) => {
+          const meta = runStatusMeta(run);
+          return `
+        <div class="inbox-card" data-open-run="${bot.id}:${runIndex}">
+          <div class="inbox-card-main">
+            <span class="inbox-status-badge is-${meta.kind}">${statusBadgeSvg(meta.kind)}</span>
+            <div class="inbox-card-center">
+              <div class="inbox-card-title-row">
+                <span class="inbox-unread-dot ${run.unread ? "is-on" : ""}"></span>
+                <span class="inbox-card-title">${escapeHtml(bot.name[state.lang])}</span>
+              </div>
+              <div class="inbox-card-excerpt">${escapeHtml(run.heading[state.lang])}</div>
+            </div>
+            <div class="inbox-card-meta">
+              <span class="inbox-card-time">${escapeHtml(run.time.slice(11, 16))}</span>
+              <span class="inbox-status-pill is-${meta.kind}">${escapeHtml(run.statusLabel[state.lang])}</span>
+              <span class="inbox-card-trigger">${escapeHtml(shortTriggerLabel(run))}</span>
+            </div>
+          </div>
+          <button type="button" class="star-btn ${run.starred ? "is-starred" : ""}" data-inbox-star="${bot.id}:${runIndex}" aria-label="Toggle star">
+            ${run.starred ? "★" : "☆"}
+          </button>
+        </div>`;
+        })
+        .join("")}`,
+    )
+    .join("");
+
   const body = document.getElementById("app-body");
   body.innerHTML = `
     <div class="inbox-filter-row">
@@ -1139,27 +1255,11 @@ function renderInboxBody() {
       </div>
       <span class="toolbar-sub num">${rows.length} ${state.lang === "zh" ? "条记录" : "runs"}</span>
     </div>
-    <div class="inbox-list">
-      ${rows
-        .map(
-          ({ bot, run, runIndex }) => `
-        <div class="inbox-row" data-open-run="${bot.id}:${runIndex}">
-          <span class="bot-avatar">${renderAvatarSvg(bot.avatar)}</span>
-          <div>
-            <div class="inbox-row-title">${escapeHtml(bot.name[state.lang])}</div>
-            <div class="inbox-row-sub">${escapeHtml(run.heading[state.lang])}</div>
-          </div>
-          <div class="inbox-row-meta">
-            <div>${escapeHtml(run.time.slice(11, 16))}</div>
-            <div class="status-text ${run.status === "alert" ? "alert" : "ok"}">${escapeHtml(run.statusLabel[state.lang])}</div>
-          </div>
-          <button type="button" class="star-btn ${run.starred ? "is-starred" : ""}" data-inbox-star="${bot.id}:${runIndex}" aria-label="Toggle star">
-            ${run.starred ? "★" : "☆"}
-          </button>
-        </div>`,
-        )
-        .join("")}
-    </div>`;
+    ${
+      rows.length
+        ? `<div class="inbox-list">${rowsHtml}</div>`
+        : `<div class="inbox-empty"><div class="inbox-empty-icon">${statusBadgeSvg("muted")}</div><div class="inbox-empty-title">${state.lang === "zh" ? "还没有运行报告" : "No run reports yet"}</div><div class="toolbar-sub">${state.lang === "zh" ? "创建 Bot 并点击「立即运行」，结果会出现在这里。" : "Create a Bot and click Run now — reports will appear here."}</div></div>`
+    }`;
 
   body.querySelectorAll("[data-inbox-filter]").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -1191,109 +1291,234 @@ function renderInboxBody() {
   });
 }
 
-function renderLearningBody() {
-  const body = document.getElementById("app-body");
-  const tabsHtml = `
-    <div class="inbox-filter-row">
-      <div class="inbox-tabs">
-        <button type="button" class="inbox-tab ${state.learningTab === "stats" ? "is-active" : ""}" data-learn-tab="stats">
-          ${state.lang === "zh" ? "任务分析" : "Run stats"}
-        </button>
-        <button type="button" class="inbox-tab ${state.learningTab === "skills" ? "is-active" : ""}" data-learn-tab="skills">
-          ${state.lang === "zh" ? "我的 Skills 1" : "My Skills 1"}
-        </button>
-      </div>
-      <span class="toolbar-sub">${state.lang === "zh" ? "近 30 天 · 满足 ≥5 次且成功率 ≥80% 推荐提炼" : "Last 30d · ≥5 runs & ≥80% pass rate"}</span>
-    </div>`;
+const OV_ICONS = {
+  activity:
+    '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg>',
+  shield:
+    '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 4.5 6.2v5.4c0 4.6 3.2 8.7 7.5 9.9 4.3-1.2 7.5-5.3 7.5-9.9V6.2L12 3z"/></svg>',
+  alert:
+    '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4 2.8 19h18.4L12 4z"/><path d="M12 9.5v4"/></svg>',
+  spark:
+    '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"/></svg>',
+};
 
-  if (state.learningTab === "skills") {
-    body.innerHTML = `
-      ${tabsHtml}
-      <div class="skill-panel">
-        <div class="skill-panel-head">
-          <strong>nginx-disk-triage · v2</strong>
-          <span class="toolbar-sub">${state.lang === "zh" ? "来源：故障分析" : "Source: Incident Analyst"}</span>
-        </div>
-        <p class="watchroom-caption">${state.lang === "zh" ? "遇到磁盘 85%+ 告警时只读定位大日志并给出安全轮转建议。" : "Inspects /var/log spikes read-only when disk_pct exceeds 85% and suggests safe rotation."}</p>
-        <div class="skill-dist-row">
-          <div>
-            <div>${state.lang === "zh" ? "通用 Agent 目录（Codex / Gemini / Pi）" : "Shared Agents (~/.agents/skills)"}</div>
-            <div class="toolbar-sub">${state.skillTargets.agents ? (state.lang === "zh" ? "已分发" : "Linked") : (state.lang === "zh" ? "未分发" : "Not linked")}</div>
-          </div>
-          <button type="button" class="app-btn" data-toggle-dist="agents">
-            ${state.skillTargets.agents ? (state.lang === "zh" ? "取消分发" : "Unlink") : (state.lang === "zh" ? "分发" : "Link")}
-          </button>
-        </div>
-        <div class="skill-dist-row">
-          <div>
-            <div>${state.lang === "zh" ? "Claude Code 目录" : "Claude Code (~/.claude/skills)"}</div>
-            <div class="toolbar-sub">${state.skillTargets.claude ? (state.lang === "zh" ? "已分发" : "Linked") : (state.lang === "zh" ? "未分发" : "Not linked")}</div>
-          </div>
-          <button type="button" class="app-btn" data-toggle-dist="claude">
-            ${state.skillTargets.claude ? (state.lang === "zh" ? "取消分发" : "Unlink") : (state.lang === "zh" ? "分发" : "Link")}
-          </button>
-        </div>
-      </div>`;
+function renderOverviewBody() {
+  const all = [];
+  state.bots.forEach((bot) => {
+    bot.runs.forEach((run, runIndex) => all.push({ bot, run, runIndex }));
+  });
+  const total = all.length;
+  const unread = all.filter((x) => x.run.unread).length;
+  let okCount = 0;
+  let partialCount = 0;
+  let failCount = 0;
+  all.forEach(({ run }) => {
+    const meta = runStatusMeta(run);
+    if (meta.kind === "ok") okCount += 1;
+    else if (meta.kind === "crit") failCount += 1;
+    else partialCount += 1;
+  });
+  const attention = state.bots.filter((bot) => !bot.runs[0] || runStatusMeta(bot.runs[0]).kind !== "ok").length;
+  const successPct = total ? Math.round((okCount / total) * 100) : 0;
 
-    body.querySelectorAll("[data-toggle-dist]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const key = btn.dataset.toggleDist;
-        state.skillTargets[key] = !state.skillTargets[key];
-        renderLearningBody();
-      });
-    });
-  } else {
-    body.innerHTML = `
-      ${tabsHtml}
-      <table class="learn-table">
-        <thead>
-          <tr>
-            <th>Bot</th>
-            <th>${state.lang === "zh" ? "执行" : "Runs"}</th>
-            <th>${state.lang === "zh" ? "成功率" : "Success"}</th>
-            <th>${state.lang === "zh" ? "平均耗时" : "Avg"}</th>
-            <th>${state.lang === "zh" ? "学习状态" : "Status"}</th>
-            <th></th>
-          </tr>
-        </thead>
-        <tbody>
-          ${LEARNING_STATS.map(
-            (row) => `
-            <tr>
-              <td>
-                <div class="learn-bot-cell">
-                  <span class="bot-avatar">${renderAvatarSvg(getBot(row.id).avatar)}</span>
-                  <span>${escapeHtml(row.name[state.lang])}</span>
-                </div>
-              </td>
-              <td>${escapeHtml(state.lang === "zh" ? row.runs : row.runsEn)}</td>
-              <td>${escapeHtml(row.rate)}</td>
-              <td>${escapeHtml(row.avg)}</td>
-              <td class="${row.ready ? "learn-status-ready" : ""}">${escapeHtml(row.status[state.lang])}</td>
-              <td style="text-align:right">
-                <button type="button" class="app-btn ${row.ready ? "app-btn-primary" : ""}" data-learn-bot="${row.id}">
-                  ${state.lang === "zh" ? "开始学习" : "Learn"}
-                </button>
-              </td>
-            </tr>`,
-          ).join("")}
-        </tbody>
-      </table>`;
-
-    body.querySelectorAll("[data-learn-bot]").forEach((btn) => {
-      btn.addEventListener("click", () => openSkillDraftOverlay(btn.dataset.learnBot));
+  const dates = all.map((x) => String(x.run.time || "").slice(0, 10)).filter(Boolean).sort();
+  const endKey = dates[dates.length - 1] || "2026-12-15";
+  const end = new Date(`${endKey}T00:00:00`);
+  const days = [];
+  for (let i = 13; i >= 0; i -= 1) {
+    const d = new Date(end);
+    d.setDate(end.getDate() - i);
+    const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+    days.push({
+      key,
+      label: `${String(d.getMonth() + 1).padStart(2, "0")}/${String(d.getDate()).padStart(2, "0")}`,
+      ok: 0,
+      partial: 0,
+      failed: 0,
     });
   }
+  all.forEach(({ run }) => {
+    const bucket = days.find((day) => day.key === String(run.time || "").slice(0, 10));
+    if (!bucket) return;
+    const meta = runStatusMeta(run);
+    if (meta.kind === "ok") bucket.ok += 1;
+    else if (meta.kind === "crit") bucket.failed += 1;
+    else bucket.partial += 1;
+  });
+  const recent14 = days.reduce((n, d) => n + d.ok + d.partial + d.failed, 0);
+  const maxTotal = Math.max(1, ...days.map((d) => d.ok + d.partial + d.failed));
+  const isZh = state.lang === "zh";
+  const barsHtml = days
+    .map((day) => {
+      const tot = day.ok + day.partial + day.failed;
+      const h = tot === 0 ? 2 : Math.max(16, Math.round((tot / maxTotal) * 96));
+      const seg = (n, cls) =>
+        n > 0 ? `<span class="ov-seg ${cls}" style="height:${Math.max(2, Math.round((n / tot) * h))}px"></span>` : "";
+      const tip =
+        tot === 0
+          ? `${day.label} · ${isZh ? "无运行" : "No runs"}`
+          : `${day.label} · ${day.ok} ${isZh ? "成功" : "ok"} · ${day.partial + day.failed} ${isZh ? "异常" : "issues"}`;
+      return `<div class="ov-bar-col" title="${escapeHtml(tip)}"><div class="ov-bar ${tot === 0 ? "is-empty" : ""}" style="height:${h}px">${tot ? seg(day.failed, "crit") + seg(day.partial, "warn") + seg(day.ok, "ok") : ""}</div><span class="ov-bar-label">${day.label}</span></div>`;
+    })
+    .join("");
 
-  body.querySelectorAll("[data-learn-tab]").forEach((btn) => {
+  const mixParts = [
+    { n: okCount, cls: "ok" },
+    { n: partialCount, cls: "warn" },
+    { n: failCount, cls: "crit" },
+  ];
+  const mixBar = total
+    ? mixParts
+        .filter((p) => p.n > 0)
+        .map((p) => `<span class="ov-mix-seg ${p.cls}" style="width:${(p.n / total) * 100}%"></span>`)
+        .join("")
+    : `<span class="ov-mix-seg empty"></span>`;
+  const mixLegend = [
+    [tr("ovLegendOk"), okCount, "ok"],
+    [tr("ovLegendPartial"), partialCount, "warn"],
+    [tr("ovLegendFailed"), failCount, "crit"],
+  ]
+    .map(
+      ([label, count, cls]) =>
+        `<div class="ov-mix-row"><span class="ov-dot is-${cls}"></span><span class="ov-mix-label">${escapeHtml(label)}</span><span class="ov-mix-val">${count} · ${total ? Math.round((count / total) * 100) : 0}%</span></div>`,
+    )
+    .join("");
+
+  const botCards = state.bots
+    .map((bot) => {
+      const runs = bot.runs;
+      const totalRuns = runs.length;
+      const okRuns = runs.filter((run) => runStatusMeta(run).kind === "ok").length;
+      const rate = totalRuns ? Math.round((okRuns / totalRuns) * 100) : null;
+      const latest = runs[0];
+      const meta = latest ? runStatusMeta(latest) : { kind: "muted" };
+      const statusLabel = latest ? latest.statusLabel[state.lang] : isZh ? "待运行" : "Idle";
+      const recent = runs.slice(0, 12).reverse();
+      const dots =
+        Array.from({ length: 12 - recent.length }, () => `<span class="ov-dot is-empty"></span>`).join("") +
+        recent.map((run) => `<span class="ov-dot is-${runStatusMeta(run).kind}"></span>`).join("");
+      const sub = latest
+        ? `${isZh ? "最近运行" : "Last run"} ${latest.time.slice(5, 16)}`
+        : isZh
+          ? "尚未运行"
+          : "No runs yet";
+      const stats =
+        rate === null
+          ? isZh
+            ? "暂无运行记录"
+            : "No runs yet"
+          : isZh
+            ? `近 ${recent.length} 次 · 成功率 ${rate}% · 共 ${totalRuns} 次`
+            : `Last ${recent.length} · ${rate}% ok · ${totalRuns} total`;
+      return `<button type="button" class="ov-bot-card" data-overview-bot="${bot.id}">
+        <span class="ov-bot-head">
+          <span class="bot-avatar">${renderAvatarSvg(bot.avatar)}</span>
+          <span class="ov-bot-meta"><span class="ov-bot-name">${escapeHtml(bot.name[state.lang])}</span><span class="ov-bot-sub">${escapeHtml(sub)}</span></span>
+          <span class="ov-pill is-${meta.kind}">${escapeHtml(statusLabel)}</span>
+        </span>
+        <span class="ov-dots">${dots}</span>
+        <span class="ov-bot-stats">${escapeHtml(stats)}</span>
+      </button>`;
+    })
+    .join("");
+
+  const kpis = [
+    [
+      "activity",
+      "sky",
+      tr("ovTotalRuns"),
+      String(total),
+      isZh ? `近 14 天 ${recent14} 次` : `${recent14} in the last 14 days`,
+    ],
+    [
+      "shield",
+      "ok",
+      tr("ovSuccessRate"),
+      `${successPct}%`,
+      isZh ? `成功 ${okCount} · 异常 ${partialCount + failCount}` : `${okCount} ok · ${partialCount + failCount} issues`,
+    ],
+    [
+      "alert",
+      "warn",
+      tr("ovAttention"),
+      String(attention),
+      isZh ? `未读 ${unread} 条` : `${unread} unread`,
+    ],
+    [
+      "spark",
+      "muted",
+      tr("ovActiveBots"),
+      `${state.bots.length}/${state.bots.length}`,
+      isZh
+        ? `值班室${state.studioEnabled ? "已开启" : "默认关闭"}`
+        : `Watchroom ${state.studioEnabled ? "on" : "off by default"}`,
+    ],
+  ]
+    .map(
+      ([icon, tone, label, value, sub]) =>
+        `<article class="ov-kpi"><div class="ov-kpi-head"><span class="ov-kpi-icon is-${tone}">${OV_ICONS[icon]}</span><span>${escapeHtml(label)}</span></div><strong class="ov-kpi-value">${escapeHtml(value)}</strong><span class="ov-kpi-sub">${escapeHtml(sub)}</span></article>`,
+    )
+    .join("");
+
+  const body = document.getElementById("app-body");
+  body.innerHTML = `
+    <div class="overview-page">
+      <div class="ov-header">
+        <div>
+          <h3 class="ov-title">${escapeHtml(tr("ovTitle"))}</h3>
+          <p class="ov-sub">${escapeHtml(tr("ovSub"))}</p>
+        </div>
+      </div>
+      <div class="ov-kpis">${kpis}</div>
+      <div class="ov-grid">
+        <section class="ov-card ov-trend-card">
+          <div class="ov-card-head">
+            <div>
+              <div class="ov-card-title">${escapeHtml(tr("ovTrend"))}</div>
+              <div class="ov-card-sub">${isZh ? `近 14 天 · ${recent14} 次运行` : `Last 14 days · ${recent14} runs`}</div>
+            </div>
+            <div class="ov-legend">
+              <span class="ov-legend-item"><span class="ov-dot is-ok"></span>${escapeHtml(tr("ovLegendOk"))}</span>
+              <span class="ov-legend-item"><span class="ov-dot is-warn"></span>${escapeHtml(tr("ovLegendPartial"))}</span>
+              <span class="ov-legend-item"><span class="ov-dot is-crit"></span>${escapeHtml(tr("ovLegendFailed"))}</span>
+            </div>
+          </div>
+          <div class="ov-bars">${barsHtml}</div>
+        </section>
+        <section class="ov-card ov-mix-card">
+          <div class="ov-card-head">
+            <div>
+              <div class="ov-card-title">${escapeHtml(tr("ovMix"))}</div>
+              <div class="ov-card-sub">${isZh ? `全部 ${total} 次运行` : `${total} runs total`}</div>
+            </div>
+          </div>
+          <div class="ov-mix-bar">${mixBar}</div>
+          <div class="ov-mix-legend">${mixLegend}</div>
+        </section>
+      </div>
+      <div class="ov-section-head">
+        <div class="ov-card-title">${escapeHtml(tr("ovBotsTitle"))}</div>
+        <div class="ov-card-sub">${escapeHtml(tr("ovBotsSub"))}</div>
+      </div>
+      <div class="ov-bots">${botCards}</div>
+    </div>`;
+
+  body.querySelectorAll("[data-overview-bot]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      state.learningTab = btn.dataset.learnTab;
-      renderLearningBody();
+      state.view = "bot";
+      state.selectedBotId = btn.dataset.overviewBot;
+      state.selectedRunIndex = 0;
+      state.dockLayout = "";
+      renderApp();
     });
   });
 }
 
 function renderWatchroomBody() {
+  if (!state.studioEnabled) {
+    state.view = "overview";
+    return renderOverviewBody();
+  }
   const imgSrc = state.appTheme === "light" ? "assets/office-light.webp" : "assets/office-dark.webp";
   const actorsHtml = state.bots
     .map((bot) => {
@@ -1614,38 +1839,6 @@ function simulateRunNow() {
   }, 2800);
 }
 
-function openSkillDraftOverlay(botId) {
-  const bot = getBot(botId);
-  const overlay = document.getElementById("app-overlay");
-  overlay.hidden = false;
-  overlay.innerHTML = `
-    <div class="overlay-card" role="dialog" aria-modal="true" aria-label="Skill draft">
-      <div class="overlay-head">
-        <h3>${state.lang === "zh" ? `从「${bot.name.zh}」提炼 SKILL.md` : `Draft SKILL.md from ${bot.name.en}`}</h3>
-        <button type="button" class="app-btn" id="btn-close-overlay">${tr("close")}</button>
-      </div>
-      <div class="diff-box"># ${escapeHtml(bot.id)}-workflow
-
-## 适用条件
-- 自动汇总最近一次运行指标、异常日志与上游状态。
-
-## 稳定步骤
-1. 读取结构化运行记录并核对指标变化。
-2. 输出可执行结论与下一步建议。</div>
-      <button type="button" class="app-btn app-btn-primary" id="btn-save-skill">
-        ${state.lang === "zh" ? "保存并切换到「我的 Skills」" : "Save and view My Skills"}
-      </button>
-    </div>`;
-
-  document.getElementById("btn-close-overlay")?.addEventListener("click", closeOverlay);
-  document.getElementById("btn-save-skill")?.addEventListener("click", () => {
-    closeOverlay();
-    state.learningTab = "skills";
-    renderLearningBody();
-    showToast(state.lang === "zh" ? "已保存 Skill 并可在我的 Skills 中分发到本机 CLI" : "Skill saved. Link it to local CLI directories below.");
-  });
-}
-
 function openCompareOverlay() {
   const bot = getBot();
   const run = getCurrentRun(bot);
@@ -1713,6 +1906,13 @@ function openSettingsOverlay() {
         </div>
         <div class="pref-row">
           <div>
+            <div>${state.lang === "zh" ? "值班室动画" : "Watchroom animation"}</div>
+            <div class="toolbar-sub">${state.lang === "zh" ? "开启后显示像素办公室并持续播放动画（会额外占用一些 CPU 与显存）；关闭后隐藏入口并释放相关资源。立即生效。" : "Shows the pixel office and plays continuous animation (extra CPU and GPU memory). Hidden and released when off. Applies immediately."}</div>
+          </div>
+          <button type="button" class="demo-switch ${state.studioEnabled ? "is-on" : ""}" id="btn-settings-watchroom" role="switch" aria-checked="${state.studioEnabled}" aria-label="Watchroom animation"><span></span></button>
+        </div>
+        <div class="pref-row">
+          <div>
             <div>${state.lang === "zh" ? "定时计划" : "Schedules"}</div>
             <div class="toolbar-sub">${state.lang === "zh" ? "管理各 Bot 的定时计划与运行时间" : "Manage Bot schedules and run times"}</div>
           </div>
@@ -1732,6 +1932,13 @@ function openSettingsOverlay() {
   document.getElementById("btn-settings-lang")?.addEventListener("click", () => {
     state.lang = state.lang === "zh" ? "en" : "zh";
     renderAll();
+    openSettingsOverlay();
+  });
+  document.getElementById("btn-settings-watchroom")?.addEventListener("click", () => {
+    state.studioEnabled = !state.studioEnabled;
+    if (!state.studioEnabled && state.view === "watchroom") state.view = "overview";
+    renderApp();
+    showToast(tr(state.studioEnabled ? "studioOnToast" : "studioOffToast"));
     openSettingsOverlay();
   });
   document.getElementById("btn-settings-plans")?.addEventListener("click", () => {
@@ -1807,9 +2014,10 @@ function renderApp() {
   document.getElementById("faro-app-window").dataset.appTheme = state.appTheme;
   renderRail();
   renderToolbar();
+  if (state.view === "watchroom" && !state.studioEnabled) state.view = "overview";
   if (state.view === "inbox") renderInboxBody();
+  else if (state.view === "overview") renderOverviewBody();
   else if (state.view === "watchroom") renderWatchroomBody();
-  else if (state.view === "learning") renderLearningBody();
   else renderBotBody();
   renderFollowupWorkspace();
 }
@@ -1872,14 +2080,15 @@ function initEvents() {
     renderApp();
   });
 
-  document.getElementById("nav-watchroom")?.addEventListener("click", () => {
-    state.view = "watchroom";
+  document.getElementById("nav-overview")?.addEventListener("click", () => {
+    state.view = "overview";
     state.dockLayout = "";
     renderApp();
   });
 
-  document.getElementById("nav-learning")?.addEventListener("click", () => {
-    state.view = "learning";
+  document.getElementById("nav-watchroom")?.addEventListener("click", () => {
+    if (!state.studioEnabled) return;
+    state.view = "watchroom";
     state.dockLayout = "";
     renderApp();
   });

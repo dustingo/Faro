@@ -199,7 +199,7 @@ pub enum LaunchPhase {
     Done,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum ActiveDrag {
     FollowUpHorizontal {
         start_x: f32,
@@ -215,6 +215,16 @@ pub enum ActiveDrag {
         start_x: f32,
         start_width: f32,
     },
+    TextareaHeight {
+        key: String,
+        start_y: f32,
+        start_height: f32,
+        min_height: f32,
+    },
+}
+
+pub fn clamp_textarea_height(height: f32, min_height: f32) -> f32 {
+    height.clamp(min_height.max(48.0), 560.0)
 }
 
 pub fn advance_launch_intro_done(phase: &mut LaunchPhase, loading: bool) -> bool {
@@ -357,6 +367,7 @@ pub struct AppState {
     pub studio_focus: FocusHandle,
     pub composer_bounds: Rc<RefCell<Option<gpui::Bounds<gpui::Pixels>>>>,
     pub terminal_model_btn_bounds: Rc<RefCell<Option<gpui::Bounds<gpui::Pixels>>>>,
+    pub textarea_heights: HashMap<String, f32>,
     studio_wake_tx: async_channel::Sender<()>,
     activity_wake_tx: async_channel::Sender<()>,
     toast_wake_tx: async_channel::Sender<()>,
@@ -407,6 +418,11 @@ impl AppState {
         let (activity_wake_tx, activity_wake_rx) = async_channel::bounded(1);
         let (toast_wake_tx, toast_wake_rx) = async_channel::bounded(1);
         let focus_handle = cx.focus_handle();
+        let initial_center = if prefs.studio_enabled {
+            CenterMode::Studio
+        } else {
+            CenterMode::Inbox
+        };
         let state = Self {
             bridge,
             paths,
@@ -418,8 +434,8 @@ impl AppState {
                 min_intro_done: false,
                 error: None,
             },
-            center: CenterMode::Studio,
-            last_non_settings_center: CenterMode::Studio,
+            center: initial_center.clone(),
+            last_non_settings_center: initial_center,
             inspector_collapsed: true,
             inspector_width,
             follow_up_split_ratio,
@@ -514,6 +530,7 @@ impl AppState {
             studio_focus: cx.focus_handle(),
             composer_bounds: Rc::new(RefCell::new(None)),
             terminal_model_btn_bounds: Rc::new(RefCell::new(None)),
+            textarea_heights: HashMap::new(),
             studio_wake_tx,
             activity_wake_tx,
             toast_wake_tx,
@@ -1132,6 +1149,9 @@ impl AppState {
     }
 
     pub fn wake_studio_ticker(&self) {
+        if !self.prefs.studio_enabled {
+            return;
+        }
         let _ = self.studio_wake_tx.try_send(());
     }
 
@@ -1202,7 +1222,31 @@ impl AppState {
         self.save_prefs();
     }
 
+    pub fn set_studio_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.prefs.studio_enabled == enabled {
+            return;
+        }
+        self.prefs.studio_enabled = enabled;
+        self.save_prefs();
+        if enabled {
+            self.sync_studio(cx);
+        } else {
+            // Drop the world and image caches so disabling actually releases memory.
+            self.studio = StudioUiState::new();
+            if matches!(self.center, CenterMode::Studio) {
+                self.center = CenterMode::Inbox;
+            }
+            if matches!(self.last_non_settings_center, CenterMode::Studio) {
+                self.last_non_settings_center = CenterMode::Inbox;
+            }
+        }
+        cx.notify();
+    }
+
     pub fn sync_studio(&mut self, _cx: &mut Context<Self>) {
+        if !self.prefs.studio_enabled {
+            return;
+        }
         if self.schedules.is_empty() && self.bots.is_empty() && self.loading {
             return;
         }
@@ -1290,6 +1334,10 @@ impl AppState {
     }
 
     pub fn tick_studio(&mut self, _cx: &mut Context<Self>) -> Option<u64> {
+        if !self.prefs.studio_enabled {
+            self.studio.last_frame = None;
+            return None;
+        }
         let now_ms_f = now_ms() as f64;
         if matches!(self.center, CenterMode::Studio) && self.window_visible {
             let now = Instant::now();
@@ -1863,5 +1911,13 @@ mod tests {
                 error: Some("db locked".into()),
             }
         );
+    }
+
+    #[test]
+    fn clamp_textarea_height_enforces_bounds() {
+        assert!((clamp_textarea_height(10.0, 52.0) - 52.0).abs() < f32::EPSILON);
+        assert!((clamp_textarea_height(20.0, 30.0) - 48.0).abs() < f32::EPSILON);
+        assert!((clamp_textarea_height(220.0, 52.0) - 220.0).abs() < f32::EPSILON);
+        assert!((clamp_textarea_height(900.0, 52.0) - 560.0).abs() < f32::EPSILON);
     }
 }

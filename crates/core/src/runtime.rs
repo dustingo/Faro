@@ -1243,7 +1243,6 @@ pub async fn run(
         item_count: findings.len(),
         markdown: md,
         payload: json!({
-            "task_version": crate::learning::task_version(bot),
             "exported": exported,
             "observation_count": observations.len(),
             "observations": observations,

@@ -4,9 +4,10 @@ use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    canvas, div, img, point, px, relative, Animation, AnimationExt, AnyElement, App, Context, Div,
-    ElementId, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, PathBuilder,
-    RenderImage, Rgba, SharedString, Stateful, StatefulInteractiveElement, Styled, Window,
+    canvas, div, img, point, px, relative, Animation, AnimationExt, AnyElement, App, Context,
+    CursorStyle, Div, ElementId, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, PathBuilder, RenderImage, Rgba, SharedString, Stateful,
+    StatefulInteractiveElement, Styled, Window,
 };
 use gpui_component::input::{Input, Textarea};
 use gpui_component::scroll::ScrollableElement;
@@ -14,7 +15,9 @@ use gpui_component::skeleton::Skeleton;
 use gpui_component::tooltip::Tooltip;
 
 use crate::icons;
-use crate::state::{AppState, DropdownOption, DropdownState, InputRef};
+use crate::state::{
+    clamp_textarea_height, ActiveDrag, AppState, DropdownOption, DropdownState, InputRef,
+};
 use crate::theme::{self, Palette};
 use crate::theme::ThemeKind;
 
@@ -227,7 +230,9 @@ static AVATAR_IMAGES: LazyLock<HashMap<&'static str, Arc<RenderImage>>> = LazyLo
                 }
             }
         }
-        if let Some(image) = crate::assets::rgba_to_render_image(sw as u32, sh as u32, &upscaled) {
+        if let Some(image) =
+            crate::assets::rgba_into_render_image(sw as u32, sh as u32, upscaled)
+        {
             map.insert(species.id, image);
         }
     }
@@ -411,8 +416,121 @@ impl AppState {
     ) -> AnyElement {
         let entity = self.multi_input(key, default_value, placeholder, rows, window, cx);
         let pal = *theme::palette(self.theme);
-        let height = rows as f32 * 20.0 + 8.0;
-        render_input_ref(&InputRef::Multi(entity), &pal, height)
+        let min_height = 52.0_f32;
+        let default_height = (rows as f32 * 22.0 + 16.0).max(60.0);
+        let height = self
+            .textarea_heights
+            .get(key)
+            .copied()
+            .map(|h| clamp_textarea_height(h, min_height))
+            .unwrap_or(default_height);
+        let is_dragging = matches!(
+            &self.active_drag,
+            Some(ActiveDrag::TextareaHeight { key: k, .. }) if k == key
+        );
+        let key_owned = key.to_string();
+        let grip_color = if is_dragging { pal.sky } else { pal.ink_muted };
+        let bar_color = if is_dragging {
+            pal.sky
+        } else {
+            pal.hairline_strong
+        };
+        let editor = Textarea::new(&entity)
+            .appearance(false)
+            .bordered(false)
+            .h(px(height))
+            .w_full()
+            .bg(pal.canvas_bg)
+            .text_color(pal.ink)
+            .text_size(px(13.));
+        let resize_handle = with_tooltip(
+            div()
+                .id(SharedString::from(format!("ta-resize-{key}")))
+                .w_full()
+                .h(px(12.))
+                .relative()
+                .flex()
+                .items_center()
+                .justify_center()
+                .border_t_1()
+                .border_color(pal.hairline)
+                .bg(pal.well_bg)
+                .cursor(CursorStyle::ResizeRow)
+                .hover(move |s| s.bg(pal.hover_bg))
+                .child(
+                    div()
+                        .w(px(32.))
+                        .h(px(3.))
+                        .rounded(px(2.))
+                        .bg(bar_color),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .right(px(5.))
+                        .top(px(1.))
+                        .bottom(px(1.))
+                        .w(px(10.))
+                        .child(
+                            canvas(
+                                |_, _, _| {},
+                                move |bounds, _, window, _| {
+                                    let r = bounds.origin.x.as_f32() + bounds.size.width.as_f32();
+                                    let b = bounds.origin.y.as_f32() + bounds.size.height.as_f32();
+                                    let mut pb = PathBuilder::stroke(px(1.1));
+                                    pb.move_to(point(px(r - 7.0), px(b - 1.5)));
+                                    pb.line_to(point(px(r - 1.5), px(b - 7.0)));
+                                    pb.move_to(point(px(r - 4.0), px(b - 1.5)));
+                                    pb.line_to(point(px(r - 1.5), px(b - 4.0)));
+                                    if let Ok(path) = pb.build() {
+                                        window.paint_path(path, grip_color);
+                                    }
+                                },
+                            )
+                            .size_full(),
+                        ),
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, ev: &gpui::MouseDownEvent, _window, cx| {
+                        if ev.click_count >= 2 {
+                            this.textarea_heights.remove(&key_owned);
+                            this.active_drag = None;
+                        } else {
+                            this.active_drag = Some(ActiveDrag::TextareaHeight {
+                                key: key_owned.clone(),
+                                start_y: ev.position.y.into(),
+                                start_height: height,
+                                min_height,
+                            });
+                        }
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                ),
+            crate::i18n::t_en(
+                self.language,
+                "拖动调整输入框高度（双击重置）",
+                "Drag to resize height (double-click to reset)",
+            ),
+        );
+
+        div()
+            .w_full()
+            .rounded(px(7.))
+            .border_1()
+            .border_color(if is_dragging {
+                pal.sky
+            } else {
+                pal.hairline_strong
+            })
+            .bg(pal.canvas_bg)
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(div().w_full().p(px(6.)).child(editor))
+            .child(resize_handle)
+            .into_any_element()
     }
 
     /// Opens a dropdown anchored at the mouse position. The callback builds the options.

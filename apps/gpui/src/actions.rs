@@ -373,6 +373,9 @@ impl AppState {
     // ================== Navigation ==================
 
     pub fn navigate(&mut self, center: CenterMode, cx: &mut Context<Self>) {
+        if matches!(center, CenterMode::Studio) && !self.prefs.studio_enabled {
+            return;
+        }
         if matches!(self.center, CenterMode::Settings) && !matches!(center, CenterMode::Settings) {
             if let Ok(collected) = self.collect_settings_from_inputs(cx) {
                 if self.settings_dirty {

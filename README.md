@@ -4,13 +4,13 @@
 
 **Your local crew of Bots, always on watch.**
 
-Run lightweight scripts on a schedule, wake local AI CLIs when something breaks, follow up side by side, and save winning workflows as Skills.
+Run lightweight scripts on a schedule, wake local AI CLIs when something breaks, follow up side by side, and watch your run pulse in a native Rust desktop app.
 
 [Interactive Demo](https://dustingo.github.io/Faro/) · [简体中文](README.zh-CN.md) · [Product Design](docs/product-direction.md)
 
 <br/>
 
-![Faro Inbox and Chained Bots](docs/images/inbox.png)
+![Faro Overview Dashboard](docs/images/overview.png)
 
 </div>
 
@@ -22,13 +22,21 @@ Run lightweight scripts on a schedule, wake local AI CLIs when something breaks,
 
 There is no reason to wake a frontier model every five minutes just to check if a service is healthy. Let a zero-cost shell script or HTTP probe watch your metrics first, and only hand off to an AI Bot when a threshold breaks, new findings appear, or a job fails. Multi-hop handoffs let one Bot diagnose the issue while another summarizes it for your team chat.
 
-### 2. A live watchroom at a glance
+### 2. A refined inbox and a live overview
 
-Switch to the Watchroom to see your whole local crew together: how often each Bot runs, which ones are clean or alerting, how upstream checks connect to downstream analysts, and where notifications land.
+Every run becomes a calm, scannable report card: a status badge, success/partial/failed pill, trigger and focus tags, a two-line summary, and one-click starring. The list stays virtualized, so even a long history renders only the visible cards.
+
+The new **Overview** (`⌘4`) turns that history into a dashboard with no idle animation: total runs, success rate, attention count, active Bots, a 14-day stacked run trend, status distribution, and per-Bot pulse cards showing the last 12 runs at a glance. Everything is drawn with static native GPUI primitives using the app palette.
+
+![Faro Inbox report cards](docs/images/inbox.png)
+
+### 3. The pixel Watchroom is optional (off by default)
+
+The animated Watchroom is still here for people who love it, but it no longer runs by default. Enable **Settings → General → Watchroom animation** to bring the pixel office and its continuous animation back. When it is off, the entry is hidden and its caches are released, keeping idle memory and CPU low.
 
 ![Faro Watchroom](docs/images/watchroom.png)
 
-### 3. Side-by-side follow-ups and historical diffs
+### 4. Side-by-side follow-ups and historical diffs
 
 When an alert arrives, type a question right below the report to open a split terminal: the saved report stays pinned on the left while a live local AI CLI session opens on the right. Drag the divider, jump to full-screen Focus mode, or fold the session away while switching to another Bot and come right back where you left off.
 
@@ -36,11 +44,9 @@ When an alert arrives, type a question right below the report to open a split te
 
 ![Faro Brief and Follow-up](docs/images/brief.png)
 
-### 4. Save dependable workflows as reusable Skills
+### 5. Native Rust (GPUI) desktop built for speed and focus
 
-Once a routine works reliably, you do not have to keep it locked inside one scheduled task. Learning Center watches 30-day run stability, lets you pick clean historical runs, drafts a `SKILL.md` with your chosen local model, tracks versions locally, and links straight into skill folders used by local CLIs like Claude Code.
-
-![Faro Learning Center](docs/images/learning.png)
+Built natively with GPUI on macOS—no WebView or Electron process tree. The Inbox and Overview are drawn with static native GPUI primitives; measured in a 7-Bot workspace at 1800×1040, steady memory is about **87 MB** in the Inbox and **114 MB** on the Overview, with **~0% idle CPU** when the optional Watchroom is off. Also included: an integrated macOS titlebar and native menus, Unified/Split diffs with metric trend charts, virtualized inbox and history lists, drag-and-drop file paths and scripts straight onto the terminal or window, and keyboard-first navigation (`⌘K`, `⌘1`/`⌘2`/`⌘3`/`⌘4`, `⌥↑`/`⌥↓`, `j`/`k`).
 
 ---
 

@@ -8,6 +8,7 @@ pub mod inspector;
 pub mod markdown_view;
 pub mod modals;
 pub mod model_picker;
+pub mod overview;
 pub mod rail;
 pub mod schedules;
 pub mod settings;

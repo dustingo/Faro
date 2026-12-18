@@ -7,7 +7,6 @@ pub mod config;
 pub mod db;
 pub mod execution;
 pub mod http;
-pub mod learning;
 pub mod memory;
 pub mod models;
 pub mod notifiers;
@@ -17,7 +16,6 @@ pub mod privacy;
 mod recurrence;
 pub mod runtime;
 pub mod scheduler;
-pub mod skills;
 pub mod tools;
 
 pub use chain::{

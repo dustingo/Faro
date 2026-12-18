@@ -263,6 +263,13 @@ async fn main() -> Result<()> {
     if let Err(error) = faro_core::agent_cli::remove_legacy_explore_files(&paths.data_dir) {
         eprintln!("Faro 无法清理旧探索文件：{error}");
     }
+    if let Err(error) = faro_core::agent_cli::cleanup_orphaned_pi_sessions(
+        &db,
+        &paths.data_dir,
+        std::time::Duration::from_secs(300),
+    ) {
+        eprintln!("Faro 无法清理过期 pi 会话文件：{error}");
+    }
 
     match cli.command {
         Commands::Daemon { run_now } => {
