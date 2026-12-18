@@ -1038,77 +1038,12 @@ impl Render for AppState {
                 }
             }))
             .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _window, cx| {
-                let Some(drag) = this.active_drag.clone() else {
-                    return;
-                };
-                if ev.pressed_button != Some(MouseButton::Left) {
-                    if !matches!(drag, ActiveDrag::TextareaHeight { .. }) {
-                        this.prefs.follow_up_split_ratio = this.follow_up_split_ratio;
-                        this.prefs.inspector_width = this.inspector_width;
-                        this.save_prefs();
-                    }
-                    this.active_drag = None;
-                    cx.notify();
-                    return;
-                }
-                match drag {
-                    ActiveDrag::FollowUpHorizontal {
-                        start_x,
-                        start_ratio,
-                        avail_w,
-                    } => {
-                        let x: f32 = ev.position.x.into();
-                        let delta = x - start_x;
-                        let denom = avail_w.max(240.0);
-                        this.follow_up_split_ratio = (start_ratio + delta / denom).clamp(0.25, 0.72);
-                        cx.notify();
-                    }
-                    ActiveDrag::FollowUpVertical {
-                        start_y,
-                        start_ratio,
-                        avail_h,
-                    } => {
-                        let y: f32 = ev.position.y.into();
-                        let delta = y - start_y;
-                        let denom = avail_h.max(240.0);
-                        this.follow_up_split_ratio = (start_ratio + delta / denom).clamp(0.25, 0.72);
-                        cx.notify();
-                    }
-                    ActiveDrag::InspectorWidth {
-                        start_x,
-                        start_width,
-                    } => {
-                        let x: f32 = ev.position.x.into();
-                        this.inspector_width = (start_width + (start_x - x)).clamp(280.0, 640.0);
-                        cx.notify();
-                    }
-                    ActiveDrag::TextareaHeight {
-                        key,
-                        start_y,
-                        start_height,
-                        min_height,
-                    } => {
-                        let y: f32 = ev.position.y.into();
-                        let next_h = crate::state::clamp_textarea_height(
-                            start_height + (y - start_y),
-                            min_height,
-                        );
-                        this.textarea_heights.insert(key, next_h);
-                        cx.notify();
-                    }
-                }
+                this.handle_drag_mouse_move(ev, cx);
             }))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _ev: &gpui::MouseUpEvent, _window, cx| {
-                    if let Some(drag) = this.active_drag.take() {
-                        if !matches!(drag, ActiveDrag::TextareaHeight { .. }) {
-                            this.prefs.follow_up_split_ratio = this.follow_up_split_ratio;
-                            this.prefs.inspector_width = this.inspector_width;
-                            this.save_prefs();
-                        }
-                        cx.notify();
-                    }
+                    this.finish_active_drag(cx);
                 }),
             )
             .child(title_bar)

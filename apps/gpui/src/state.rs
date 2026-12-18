@@ -1222,8 +1222,76 @@ impl AppState {
         self.save_prefs();
     }
 
-    pub fn set_studio_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        if self.prefs.studio_enabled == enabled {
+    pub fn handle_drag_mouse_move(
+        &mut self,
+        ev: &gpui::MouseMoveEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(drag) = self.active_drag.clone() else {
+            return;
+        };
+        if ev.pressed_button != Some(gpui::MouseButton::Left) {
+            self.finish_active_drag(cx);
+            return;
+        }
+        match drag {
+            ActiveDrag::FollowUpHorizontal {
+                start_x,
+                start_ratio,
+                avail_w,
+            } => {
+                let x: f32 = ev.position.x.into();
+                let delta = x - start_x;
+                let denom = avail_w.max(240.0);
+                self.follow_up_split_ratio = (start_ratio + delta / denom).clamp(0.25, 0.72);
+                cx.notify();
+            }
+            ActiveDrag::FollowUpVertical {
+                start_y,
+                start_ratio,
+                avail_h,
+            } => {
+                let y: f32 = ev.position.y.into();
+                let delta = y - start_y;
+                let denom = avail_h.max(240.0);
+                self.follow_up_split_ratio = (start_ratio + delta / denom).clamp(0.25, 0.72);
+                cx.notify();
+            }
+            ActiveDrag::InspectorWidth {
+                start_x,
+                start_width,
+            } => {
+                let x: f32 = ev.position.x.into();
+                self.inspector_width = (start_width + (start_x - x)).clamp(280.0, 640.0);
+                cx.notify();
+            }
+            ActiveDrag::TextareaHeight {
+                key,
+                start_y,
+                start_height,
+                min_height,
+            } => {
+                let y: f32 = ev.position.y.into();
+                let next_h =
+                    clamp_textarea_height(start_height + (y - start_y), min_height);
+                self.textarea_heights.insert(key, next_h);
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn finish_active_drag(&mut self, cx: &mut Context<Self>) {
+        if let Some(drag) = self.active_drag.take() {
+            if !matches!(drag, ActiveDrag::TextareaHeight { .. }) {
+                self.prefs.follow_up_split_ratio = self.follow_up_split_ratio;
+                self.prefs.inspector_width = self.inspector_width;
+                self.save_prefs();
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn set_studio_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {        if self.prefs.studio_enabled == enabled {
             return;
         }
         self.prefs.studio_enabled = enabled;

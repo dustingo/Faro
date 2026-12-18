@@ -1060,7 +1060,6 @@ impl AppState {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .occlude()
             .on_mouse_down(MouseButton::Left, |_, _window, cx| {
                 cx.stop_propagation();
             })
@@ -1077,6 +1076,17 @@ impl AppState {
                 .flex()
                 .items_center()
                 .justify_center()
+                // The overlay occluder blocks hit-testing of the root drag listeners; handle drags here.
+                .occlude()
+                .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _window, cx| {
+                    this.handle_drag_mouse_move(ev, cx);
+                }))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|this, _ev: &gpui::MouseUpEvent, _window, cx| {
+                        this.finish_active_drag(cx);
+                    }),
+                )
                 .child(ui::animate_modal_card("modal-anim-create", sheet.into_any_element()))
                 .on_mouse_down(
                     MouseButton::Left,
