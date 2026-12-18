@@ -1,8 +1,14 @@
+use std::time::Duration;
+
 use gpui::prelude::*;
 use gpui::{
-    div, px, AnyElement, Context, FontWeight, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
+    div, ease_out_quint, px, rgb, Animation, AnimationExt, AnyElement, Bounds, Context, FontWeight,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, Pixels, Rgba,
+    SharedString, StatefulInteractiveElement, Styled, Window,
 };
+use gpui_component::kbd::Kbd;
+use gpui_component::scroll::ScrollableElement;
+use gpui_component::skeleton::Skeleton;
 
 use crate::i18n::{t, t_en, UiLanguage};
 use crate::icons;
@@ -73,11 +79,43 @@ fn same_model(a: &str, b: &str) -> bool {
     a == b
 }
 
+fn cli_badge_colors(cli_id: &str, pal: &Palette) -> (Rgba, Rgba, Rgba) {
+    match cli_id {
+        "agy" => (
+            ui::rgba_of(98, 173, 255, 0.14),
+            pal.sky,
+            ui::rgba_of(98, 173, 255, 0.25),
+        ),
+        "claude" => (
+            ui::rgba_of(251, 191, 36, 0.14),
+            pal.amber,
+            ui::rgba_of(251, 191, 36, 0.25),
+        ),
+        "codex" => (
+            ui::rgba_of(52, 211, 153, 0.14),
+            pal.ok,
+            ui::rgba_of(52, 211, 153, 0.25),
+        ),
+        "gemini" => (
+            ui::rgba_of(167, 139, 250, 0.15),
+            rgb(0xa78bfa),
+            ui::rgba_of(167, 139, 250, 0.28),
+        ),
+        "pi" => (
+            ui::rgba_of(244, 114, 182, 0.14),
+            rgb(0xf472b6),
+            ui::rgba_of(244, 114, 182, 0.26),
+        ),
+        _ => (pal.pill_bg, pal.ink_secondary, pal.hairline),
+    }
+}
+
 impl AppState {
     pub fn open_model_picker(
         &mut self,
         target: ModelPickerTarget,
         anchored: bool,
+        anchor_bounds: Option<Bounds<Pixels>>,
         cx: &mut Context<Self>,
     ) {
         self.ensure_agent_clis_loaded();
@@ -149,6 +187,7 @@ impl AppState {
         self.model_picker = Some(ModelPickerState {
             target,
             anchored,
+            anchor_bounds,
             level: 1,
             cli_id,
             runtime_id,
@@ -160,6 +199,7 @@ impl AppState {
             initial_model_id,
             initial_runtime_id,
         });
+        self.pending_focus_model_picker = true;
         cx.notify();
     }
 
@@ -183,8 +223,10 @@ impl AppState {
             picker.runtime_id = runtime_id;
             picker.runtime_label = label;
             picker.filter.clear();
+            picker.selected_index = 0;
         }
         self.remove_inputs_with_prefix("mp:search");
+        self.pending_focus_model_picker = true;
         cx.notify();
     }
 
@@ -195,8 +237,10 @@ impl AppState {
             picker.runtime_id.clear();
             picker.runtime_label.clear();
             picker.filter.clear();
+            picker.selected_index = 0;
         }
         self.remove_inputs_with_prefix("mp:search");
+        self.pending_focus_model_picker = true;
         cx.notify();
     }
 
@@ -304,8 +348,16 @@ impl AppState {
         let clis = self.agent_clis.clone().unwrap_or_default();
         let vw = window.viewport_size().width.as_f32();
         let vh = window.viewport_size().height.as_f32();
-        let w = 420.0_f32.min(vw * 0.92);
-        let max_body_h = (vh * 0.56).min(420.0);
+        let w = if picker.anchored {
+            356.0_f32.min((vw - 16.0).max(200.0))
+        } else {
+            420.0_f32.min(vw * 0.92)
+        };
+        let max_body_h = if picker.anchored {
+            (vh * 0.46).min(340.0)
+        } else {
+            (vh * 0.56).min(420.0)
+        };
 
         // Filter input
         let search_value = self.input_value("mp:search", cx);
@@ -319,14 +371,12 @@ impl AppState {
         let mut header_left = div().flex().items_center().gap(px(8.)).flex_1().min_w(px(0.));
         let mut header_actions = div().flex().items_center().gap(px(4.)).flex_shrink_0();
         let mut body = div()
-            .id("mp-body")
             .flex()
             .flex_col()
             .gap(px(2.))
             .flex_1()
             .min_h(px(0.))
             .max_h(px(max_body_h))
-            .overflow_y_scroll()
             .px(px(8.))
             .pb(px(10.))
             .pt(px(6.));
@@ -334,16 +384,38 @@ impl AppState {
         let mut footer_left = div()
             .flex()
             .items_center()
-            .gap(px(10.))
-            .text_size(px(11.))
+            .gap(px(8.))
+            .text_size(px(11.5))
             .text_color(pal.ink_muted)
-            .child("↑↓")
-            .child(t_en(lang, "选择", "Navigate"))
-            .child("↵")
-            .child(t_en(lang, "确认", "Select"));
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .child(Kbd::label("↑↓"))
+                    .child(t_en(lang, "选择", "Navigate")),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .child(Kbd::label("↵"))
+                    .child(t_en(lang, "确认", "Select")),
+            );
         if picker.level == 2 {
-            footer_left = footer_left.child("←").child(t_en(lang, "返回", "Back"));
+            footer_left = footer_left.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .child(Kbd::label("←"))
+                    .child(t_en(lang, "返回", "Back")),
+            );
         }
+
+        let mut row_actions: Vec<ModelRowAction> = Vec::new();
+        let mut show_search = !filter_text.is_empty();
 
         if picker.level == 1 {
             let title = match &picker.target {
@@ -353,6 +425,21 @@ impl AppState {
                 } => t_en(lang, "选择模型并发送", "Select a model and send"),
                 _ => t_en(lang, "选择模型", "Select a model"),
             };
+            let is_followup = matches!(
+                picker.target,
+                ModelPickerTarget::FollowUp { .. } | ModelPickerTarget::TerminalModel { .. }
+            );
+            let visible_clis: Vec<DetectedAgentCli> = if is_followup {
+                clis.iter()
+                    .filter(|c| ["agy", "pi", "codex", "gemini", "claude"].contains(&c.id.as_str()))
+                    .cloned()
+                    .collect()
+            } else {
+                clis.clone()
+            };
+            if !probing && !visible_clis.is_empty() && (picker.anchored || visible_clis.len() > 4) {
+                show_search = true;
+            }
             header_left = header_left
                 .child(icons::icon("spark", 15., pal.ink))
                 .child(
@@ -372,11 +459,12 @@ impl AppState {
                         .rounded(px(10.))
                         .bg(if probing { pal.sky_tint } else { pal.pill_bg })
                         .text_size(px(11.))
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(if probing { pal.sky } else { pal.ink_muted })
                         .child(if probing {
                             t_en(lang, "扫描中…", "Scanning…")
                         } else {
-                            format!("{} CLI", clis.len())
+                            format!("{} CLI", visible_clis.len())
                         }),
                 );
             header_actions = header_actions
@@ -395,41 +483,83 @@ impl AppState {
                 );
 
             if probing {
+                show_search = false;
                 body = body.child(
                     div()
                         .flex()
                         .flex_col()
-                        .items_center()
-                        .justify_center()
-                        .py(px(28.))
                         .gap(px(10.))
+                        .px(px(10.))
+                        .pt(px(12.))
+                        .pb(px(8.))
                         .child(
                             div()
-                                .text_size(px(13.))
-                                .text_color(pal.ink_secondary)
-                                .child(t_en(
-                                    lang,
-                                    "正在探测本机 Agent CLI…",
-                                    "Scanning local Agent CLIs…",
-                                )),
+                                .flex()
+                                .items_center()
+                                .gap(px(10.))
+                                .child(ui::spinner(
+                                    SharedString::from("mp-probing-spin"),
+                                    16.,
+                                    pal.hairline_strong,
+                                    pal.sky,
+                                ))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .child(
+                                            div()
+                                                .text_size(px(13.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(pal.ink)
+                                                .child(t_en(
+                                                    lang,
+                                                    "正在探测本机 Agent CLI…",
+                                                    "Scanning local Agent CLIs…",
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(12.))
+                                                .text_color(pal.ink_muted)
+                                                .child(t_en(
+                                                    lang,
+                                                    "读取已安装工具与可用模型目录",
+                                                    "Checking installed CLIs and model catalogs",
+                                                )),
+                                        ),
+                                ),
                         )
-                        .child(ui::hint_text(
-                            t_en(
-                                lang,
-                                "读取已安装工具与可用模型目录",
-                                "Checking installed CLIs and model catalogs",
-                            ),
-                            &pal,
-                        )),
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.))
+                                .child(Skeleton::new().h(px(44.)).rounded(px(10.)))
+                                .child(Skeleton::new().secondary().h(px(44.)).rounded(px(10.)))
+                                .child(Skeleton::new().secondary().h(px(44.)).rounded(px(10.))),
+                        ),
                 );
-            } else if clis.is_empty() {
+            } else if visible_clis.is_empty() {
+                show_search = false;
                 let mut empty = div()
                     .flex()
                     .flex_col()
                     .items_center()
                     .gap(px(8.))
                     .py(px(24.))
-                    .child(icons::icon("plug", 22., pal.ink_muted))
+                    .child(
+                        div()
+                            .size(px(40.))
+                            .rounded(px(12.))
+                            .bg(pal.well_bg)
+                            .border_1()
+                            .border_color(pal.hairline)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(icons::icon("plug", 18., pal.ink_muted)),
+                    )
                     .child(
                         div()
                             .text_size(px(14.))
@@ -443,9 +573,9 @@ impl AppState {
                     )
                     .child(
                         div()
-                            .max_w(px(320.))
+                            .max_w(px(280.))
                             .text_center()
-                            .text_size(px(12.))
+                            .text_size(px(12.5))
                             .text_color(pal.ink_muted)
                             .child(t_en(
                                 lang,
@@ -468,19 +598,14 @@ impl AppState {
                 );
                 body = body.child(empty);
             } else {
-                let is_followup = matches!(
-                    picker.target,
-                    ModelPickerTarget::FollowUp { .. } | ModelPickerTarget::TerminalModel { .. }
-                );
-                let visible_clis: Vec<DetectedAgentCli> = if is_followup {
-                    clis.iter()
-                        .filter(|c| ["agy", "pi", "codex", "gemini", "claude"].contains(&c.id.as_str()))
-                        .cloned()
-                        .collect()
-                } else {
-                    clis.clone()
-                };
-                // Shared environments for follow-up anchored picker
+                // Collect rows first so keyboard highlight index is exact
+                let mut rows_to_render: Vec<(bool, &'static str, String, String, String, String, bool, bool, bool, ModelRowAction)> = Vec::new();
+                enum Level1Item {
+                    Head(String, Option<String>),
+                    Row(usize),
+                }
+                let mut items: Vec<Level1Item> = Vec::new();
+
                 if is_followup && q.is_empty() {
                     let profiles: Vec<AgentRuntime> = self
                         .settings
@@ -494,10 +619,9 @@ impl AppState {
                         })
                         .unwrap_or_default();
                     if !profiles.is_empty() {
-                        body = body.child(section_head(
+                        items.push(Level1Item::Head(
                             t_en(lang, "共享环境", "Shared environments"),
                             Some(profiles.len().to_string()),
-                            &pal,
                         ));
                         for profile in profiles {
                             if let Some(cli) = visible_clis.iter().find(|c| c.id == profile.cli_id) {
@@ -519,36 +643,31 @@ impl AppState {
                                 };
                                 let selected = picker.has_initial
                                     && picker.initial_runtime_id == profile.id;
-                                body = body.child(self.model_row(
-                                    &pal,
+                                let action = ModelRowAction::EnterCli {
+                                    cli_id: cli.id.clone(),
+                                    runtime_id: profile.id.clone(),
+                                    label: label.clone(),
+                                };
+                                let ridx = rows_to_render.len();
+                                rows_to_render.push((
+                                    false,
                                     "plug",
-                                    &cli.id,
+                                    cli.id.clone(),
                                     label,
                                     String::new(),
                                     sub,
                                     selected,
                                     false,
                                     true,
-                                    ModelRowAction::EnterCli {
-                                        cli_id: cli.id.clone(),
-                                        runtime_id: profile.id.clone(),
-                                        label: format!(
-                                            "{} · {}",
-                                            cli.name,
-                                            if profile.name.is_empty() {
-                                                profile.id.clone()
-                                            } else {
-                                                profile.name.clone()
-                                            }
-                                        ),
-                                    },
-                                    cx,
+                                    action.clone(),
                                 ));
+                                row_actions.push(action);
+                                items.push(Level1Item::Row(ridx));
                             }
                         }
                     }
                 }
-                // Recent models
+
                 let recent: Vec<LocalModel> = self
                     .prefs
                     .recent_models
@@ -563,11 +682,7 @@ impl AppState {
                     .cloned()
                     .collect();
                 if !recent.is_empty() {
-                    body = body.child(section_head(
-                        t_en(lang, "最近使用", "Recent"),
-                        None,
-                        &pal,
-                    ));
+                    items.push(Level1Item::Head(t_en(lang, "最近使用", "Recent"), None));
                     for m in recent {
                         if let Some(cli) = visible_clis.iter().find(|c| c.id == m.cli_id) {
                             let selected = picker.has_initial
@@ -575,26 +690,30 @@ impl AppState {
                                 && picker.initial_cli_id == m.cli_id
                                 && same_model(&picker.initial_model_id, &m.model);
                             let title = model_name(self, &m.cli_id, &m.model);
-                            body = body.child(self.model_row(
-                                &pal,
+                            let action = ModelRowAction::SelectModel {
+                                cli: cli.clone(),
+                                model_id: m.model.clone(),
+                                runtime_id: String::new(),
+                            };
+                            let ridx = rows_to_render.len();
+                            rows_to_render.push((
+                                false,
                                 "spark",
-                                &cli.id,
+                                cli.id.clone(),
                                 title,
                                 String::new(),
                                 binary_name(&m.command),
                                 selected,
                                 false,
                                 false,
-                                ModelRowAction::SelectModel {
-                                    cli: cli.clone(),
-                                    model_id: m.model.clone(),
-                                    runtime_id: String::new(),
-                                },
-                                cx,
+                                action.clone(),
                             ));
+                            row_actions.push(action);
+                            items.push(Level1Item::Row(ridx));
                         }
                     }
                 }
+
                 let filtered_clis: Vec<DetectedAgentCli> = if q.is_empty() {
                     visible_clis.clone()
                 } else {
@@ -606,16 +725,14 @@ impl AppState {
                         .cloned()
                         .collect()
                 };
-                body = body.child(section_head(
+                items.push(Level1Item::Head(
                     t_en(lang, "本机 CLI", "Local CLI"),
                     Some(filtered_clis.len().to_string()),
-                    &pal,
                 ));
                 if filtered_clis.is_empty() {
-                    body = body.child(section_head(
+                    items.push(Level1Item::Head(
                         t_en(lang, "没有匹配的 CLI", "No matching CLIs"),
                         None,
-                        &pal,
                     ));
                 }
                 for cli in filtered_clis {
@@ -630,23 +747,58 @@ impl AppState {
                     let selected = picker.has_initial
                         && picker.initial_runtime_id.is_empty()
                         && picker.initial_cli_id == cli.id;
-                    body = body.child(self.model_row(
-                        &pal,
+                    let action = ModelRowAction::EnterCli {
+                        cli_id: cli.id.clone(),
+                        runtime_id: String::new(),
+                        label: cli.name.clone(),
+                    };
+                    let ridx = rows_to_render.len();
+                    rows_to_render.push((
+                        false,
                         "spark",
-                        &cli.id,
+                        cli.id.clone(),
                         cli.name.clone(),
                         cli.version.clone(),
                         sub,
                         selected,
                         false,
                         true,
-                        ModelRowAction::EnterCli {
-                            cli_id: cli.id.clone(),
-                            runtime_id: String::new(),
-                            label: cli.name.clone(),
-                        },
-                        cx,
+                        action.clone(),
                     ));
+                    row_actions.push(action);
+                    items.push(Level1Item::Row(ridx));
+                }
+
+                let clamped_idx = if row_actions.is_empty() {
+                    0
+                } else {
+                    picker.selected_index.min(row_actions.len() - 1)
+                };
+                for item in items {
+                    match item {
+                        Level1Item::Head(lbl, cnt) => {
+                            body = body.child(section_head(lbl, cnt, &pal));
+                        }
+                        Level1Item::Row(ridx) => {
+                            let (small_badge, icon_name, cli_id, title, pill, sub, selected, _act, chevron, action) =
+                                rows_to_render[ridx].clone();
+                            let active = ridx == clamped_idx;
+                            body = body.child(self.model_row(
+                                &pal,
+                                small_badge,
+                                icon_name,
+                                &cli_id,
+                                title,
+                                pill,
+                                sub,
+                                selected,
+                                active,
+                                chevron,
+                                action,
+                                cx,
+                            ));
+                        }
+                    }
                 }
             }
         } else {
@@ -657,6 +809,7 @@ impl AppState {
             } else {
                 picker.runtime_label.clone()
             };
+            let (badge_bg, badge_fg, badge_border) = cli_badge_colors(&cli_id, &pal);
             header_left = header_left
                 .child(
                     ui::icon_button("mp-back", "chevronLeft", 15., &pal, Some(pal.ink_secondary))
@@ -666,13 +819,18 @@ impl AppState {
                 )
                 .child(
                     div()
-                        .px(px(6.))
-                        .py(px(2.))
+                        .size(px(22.))
                         .rounded(px(6.))
-                        .bg(pal.pill_bg)
+                        .bg(badge_bg)
+                        .border_1()
+                        .border_color(badge_border)
+                        .flex()
+                        .items_center()
+                        .justify_center()
                         .font_family(theme::mono_font())
-                        .text_size(px(11.))
-                        .text_color(pal.sky)
+                        .text_size(px(9.5))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(badge_fg)
                         .child(cli_badge_code(&cli_id)),
                 )
                 .child(
@@ -691,9 +849,10 @@ impl AppState {
                         div()
                             .px(px(6.))
                             .py(px(1.))
-                            .rounded(px(8.))
+                            .rounded(px(5.))
                             .bg(pal.pill_bg)
-                            .text_size(px(11.))
+                            .font_family(theme::mono_font())
+                            .text_size(px(10.5))
                             .text_color(pal.ink_muted)
                             .child(cli.version.clone()),
                     );
@@ -709,10 +868,16 @@ impl AppState {
                 if !cli.note.is_empty() {
                     body = body.child(
                         div()
+                            .mx(px(6.))
+                            .my(px(4.))
                             .px(px(10.))
-                            .py(px(6.))
+                            .py(px(8.))
+                            .rounded(px(9.))
+                            .border_1()
+                            .border_color(pal.hairline)
+                            .bg(pal.well_bg)
                             .text_size(px(12.))
-                            .text_color(pal.ink_muted)
+                            .text_color(pal.ink_secondary)
                             .child(cli.note.clone()),
                     );
                 }
@@ -726,6 +891,9 @@ impl AppState {
                     ),
                 }];
                 options.extend(cli.models.iter().filter(|m| !m.id.is_empty() && m.id != "default").cloned());
+                if options.len() > 6 || !filter_text.is_empty() {
+                    show_search = true;
+                }
                 let filtered: Vec<AgentModel> = if q.is_empty() {
                     options.clone()
                 } else {
@@ -746,7 +914,13 @@ impl AppState {
                         &pal,
                     ));
                 }
-                for m in filtered {
+                let total_filtered = filtered.len();
+                let clamped_idx = if total_filtered == 0 {
+                    0
+                } else {
+                    picker.selected_index.min(total_filtered - 1)
+                };
+                for (ridx, m) in filtered.into_iter().enumerate() {
                     let selected = picker.has_initial
                         && picker.initial_cli_id == cli.id
                         && picker.initial_runtime_id == picker.runtime_id
@@ -770,32 +944,34 @@ impl AppState {
                     } else {
                         String::new()
                     };
+                    let action = ModelRowAction::SelectModel {
+                        cli: cli.clone(),
+                        model_id: m.id.clone(),
+                        runtime_id: picker.runtime_id.clone(),
+                    };
+                    row_actions.push(action.clone());
                     body = body.child(self.model_row(
                         &pal,
+                        true,
                         "spark",
                         &cli.id,
                         label,
                         pill,
                         sub,
                         selected,
+                        ridx == clamped_idx,
                         false,
-                        false,
-                        ModelRowAction::SelectModel {
-                            cli: cli.clone(),
-                            model_id: m.id.clone(),
-                            runtime_id: picker.runtime_id.clone(),
-                        },
+                        action,
                         cx,
                     ));
                 }
             }
         }
 
-        let show_search = picker.level == 2 || clis.len() > 4;
         let mut panel = div()
             .id("model-picker-panel")
             .w(px(w))
-            .rounded(px(18.))
+            .rounded(px(if picker.anchored { 15. } else { 18. }))
             .border_1()
             .border_color(pal.sheet_border)
             .bg(pal.sheet_bg)
@@ -813,8 +989,8 @@ impl AppState {
                     .items_center()
                     .justify_between()
                     .gap(px(8.))
-                    .px(px(14.))
-                    .py(px(12.))
+                    .px(px(if picker.anchored { 12. } else { 14. }))
+                    .py(px(if picker.anchored { 10. } else { 12. }))
                     .border_b_1()
                     .border_color(pal.hairline)
                     .child(header_left)
@@ -838,16 +1014,17 @@ impl AppState {
             panel = panel.child(div().px(px(12.)).pt(px(8.)).pb(px(4.)).child(search));
         }
         panel = panel
-            .child(body)
+            .child(body.overflow_y_scrollbar().id("mp-body"))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
                     .px(px(14.))
-                    .py(px(9.))
+                    .py(px(8.))
                     .border_t_1()
                     .border_color(pal.hairline)
+                    .bg(pal.well_bg)
                     .child(footer_left)
                     .when(!probing, |this| {
                         this.child(
@@ -858,7 +1035,7 @@ impl AppState {
                                 ui::BtnKind::Ghost,
                                 false,
                             )
-                            .h(px(26.))
+                            .h(px(24.))
                             .px(px(8.))
                             .on_click(cx.listener(|this, _ev, _window, cx| {
                                 this.refresh_agent_clis();
@@ -868,24 +1045,136 @@ impl AppState {
                     }),
             );
 
-        let overlay = div()
+        let overlay_actions = row_actions.clone();
+        let picker_level = picker.level;
+        let filter_empty = filter_text.is_empty();
+
+        let overlay_base = div()
+            .id("model-picker-overlay")
             .absolute()
             .inset_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(if picker.anchored {
-                crate::theme::clear()
-            } else {
-                pal.backdrop_bg
-            })
-            .child(panel)
+            .track_focus(&self.model_picker_focus)
+            .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _window, cx| {
+                let key = ev.keystroke.key.as_str();
+                match key {
+                    "down" => {
+                        if !overlay_actions.is_empty() {
+                            if let Some(p) = this.model_picker.as_mut() {
+                                p.selected_index = (p.selected_index + 1) % overlay_actions.len();
+                            }
+                            cx.stop_propagation();
+                            cx.notify();
+                        }
+                    }
+                    "up" => {
+                        if !overlay_actions.is_empty() {
+                            if let Some(p) = this.model_picker.as_mut() {
+                                p.selected_index = if p.selected_index == 0 {
+                                    overlay_actions.len() - 1
+                                } else {
+                                    p.selected_index.saturating_sub(1)
+                                };
+                            }
+                            cx.stop_propagation();
+                            cx.notify();
+                        }
+                    }
+                    "enter" => {
+                        if let Some(p) = this.model_picker.as_ref() {
+                            let idx = p.selected_index.min(overlay_actions.len().saturating_sub(1));
+                            if let Some(action) = overlay_actions.get(idx).cloned() {
+                                match action {
+                                    ModelRowAction::EnterCli {
+                                        cli_id,
+                                        runtime_id,
+                                        label,
+                                    } => {
+                                        this.model_picker_enter_cli(cli_id, runtime_id, label, cx);
+                                    }
+                                    ModelRowAction::SelectModel {
+                                        cli,
+                                        model_id,
+                                        runtime_id,
+                                    } => {
+                                        this.model_picker_select(&cli, model_id, runtime_id, cx);
+                                    }
+                                }
+                                cx.stop_propagation();
+                            }
+                        }
+                    }
+                    "right" if picker_level == 1 => {
+                        if let Some(p) = this.model_picker.as_ref() {
+                            let idx = p.selected_index.min(overlay_actions.len().saturating_sub(1));
+                            if let Some(ModelRowAction::EnterCli {
+                                cli_id,
+                                runtime_id,
+                                label,
+                            }) = overlay_actions.get(idx).cloned()
+                            {
+                                this.model_picker_enter_cli(cli_id, runtime_id, label, cx);
+                                cx.stop_propagation();
+                            }
+                        }
+                    }
+                    "left" => {
+                        if picker_level == 2 {
+                            this.model_picker_back(cx);
+                            cx.stop_propagation();
+                        }
+                    }
+                    "backspace" if picker_level == 2 && filter_empty => {
+                        this.model_picker_back(cx);
+                        cx.stop_propagation();
+                    }
+                    _ => {}
+                }
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _ev, _window, cx| {
                     this.close_model_picker(cx);
                 }),
             );
+
+        let overlay = if picker.anchored {
+            let (box_left, box_top, box_bottom) = if let Some(b) = picker.anchor_bounds {
+                (
+                    b.origin.x.as_f32(),
+                    b.origin.y.as_f32(),
+                    b.origin.y.as_f32() + b.size.height.as_f32(),
+                )
+            } else {
+                ((vw - w) * 0.5, vh - 116.0, vh - 32.0)
+            };
+            let above = box_top > (vh - box_bottom);
+            let left = box_left.min(vw - w - 8.0).max(8.0);
+            let avail_h = (if above { box_top } else { vh - box_bottom } - 16.0).max(160.0);
+            let animated_panel = div()
+                .absolute()
+                .left(px(left))
+                .when(above, |this| this.bottom(px((vh - box_top + 6.0).max(8.0))))
+                .when(!above, |this| this.top(px((box_bottom + 6.0).max(8.0))))
+                .child(panel.max_h(px(avail_h)))
+                .with_animation(
+                    SharedString::from("mp-popover-in"),
+                    Animation::new(Duration::from_millis(150)).with_easing(ease_out_quint()),
+                    move |el, t| {
+                        let offset = (1.0 - t) * if above { 6.0 } else { -6.0 };
+                        el.opacity(t).mt(px(offset))
+                    },
+                );
+            overlay_base
+                .bg(crate::theme::clear())
+                .child(animated_panel)
+        } else {
+            overlay_base
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(pal.backdrop_bg)
+                .child(panel)
+        };
         Some(overlay.into_any_element())
     }
 
@@ -893,18 +1182,23 @@ impl AppState {
     fn model_row(
         &mut self,
         pal: &Palette,
+        small_badge: bool,
         icon_name: &'static str,
         cli_id: &str,
         title: String,
         pill: String,
         sub: String,
         selected: bool,
-        _active: bool,
+        active: bool,
         chevron: bool,
         action: ModelRowAction,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let hover_bg = pal.hover_bg;
+        let (badge_bg, badge_fg, badge_border) = cli_badge_colors(cli_id, pal);
+        let badge_size = if small_badge { 22. } else { 28. };
+        let badge_radius = if small_badge { 6. } else { 8. };
+        let badge_fs = if small_badge { 9.5 } else { 10.5 };
         let mut row = div()
             .id(SharedString::from(format!(
                 "mp-row-{}-{}-{}",
@@ -919,29 +1213,34 @@ impl AppState {
             .rounded(px(10.))
             .cursor_pointer()
             .border_1()
-            .border_color(if selected {
+            .border_color(if active {
                 pal.hairline_strong
+            } else if selected {
+                pal.hairline
             } else {
                 crate::theme::clear()
             })
-            .when(selected, |this| this.bg(pal.hover_bg))
+            .when(active, |this| this.bg(pal.hover_bg))
+            .when(!active && selected, |this| this.bg(pal.active_bg))
             .hover(move |s| s.bg(hover_bg))
             .child(
                 div()
-                    .size(px(30.))
-                    .rounded(px(8.))
-                    .bg(pal.pill_bg)
+                    .size(px(badge_size))
+                    .rounded(px(badge_radius))
+                    .bg(badge_bg)
                     .border_1()
-                    .border_color(pal.hairline)
+                    .border_color(badge_border)
                     .flex()
                     .items_center()
                     .justify_center()
+                    .flex_shrink_0()
                     .font_family(theme::mono_font())
-                    .text_size(px(11.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(pal.sky)
-                    .child(if cli_id.is_empty() || cli_id == "plug" {
-                        icons::icon(icon_name, 14., pal.sky).into_any_element()
+                    .text_size(px(badge_fs))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(badge_fg)
+                    .child(if cli_id.is_empty() || icon_name == "plug" {
+                        icons::icon(icon_name, if small_badge { 12. } else { 13. }, badge_fg)
+                            .into_any_element()
                     } else {
                         cli_badge_code(cli_id).into_any_element()
                     }),
@@ -963,7 +1262,7 @@ impl AppState {
                                     .overflow_hidden()
                                     .text_ellipsis()
                                     .whitespace_nowrap()
-                                    .text_size(px(13.))
+                                    .text_size(px(13.5))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(pal.ink)
                                     .child(title),
@@ -973,8 +1272,9 @@ impl AppState {
                                     div()
                                         .px(px(6.))
                                         .py(px(1.))
-                                        .rounded(px(6.))
+                                        .rounded(px(5.))
                                         .bg(pal.pill_bg)
+                                        .font_family(theme::mono_font())
                                         .text_size(px(10.5))
                                         .text_color(pal.ink_muted)
                                         .child(pill),
@@ -987,14 +1287,14 @@ impl AppState {
                                 .overflow_hidden()
                                 .text_ellipsis()
                                 .whitespace_nowrap()
-                                .text_size(px(12.))
+                                .text_size(px(11.5))
                                 .text_color(pal.ink_muted)
                                 .child(sub),
                         )
                     }),
             )
             .when(selected, |this| {
-                this.child(icons::icon("check", 15., pal.sky))
+                this.child(icons::icon("check", 15., pal.ok))
             })
             .when(chevron, |this| {
                 this.child(icons::icon("chevronRight", 14., pal.ink_muted))
@@ -1023,6 +1323,7 @@ impl AppState {
     }
 }
 
+#[derive(Clone)]
 enum ModelRowAction {
     EnterCli {
         cli_id: String,
@@ -1100,7 +1401,7 @@ pub fn model_selector_field(
         )
         .child(icons::icon("chevronDown", 14., pal.ink_muted))
         .on_click(cx.listener(move |this, _ev, _window, cx| {
-            this.open_model_picker(target_cb.clone(), false, cx);
+            this.open_model_picker(target_cb.clone(), false, None, cx);
         }));
     let mut field = div()
         .flex()

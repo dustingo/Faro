@@ -2,8 +2,11 @@
 use gpui::prelude::*;
 use gpui::{
     div, px, AnyElement, Context, FontWeight, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
+    ParentElement, Rgba, SharedString, StatefulInteractiveElement, Styled, Window,
 };
+use gpui_component::chart::AreaChart;
+use gpui_component::diff::{Diff, DiffFile, DiffMode, DiffState};
+use gpui_component::scroll::ScrollableElement;
 
 use crate::i18n::{t_en, UiLanguage};
 use crate::icons;
@@ -12,6 +15,36 @@ use crate::state::{AppState, CompareAiState, CompareState, DropdownOption};
 use crate::theme::{self, Palette};
 use crate::ui;
 use crate::views::markdown_view::markdown_view;
+
+pub fn build_unified_patch(left_name: &str, right_name: &str, diff: &[(char, String)]) -> String {
+    if diff.is_empty() {
+        return String::new();
+    }
+    let old_count = diff.iter().filter(|(s, _)| *s == ' ' || *s == '-').count();
+    let new_count = diff.iter().filter(|(s, _)| *s == ' ' || *s == '+').count();
+    let old_start = if old_count == 0 { 0 } else { 1 };
+    let new_start = if new_count == 0 { 0 } else { 1 };
+    let mut out = format!(
+        "--- a/{left_name}\n+++ b/{right_name}\n@@ -{old_start},{old_count} +{new_start},{new_count} @@\n"
+    );
+    for (sign, line) in diff {
+        let sign = match *sign {
+            '+' | '-' | ' ' => *sign,
+            _ => ' ',
+        };
+        let clean = line.trim_end_matches('\r');
+        out.push(sign);
+        out.push_str(clean);
+        out.push('\n');
+    }
+    out
+}
+
+#[derive(Clone)]
+struct TrendPoint {
+    label: String,
+    value: f64,
+}
 
 fn metric_meta(key: &str) -> Option<(&'static str, &'static str, &'static str)> {
     Some(match key {
@@ -216,6 +249,24 @@ impl AppState {
                     let a = crate::comparison::content_of(&runs[0]);
                     let b = crate::comparison::content_of(&runs[1]);
                     let diff = crate::comparison::line_diff(&a.text, &b.text);
+                    let left_label = format!("run-{}.md", runs[0].id);
+                    let right_label = format!("run-{}.md", runs[1].id);
+                    let patch = build_unified_patch(&left_label, &right_label, &diff);
+                    let parsed_files = if patch.is_empty() {
+                        Vec::new()
+                    } else {
+                        DiffFile::parse(&patch).unwrap_or_default()
+                    };
+                    let mode = self
+                        .compare
+                        .as_ref()
+                        .map(|c| c.diff_mode)
+                        .unwrap_or(DiffMode::Unified);
+                    let diff_state = if parsed_files.is_empty() {
+                        None
+                    } else {
+                        Some(cx.new(|cx| DiffState::new(parsed_files, cx).with_mode(mode)))
+                    };
                     if let Some(compare) = self.compare.as_mut() {
                         compare.loading = false;
                         compare.failure = None;
@@ -223,6 +274,7 @@ impl AppState {
                         compare.contents = Some((a, b));
                         compare.diff = diff;
                         compare.diff_shown = 600;
+                        compare.diff_state = diff_state;
                         compare.trends = None;
                     }
                 }
@@ -447,24 +499,16 @@ impl AppState {
         );
 
         let mut area = div()
-            .id("compare-body")
             .flex()
             .flex_col()
             .gap(px(10.))
             .flex_1()
             .min_h(px(0.))
-            .overflow_y_scroll()
             .px(px(22.))
             .pb(px(18.));
 
         if compare.loading {
-            area = area.child(
-                div()
-                    .py(px(20.))
-                    .text_size(px(13.))
-                    .text_color(pal.ink_muted)
-                    .child(t_en(lang, "正在读取记录…", "Loading runs…")),
-            );
+            area = area.child(div().py(px(14.)).child(ui::report_skeleton(&pal)));
         } else if compare.left_id == compare.right_id {
             area = area.child(
                 div()
@@ -890,134 +934,264 @@ impl AppState {
                 );
                 if compare_trends_open {
                     if compare.trends_loading {
-                        area = area.child(ui::hint_text(t_en(lang, "正在加载趋势…", "Loading trends…"), &pal));
+                        area = area.child(div().py(px(8.)).child(ui::report_skeleton(&pal)));
                     } else if let Some(trends) = &compare.trends {
                         let mut trend_box = div()
                             .flex()
                             .flex_col()
-                            .gap(px(6.))
-                            .p(px(10.))
+                            .gap(px(10.))
+                            .p(px(12.))
                             .rounded(px(8.))
                             .bg(pal.well_bg)
                             .text_size(px(12.))
                             .text_color(pal.ink_secondary);
-                        for (k, values, times) in trends {
+                        for (idx, (k, values, times)) in trends.iter().enumerate() {
                             let (label, unit, _) = format_metric_display(lang, k);
                             let present: Vec<f64> = values.iter().filter_map(|v| *v).collect();
                             let min = present.iter().cloned().fold(f64::INFINITY, f64::min);
                             let max = present.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-                            let blocks = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
-                            let spark: String = values
-                                .iter()
-                                .map(|v| match v {
-                                    Some(v) => {
-                                        if (max - min).abs() < f64::EPSILON {
-                                            blocks[3]
-                                        } else {
-                                            let idx = (((7.0 * (v - min)) / (max - min)).round() as usize).min(7);
-                                            blocks[idx]
-                                        }
+                            let latest_text = present
+                                .last()
+                                .map(|v| {
+                                    if unit.is_empty() {
+                                        format!("{v}")
+                                    } else {
+                                        format!("{v} {unit}")
                                     }
-                                    None => '·',
+                                })
+                                .unwrap_or_else(|| "—".to_string());
+                            let points: Vec<TrendPoint> = values
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(i, v)| {
+                                    let val = (*v)?;
+                                    let raw_time = times.get(i).map(String::as_str).unwrap_or("");
+                                    let short_time = raw_time
+                                        .get(5..16)
+                                        .unwrap_or(raw_time)
+                                        .replace('T', " ");
+                                    let lbl = if short_time.is_empty() {
+                                        format!("#{}", i + 1)
+                                    } else {
+                                        short_time
+                                    };
+                                    Some(TrendPoint { label: lbl, value: val })
                                 })
                                 .collect();
-                            let seq = values
-                                .iter()
-                                .map(|v| match v {
-                                    Some(v) => {
-                                        if unit.is_empty() {
-                                            format!("{v}")
-                                        } else {
-                                            format!("{v}{unit}")
+                            let mut card = div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(pal.ink)
+                                                .child(label),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .text_color(pal.ink_muted)
+                                                .child(if present.is_empty() {
+                                                    "—".to_string()
+                                                } else {
+                                                    format!(
+                                                        "{} {} · min {min} / max {max}",
+                                                        t_en(lang, "最新", "Latest"),
+                                                        latest_text
+                                                    )
+                                                }),
+                                        ),
+                                );
+                            if points.len() >= 2 {
+                                let fill_color = Rgba {
+                                    a: 0.18,
+                                    ..pal.sky
+                                };
+                                card = card.child(
+                                    div().w_full().h(px(116.)).child(
+                                        AreaChart::new(points)
+                                            .id(SharedString::from(format!("trend-area-{idx}-{k}")))
+                                            .x(|p| p.label.clone())
+                                            .y(|p| p.value)
+                                            .stroke(pal.sky)
+                                            .fill(fill_color)
+                                            .natural()
+                                            .grid(true)
+                                            .grid_dashed(true)
+                                            .interactive(true),
+                                    ),
+                                );
+                            } else {
+                                let seq = values
+                                    .iter()
+                                    .map(|v| match v {
+                                        Some(v) => {
+                                            if unit.is_empty() {
+                                                format!("{v}")
+                                            } else {
+                                                format!("{v}{unit}")
+                                            }
                                         }
-                                    }
-                                    None => "—".to_string(),
-                                })
-                                .collect::<Vec<_>>()
-                                .join(" → ");
-                            let _ = times;
-                            trend_box = trend_box.child(
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .gap(px(8.))
-                                    .child(
-                                        div()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(pal.ink)
-                                            .child(label),
-                                    )
-                                    .child(div().font_family(theme::mono_font()).child(spark))
-                                    .child(div().child(seq)),
-                            );
+                                        None => "—".to_string(),
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join(" → ");
+                                card = card.child(div().child(seq));
+                            }
+                            trend_box = trend_box.child(card);
                         }
                         area = area.child(trend_box);
                     }
                 }
             }
 
-            // Diff legend + lines
+            // Diff header + mode switch (Unified / Split)
+            let diff_mode = compare.diff_mode;
+            let diff_mode_toggle = if compare.diff_state.is_some() {
+                let mut bar = div()
+                    .flex()
+                    .items_center()
+                    .p(px(2.))
+                    .rounded(px(7.))
+                    .bg(pal.pill_bg)
+                    .gap(px(2.));
+                for (mode, label_zh, label_en) in [
+                    (DiffMode::Unified, "单栏", "Unified"),
+                    (DiffMode::Split, "并排", "Split"),
+                ] {
+                    let active = diff_mode == mode;
+                    let id = if mode == DiffMode::Unified {
+                        "compare-mode-unified"
+                    } else {
+                        "compare-mode-split"
+                    };
+                    bar = bar.child(
+                        div()
+                            .id(id)
+                            .h(px(22.))
+                            .px(px(8.))
+                            .rounded(px(5.))
+                            .flex()
+                            .items_center()
+                            .cursor_pointer()
+                            .bg(if active { pal.canvas_bg } else { crate::theme::clear() })
+                            .text_size(px(11.5))
+                            .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                            .text_color(if active { pal.ink } else { pal.ink_muted })
+                            .child(t_en(lang, label_zh, label_en))
+                            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                if let Some(c) = this.compare.as_mut() {
+                                    c.diff_mode = mode;
+                                    if let Some(ds) = &c.diff_state {
+                                        ds.update(cx, |s, cx| s.set_mode(mode, cx));
+                                    }
+                                }
+                                cx.notify();
+                            })),
+                    );
+                }
+                Some(bar)
+            } else {
+                None
+            };
+
             area = area.child(
                 div()
                     .flex()
                     .items_center()
+                    .justify_between()
                     .gap(px(10.))
-                    .text_size(px(12.))
-                    .text_color(pal.ink_muted)
-                    .child(format!(
-                        "+ {}",
-                        t_en(lang, "本次新增文本（非健康度）", "Added text (not health)")
-                    ))
-                    .child(format!(
-                        "- {}",
-                        t_en(lang, "基准移除文本", "Removed from baseline")
-                    )),
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .text_size(px(12.))
+                            .text_color(pal.ink_muted)
+                            .child(format!(
+                                "+ {}",
+                                t_en(lang, "本次新增文本（非健康度）", "Added text (not health)")
+                            ))
+                            .child(format!(
+                                "- {}",
+                                t_en(lang, "基准移除文本", "Removed from baseline")
+                            )),
+                    )
+                    .when_some(diff_mode_toggle, |this, el| this.child(el)),
             );
-            let shown = compare.diff_shown.min(compare.diff.len());
-            let mut diff_box = div()
-                .id("compare-diff")
-                .w_full()
-                .max_h(px(360.))
-                .overflow_y_scroll()
-                .p(px(10.))
-                .rounded(px(8.))
-                .bg(pal.well_bg)
-                .font_family(theme::mono_font())
-                .text_size(px(12.))
-                .flex()
-                .flex_col();
-            for (sign, line) in compare.diff.iter().take(shown) {
-                let (fg, bg) = match sign {
-                    '+' => (pal.ink, pal.sky_tint),
-                    '-' => (pal.ink_secondary, pal.pill_bg),
-                    _ => (pal.ink_secondary, crate::theme::clear()),
-                };
-                diff_box = diff_box.child(
-                    div()
-                        .px(px(6.))
-                        .bg(bg)
-                        .text_color(fg)
-                        .child(format!("{sign} {line}")),
-                );
-            }
-            area = area.child(diff_box);
-            if shown < compare.diff.len() {
-                let more = format!(
-                    "{}（{} / {}）",
-                    t_en(lang, "继续显示", "Show more"),
-                    shown,
-                    compare.diff.len()
-                );
+
+            if let Some(diff_state) = &compare.diff_state {
                 area = area.child(
-                    ui::button("compare-more-lines", more, &pal, ui::BtnKind::Normal, false)
-                        .on_click(cx.listener(|this, _ev, _window, cx| {
-                            if let Some(c) = this.compare.as_mut() {
-                                c.diff_shown += 600;
-                            }
-                            cx.notify();
-                        })),
+                    div()
+                        .w_full()
+                        .h(px(380.))
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(pal.hairline)
+                        .overflow_hidden()
+                        .child(
+                            Diff::new(diff_state)
+                                .line_number(true)
+                                .change_background(true)
+                                .soft_wrap(true)
+                                .header_visible(false),
+                        ),
                 );
+            } else {
+                let shown = compare.diff_shown.min(compare.diff.len());
+                let mut diff_box = div()
+                    .w_full()
+                    .max_h(px(360.))
+                    .p(px(10.))
+                    .font_family(theme::mono_font())
+                    .text_size(px(12.))
+                    .flex()
+                    .flex_col();
+                for (sign, line) in compare.diff.iter().take(shown) {
+                    let (fg, bg) = match sign {
+                        '+' => (pal.ink, pal.sky_tint),
+                        '-' => (pal.ink_secondary, pal.pill_bg),
+                        _ => (pal.ink_secondary, crate::theme::clear()),
+                    };
+                    diff_box = diff_box.child(
+                        div()
+                            .px(px(6.))
+                            .bg(bg)
+                            .text_color(fg)
+                            .child(format!("{sign} {line}")),
+                    );
+                }
+                area = area.child(
+                    div()
+                        .w_full()
+                        .rounded(px(8.))
+                        .bg(pal.well_bg)
+                        .overflow_hidden()
+                        .child(diff_box.overflow_y_scrollbar().id("compare-diff")),
+                );
+                if shown < compare.diff.len() {
+                    let more = format!(
+                        "{}（{} / {}）",
+                        t_en(lang, "继续显示", "Show more"),
+                        shown,
+                        compare.diff.len()
+                    );
+                    area = area.child(
+                        ui::button("compare-more-lines", more, &pal, ui::BtnKind::Normal, false)
+                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                if let Some(c) = this.compare.as_mut() {
+                                    c.diff_shown += 600;
+                                }
+                                cx.notify();
+                            })),
+                    );
+                }
             }
         }
 
@@ -1106,7 +1280,7 @@ impl AppState {
                             .child(right_select),
                     ),
             )
-            .child(area);
+            .child(area.overflow_y_scrollbar().id("compare-body"));
 
         Some(
             div()
@@ -1116,7 +1290,7 @@ impl AppState {
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(panel)
+                .child(ui::animate_modal_card("modal-anim-compare", panel.into_any_element()))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _ev, _window, cx| {
@@ -1270,4 +1444,23 @@ fn change_tag(pal: &Palette, text: String, bg: gpui::Rgba, fg: gpui::Rgba) -> An
         .text_color(fg)
         .child(text)
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_unified_patch_formats_valid_hunk_parseable_by_diff_file() {
+        let diff = vec![
+            (' ', "line 1".to_string()),
+            ('-', "old value".to_string()),
+            ('+', "new value".to_string()),
+            (' ', "line 3".to_string()),
+        ];
+        let patch = build_unified_patch("run-1.md", "run-2.md", &diff);
+        let files = DiffFile::parse(&patch).expect("patch should parse cleanly");
+        assert_eq!(files.len(), 1);
+        assert!(build_unified_patch("run-1.md", "run-2.md", &[]).is_empty());
+    }
 }

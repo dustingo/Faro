@@ -29,6 +29,7 @@ mod platform {
     use objc2::rc::Retained;
     use objc2::{define_class, msg_send, sel, AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly};
     use objc2_app_kit::{
+        NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
         NSImage, NSMenu, NSMenuItem, NSStatusBar, NSStatusBarButton, NSStatusItem,
         NSVariableStatusItemLength,
     };
@@ -273,6 +274,24 @@ mod platform {
             }
         }
     }
+
+    pub fn sync_window_appearance(theme: crate::theme::ThemeKind) {
+        if let Some(mtm) = MainThreadMarker::new() {
+            let name = match theme {
+                crate::theme::ThemeKind::Dark => unsafe { NSAppearanceNameDarkAqua },
+                crate::theme::ThemeKind::Light => unsafe { NSAppearanceNameAqua },
+            };
+            if let Some(appearance) = NSAppearance::appearanceNamed(name) {
+                let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+                app.setAppearance(Some(&appearance));
+                let windows = app.windows();
+                for i in 0..windows.count() {
+                    let win = windows.objectAtIndex(i);
+                    win.setAppearance(Some(&appearance));
+                }
+            }
+        }
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -294,6 +313,7 @@ mod platform {
 
     pub fn hide_windows() {}
     pub fn show_windows() {}
+    pub fn sync_window_appearance(_theme: crate::theme::ThemeKind) {}
 }
 
 pub use platform::TrayHandle;
@@ -314,6 +334,10 @@ pub fn hide_windows() {
 
 pub fn show_windows() {
     platform::show_windows();
+}
+
+pub fn sync_window_appearance(theme: crate::theme::ThemeKind) {
+    platform::sync_window_appearance(theme);
 }
 
 pub fn attach_listener(

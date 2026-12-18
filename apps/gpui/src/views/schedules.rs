@@ -3,6 +3,7 @@ use gpui::{
     div, px, AnyElement, Context, FontWeight, InteractiveElement, IntoElement, MouseButton,
     ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
 };
+use gpui_component::scroll::ScrollableElement;
 
 use crate::i18n::{t, t_en, UiLanguage};
 use crate::icons;
@@ -395,13 +396,11 @@ pub fn render_schedule_modal(
         );
 
     let mut body = div()
-        .id("sched-body")
         .flex()
         .flex_col()
         .flex_1()
         .min_h(px(0.))
         .max_h(px(max_body_h))
-        .overflow_y_scroll()
         .px(px(22.))
         .py(px(16.));
 
@@ -997,7 +996,7 @@ pub fn render_schedule_modal(
             cx.stop_propagation();
         })
         .child(header)
-        .child(body)
+        .child(body.overflow_y_scrollbar().id("sched-body"))
         .child(footer);
 
     Some(
@@ -1008,7 +1007,7 @@ pub fn render_schedule_modal(
             .flex()
             .items_center()
             .justify_center()
-            .child(sheet)
+            .child(ui::animate_modal_card("modal-anim-schedule", sheet.into_any_element()))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _ev, _window, cx| {

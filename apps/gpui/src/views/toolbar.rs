@@ -96,25 +96,28 @@ pub fn render_toolbar(app: &AppState, window: &mut gpui::Window, cx: &mut Contex
 
         let _ = FS_BASE;
         let schedule_label = bot_schedule_label(lang, &app.schedules, &bot.id);
-        let schedule_btn = ui::button(
-            "toolbar-schedule",
-            "",
-            &pal,
-            ui::BtnKind::Ghost,
-            false,
-        )
-        .px(px(9.))
-        .child(icons::icon("clock", 16., pal.ink_secondary))
-        .when(!compact, |this| {
-            this.child(
-                div()
-                    .text_size(px(13.))
-                    .child(schedule_label.clone()),
+        let schedule_btn = ui::with_tooltip(
+            ui::button(
+                "toolbar-schedule",
+                "",
+                &pal,
+                ui::BtnKind::Ghost,
+                false,
             )
-        })
-        .on_click(cx.listener(move |this, _ev, _window, cx| {
-            this.open_bot_schedule(&bot_id, cx);
-        }));
+            .px(px(9.))
+            .child(icons::icon("clock", 16., pal.ink_secondary))
+            .when(!compact, |this| {
+                this.child(
+                    div()
+                        .text_size(px(13.))
+                        .child(schedule_label.clone()),
+                )
+            })
+            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                this.open_bot_schedule(&bot_id, cx);
+            })),
+            t(lang, "运行时间"),
+        );
 
         let mut actions = div().flex().items_center().gap(px(5.)).child(schedule_btn);
         if running {
@@ -123,24 +126,27 @@ pub fn render_toolbar(app: &AppState, window: &mut gpui::Window, cx: &mut Contex
             } else {
                 t(lang, "停止运行")
             };
-            let stop_btn = div()
-                .id("toolbar-stop")
-                .h(px(34.))
-                .px(px(9.))
-                .rounded(px(11.))
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .text_size(px(13.))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(pal.crit)
-                .cursor_pointer()
-                .hover(move |s| s.bg(pal.crit_tint))
-                .child(icons::icon("square", 14., pal.crit))
-                .when(!compact, |this| this.child(stop_label))
-                .on_click(cx.listener(move |this, _ev, _window, cx| {
-                    this.stop_bot(&bot_id_stop, cx);
-                }));
+            let stop_btn = ui::with_tooltip(
+                div()
+                    .id("toolbar-stop")
+                    .h(px(34.))
+                    .px(px(9.))
+                    .rounded(px(11.))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(pal.crit)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(pal.crit_tint))
+                    .child(icons::icon("square", 14., pal.crit))
+                    .when(!compact, |this| this.child(stop_label))
+                    .on_click(cx.listener(move |this, _ev, _window, cx| {
+                        this.stop_bot(&bot_id_stop, cx);
+                    })),
+                t(lang, "停止运行"),
+            );
             actions = actions.child(if stopping {
                 stop_btn.opacity(0.5)
             } else {
@@ -154,57 +160,62 @@ pub fn render_toolbar(app: &AppState, window: &mut gpui::Window, cx: &mut Contex
             } else {
                 t(lang, "立即运行")
             };
-            let run_btn = div()
-                .id("toolbar-run")
-                .h(px(34.))
-                .px(px(if compact { 9. } else { 12. }))
-                .rounded(px(9.))
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .bg(pal.pill_bg)
-                .text_color(pal.ink)
-                .text_size(px(13.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .cursor_pointer()
-                .hover(move |s| s.bg(pal.active_bg))
-                .child(icons::icon("play", 16., pal.ink))
-                .when(!compact, |this| this.child(t(lang, "立即运行")))
-                .on_click(cx.listener(move |this, _ev, _window, cx| {
-                    if can_run && !this.running_bots.contains(&bot_id_run) {
-                        this.run_bot(&bot_id_run, cx);
-                    }
-                }));
+            let run_btn = ui::with_tooltip(
+                div()
+                    .id("toolbar-run")
+                    .h(px(34.))
+                    .px(px(if compact { 9. } else { 12. }))
+                    .rounded(px(9.))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .bg(pal.pill_bg)
+                    .text_color(pal.ink)
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(pal.active_bg))
+                    .child(icons::icon("play", 16., pal.ink))
+                    .when(!compact, |this| this.child(t(lang, "立即运行")))
+                    .on_click(cx.listener(move |this, _ev, _window, cx| {
+                        if can_run && !this.running_bots.contains(&bot_id_run) {
+                            this.run_bot(&bot_id_run, cx);
+                        }
+                    })),
+                run_title,
+            );
             actions = actions.child(if can_run {
                 run_btn
             } else {
                 run_btn.opacity(0.5).cursor_pointer()
             });
-            let _ = run_title;
         }
         let bot_for_more = bot.clone();
-        let more = div()
-            .id("toolbar-more")
-            .size(px(28.))
-            .rounded(px(7.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .text_size(px(16.))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(pal.ink_muted)
-            .hover(move |s| s.bg(pal.active_bg).text_color(pal.ink))
-            .child("•••")
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, ev: &gpui::MouseDownEvent, _window, cx| {
-                    let x: f32 = ev.position.x.into();
-                    let y: f32 = ev.position.y.into();
-                    this.open_show_more_menu(&bot_for_more, (x - 210.0).max(8.0), y + 5.0, cx);
-                    cx.stop_propagation();
-                }),
-            );
+        let more = ui::with_tooltip(
+            div()
+                .id("toolbar-more")
+                .size(px(28.))
+                .rounded(px(7.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .text_size(px(16.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(pal.ink_muted)
+                .hover(move |s| s.bg(pal.active_bg).text_color(pal.ink))
+                .child("•••")
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, ev: &gpui::MouseDownEvent, _window, cx| {
+                        let x: f32 = ev.position.x.into();
+                        let y: f32 = ev.position.y.into();
+                        this.open_show_more_menu(&bot_for_more, (x - 210.0).max(8.0), y + 5.0, cx);
+                        cx.stop_propagation();
+                    }),
+                ),
+            t_en(lang, "更多操作", "More actions"),
+        );
         actions = actions.child(more);
         bar = bar.child(actions);
     }

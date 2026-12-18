@@ -3,6 +3,7 @@ use gpui::{
     div, px, AnyElement, Context, FontWeight, InteractiveElement, IntoElement, MouseButton,
     ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
 };
+use gpui_component::scroll::ScrollableElement;
 
 use crate::bot_fields::parse_env_text;
 use crate::bridge::CreateBotRequest;
@@ -20,6 +21,24 @@ impl AppState {
         self.inspector_collapsed = true;
         self.remove_inputs_with_prefix("create:");
         self.create_draft = Some(CreateDraft::new_empty());
+        cx.notify();
+    }
+
+    pub fn open_create_script_bot_from_path(
+        &mut self,
+        path: &std::path::Path,
+        cx: &mut Context<Self>,
+    ) {
+        let (name, command, args) = script_command_for_dropped_file(path);
+        self.ensure_agent_clis_loaded();
+        self.inspector_collapsed = true;
+        self.remove_inputs_with_prefix("create:");
+        let mut draft = CreateDraft::new_empty();
+        draft.mode = CreateMode::Script;
+        draft.name = name;
+        draft.command = command;
+        draft.args = args;
+        self.create_draft = Some(draft);
         cx.notify();
     }
 
@@ -543,20 +562,21 @@ impl AppState {
                     }),
             )
             .child(
-                ui::icon_button("create-close", "x", 16., &pal, Some(pal.ink_secondary))
-                    .on_click(cx.listener(|this, _ev, _window, cx| {
-                        this.close_create_bot(cx);
-                    })),
+                ui::with_tooltip(
+                    ui::icon_button("create-close", "x", 16., &pal, Some(pal.ink_secondary))
+                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                            this.close_create_bot(cx);
+                        })),
+                    t_en(lang, "关闭 (Esc)", "Close (Esc)"),
+                ),
             );
 
         let mut body = div()
-            .id("create-modal-body")
             .flex()
             .flex_col()
             .flex_1()
             .min_h(px(0.))
             .max_h(px(max_body_h))
-            .overflow_y_scroll()
             .px(px(22.))
             .py(px(16.));
 
@@ -1045,7 +1065,7 @@ impl AppState {
                 cx.stop_propagation();
             })
             .child(header)
-            .child(body)
+            .child(body.overflow_y_scrollbar().id("create-modal-body"))
             .child(error_bar)
             .child(footer);
 
@@ -1057,7 +1077,7 @@ impl AppState {
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(sheet)
+                .child(ui::animate_modal_card("modal-anim-create", sheet.into_any_element()))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _ev, _window, cx| {
@@ -1304,7 +1324,7 @@ impl AppState {
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(sheet)
+                .child(ui::animate_modal_card("modal-anim-confirm", sheet.into_any_element()))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _ev, _window, cx| {
@@ -1413,9 +1433,11 @@ impl AppState {
             .child(
                 div()
                     .id("history-body")
+                    .flex()
+                    .flex_col()
                     .flex_1()
                     .min_h(px(0.))
-                    .overflow_y_scroll()
+                    .h(px((vh * 0.88 - 84.0).max(240.0)))
                     .px(px(12.))
                     .pb(px(12.))
                     .child(rows),
@@ -1428,7 +1450,7 @@ impl AppState {
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(sheet)
+                .child(ui::animate_modal_card("modal-anim-history", sheet.into_any_element()))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _ev, _window, cx| {
@@ -1625,5 +1647,62 @@ pub fn execution_fields_ui(
                 )),
         ))
         .into_any_element()
+}
+
+pub fn script_command_for_dropped_file(path: &std::path::Path) -> (String, String, String) {
+    let name = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("script-bot")
+        .to_string();
+    let path_str = path.to_string_lossy().into_owned();
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let (command, args) = match ext.as_str() {
+        "sh" | "bash" => ("bash".to_string(), path_str),
+        "zsh" => ("zsh".to_string(), path_str),
+        "py" => ("python3".to_string(), path_str),
+        "js" | "mjs" | "cjs" => ("node".to_string(), path_str),
+        "ts" | "mts" => ("npx".to_string(), format!("tsx\n{path_str}")),
+        _ => (path_str, String::new()),
+    };
+    (name, command, args)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn script_command_for_dropped_file_maps_common_extensions() {
+        assert_eq!(
+            script_command_for_dropped_file(std::path::Path::new("/tmp/check_disk.sh")),
+            (
+                "check_disk".to_string(),
+                "bash".to_string(),
+                "/tmp/check_disk.sh".to_string()
+            )
+        );
+        assert_eq!(
+            script_command_for_dropped_file(std::path::Path::new("/tmp/audit.py")),
+            (
+                "audit".to_string(),
+                "python3".to_string(),
+                "/tmp/audit.py".to_string()
+            )
+        );
+        assert_eq!(
+            script_command_for_dropped_file(std::path::Path::new("/usr/local/bin/mytool")),
+            (
+                "mytool".to_string(),
+                "/usr/local/bin/mytool".to_string(),
+                String::new()
+            )
+        );
+    }
 }
 

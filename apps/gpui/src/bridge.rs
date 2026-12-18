@@ -811,10 +811,7 @@ impl Bridge {
     }
 
     pub fn pty_write(&self, session_id: String, data: String) {
-        let pty = self.pty.clone();
-        self.rt.spawn(async move {
-            let _ = tokio::task::spawn_blocking(move || pty.write(&session_id, &data)).await;
-        });
+        let _ = self.pty.write(&session_id, &data);
     }
 
     pub fn pty_resize(&self, session_id: String, cols: u16, rows: u16) {

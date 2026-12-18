@@ -4,7 +4,9 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{AppContext, Context, Entity, FocusHandle, Focusable, Window};
+use gpui_component::diff::{DiffMode, DiffState};
 use gpui_component::input::{InputEvent, InputState, TextareaState};
+use gpui_component::VirtualListScrollHandle;
 
 use crate::bridge::{Bridge, BridgeEvent, BootstrapPayload};
 use crate::i18n::UiLanguage;
@@ -50,6 +52,7 @@ pub enum ModelPickerTarget {
 pub struct ModelPickerState {
     pub target: ModelPickerTarget,
     pub anchored: bool,
+    pub anchor_bounds: Option<gpui::Bounds<gpui::Pixels>>,
     pub level: u8, // 1 = CLI list, 2 = model list
     pub cli_id: Option<String>,
     pub runtime_id: String,
@@ -113,6 +116,8 @@ pub struct CompareState {
     pub contents: Option<(crate::comparison::RunContent, crate::comparison::RunContent)>,
     pub diff: Vec<(char, String)>,
     pub diff_shown: usize,
+    pub diff_state: Option<Entity<DiffState>>,
+    pub diff_mode: DiffMode,
     pub trends_open: bool,
     pub trends: Option<TrendRows>,
     pub trends_loading: bool,
@@ -134,6 +139,8 @@ impl CompareState {
             contents: None,
             diff: Vec::new(),
             diff_shown: 0,
+            diff_state: None,
+            diff_mode: DiffMode::Unified,
             trends_open: false,
             trends: None,
             trends_loading: false,
@@ -182,6 +189,70 @@ impl StudioUiState {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LaunchPhase {
+    Intro {
+        min_intro_done: bool,
+        error: Option<String>,
+    },
+    Revealing,
+    Done,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ActiveDrag {
+    FollowUpHorizontal {
+        start_x: f32,
+        start_ratio: f32,
+        avail_w: f32,
+    },
+    FollowUpVertical {
+        start_y: f32,
+        start_ratio: f32,
+        avail_h: f32,
+    },
+    InspectorWidth {
+        start_x: f32,
+        start_width: f32,
+    },
+}
+
+pub fn advance_launch_intro_done(phase: &mut LaunchPhase, loading: bool) -> bool {
+    if let LaunchPhase::Intro {
+        min_intro_done,
+        error,
+    } = phase
+    {
+        if error.is_some() {
+            return false;
+        }
+        *min_intro_done = true;
+        if !loading {
+            *phase = LaunchPhase::Revealing;
+            return true;
+        }
+    }
+    false
+}
+
+pub fn advance_launch_bootstrap_ok(phase: &mut LaunchPhase) -> bool {
+    if let LaunchPhase::Intro {
+        min_intro_done: true,
+        ..
+    } = phase
+    {
+        *phase = LaunchPhase::Revealing;
+        return true;
+    }
+    false
+}
+
+pub fn advance_launch_bootstrap_err(phase: &mut LaunchPhase, err: String) {
+    if let LaunchPhase::Intro { error, .. } = phase {
+        *error = Some(err);
+    }
+}
+
 pub struct AppState {
     pub bridge: Bridge,
     pub paths: crate::models::RuntimePaths,
@@ -189,10 +260,13 @@ pub struct AppState {
     pub theme: crate::theme::ThemeKind,
     pub language: UiLanguage,
     pub loading: bool,
+    pub launch_phase: LaunchPhase,
     pub center: CenterMode,
     pub last_non_settings_center: CenterMode,
     pub inspector_collapsed: bool,
     pub inspector_width: f32,
+    pub follow_up_split_ratio: f32,
+    pub active_drag: Option<ActiveDrag>,
     pub bots_expanded: bool,
     pub bots: Vec<BotRecord>,
     pub schedules: Vec<ScheduleRecord>,
@@ -242,10 +316,14 @@ pub struct AppState {
     subscriptions: Vec<gpui::Subscription>,
     pub focus_handle: FocusHandle,
     pub hydrated_run_bots: Vec<String>,
-    pub hydrating_run_ids: HashSet<String>,
+    pub hydrating_runs: HashMap<String, i64>,
     pub inbox_filter: usize,
     pub inbox_page: usize,
     pub history_page: usize,
+    pub inbox_scroll: VirtualListScrollHandle,
+    pub history_scroll: VirtualListScrollHandle,
+    pub inbox_selected_index: Option<usize>,
+    pub collapsed_chains: HashSet<String>,
     pub schedule_search: String,
     pub new_notice_filter: crate::comparison::NoticeFilter,
     pub window_visible: bool,
@@ -274,7 +352,14 @@ pub struct AppState {
     pub pending_focus_terminal: bool,
     pub pending_focus_root: bool,
     pub pending_focus_palette: bool,
+    pub pending_focus_model_picker: bool,
+    pub model_picker_focus: FocusHandle,
     pub studio_focus: FocusHandle,
+    pub composer_bounds: Rc<RefCell<Option<gpui::Bounds<gpui::Pixels>>>>,
+    pub terminal_model_btn_bounds: Rc<RefCell<Option<gpui::Bounds<gpui::Pixels>>>>,
+    studio_wake_tx: async_channel::Sender<()>,
+    activity_wake_tx: async_channel::Sender<()>,
+    toast_wake_tx: async_channel::Sender<()>,
 }
 
 impl Focusable for AppState {
@@ -313,6 +398,14 @@ impl AppState {
         } else {
             344.0
         };
+        let follow_up_split_ratio = if (0.25..=0.72).contains(&prefs.follow_up_split_ratio) {
+            prefs.follow_up_split_ratio
+        } else {
+            0.40
+        };
+        let (studio_wake_tx, studio_wake_rx) = async_channel::bounded(1);
+        let (activity_wake_tx, activity_wake_rx) = async_channel::bounded(1);
+        let (toast_wake_tx, toast_wake_rx) = async_channel::bounded(1);
         let focus_handle = cx.focus_handle();
         let state = Self {
             bridge,
@@ -321,10 +414,16 @@ impl AppState {
             theme,
             language,
             loading: true,
+            launch_phase: LaunchPhase::Intro {
+                min_intro_done: false,
+                error: None,
+            },
             center: CenterMode::Studio,
             last_non_settings_center: CenterMode::Studio,
             inspector_collapsed: true,
             inspector_width,
+            follow_up_split_ratio,
+            active_drag: None,
             bots_expanded: true,
             bots: Vec::new(),
             schedules: Vec::new(),
@@ -374,10 +473,14 @@ impl AppState {
             subscriptions: Vec::new(),
             focus_handle,
             hydrated_run_bots: Vec::new(),
-            hydrating_run_ids: HashSet::new(),
+            hydrating_runs: HashMap::new(),
             inbox_filter: 0,
             inbox_page: 0,
             history_page: 0,
+            inbox_scroll: VirtualListScrollHandle::new(),
+            history_scroll: VirtualListScrollHandle::new(),
+            inbox_selected_index: None,
+            collapsed_chains: HashSet::new(),
             schedule_search: String::new(),
             new_notice_filter: crate::comparison::NoticeFilter::new(),
             window_visible: true,
@@ -406,7 +509,14 @@ impl AppState {
             pending_focus_terminal: false,
             pending_focus_root: false,
             pending_focus_palette: false,
+            pending_focus_model_picker: false,
+            model_picker_focus: cx.focus_handle(),
             studio_focus: cx.focus_handle(),
+            composer_bounds: Rc::new(RefCell::new(None)),
+            terminal_model_btn_bounds: Rc::new(RefCell::new(None)),
+            studio_wake_tx,
+            activity_wake_tx,
+            toast_wake_tx,
         };
         crate::ui::sync_component_theme(crate::theme::palette(state.theme), state.theme, cx);
 
@@ -424,39 +534,95 @@ impl AppState {
         })
         .detach();
 
-        // Studio animation ticker
+        // Studio animation ticker (sleeps indefinitely on studio_wake_rx when not viewing Studio)
         cx.spawn(async move |this, cx| loop {
-            let wait_ms = this
-                .update(cx, |this, cx| this.tick_studio(cx))
-                .unwrap_or(120);
-            let executor = cx.background_executor().clone();
-            executor.timer(Duration::from_millis(wait_ms)).await;
+            let next_wait = this.update(cx, |this, cx| this.tick_studio(cx));
+            match next_wait {
+                Ok(Some(wait_ms)) => {
+                    let executor = cx.background_executor().clone();
+                    executor.timer(Duration::from_millis(wait_ms)).await;
+                }
+                Ok(None) => {
+                    if studio_wake_rx.recv().await.is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
         })
         .detach();
 
-        // Elapsed timer for running bots (1s)
-        cx.spawn(async move |this, cx| loop {
+        // Launch splash minimum intro timer (1100ms, matching main)
+        cx.spawn(async move |this, cx| {
             let executor = cx.background_executor().clone();
-            executor.timer(Duration::from_millis(1000)).await;
-            let running = this.update(cx, |this, cx| {
-                if !this.running_bots.is_empty() {
-                    cx.notify();
+            executor.timer(Duration::from_millis(1100)).await;
+            let _ = this.update(cx, |this, cx| {
+                if advance_launch_intro_done(&mut this.launch_phase, this.loading) {
+                    this.schedule_launch_reveal_finish(cx);
                 }
+                cx.notify();
+            });
+        })
+        .detach();
+
+        // Toast auto-dismiss timer (woken only when a toast is shown)
+        cx.spawn(async move |this, cx| {
+            while toast_wake_rx.recv().await.is_ok() {
+                loop {
+                    let remaining = this.update(cx, |this, cx| match &this.toast {
+                        Some((_, created)) => {
+                            let elapsed = created.elapsed();
+                            if elapsed >= Duration::from_millis(3500) {
+                                this.toast = None;
+                                cx.notify();
+                                None
+                            } else {
+                                Some(Duration::from_millis(3500).saturating_sub(elapsed))
+                            }
+                        }
+                        None => None,
+                    });
+                    match remaining {
+                        Ok(Some(wait)) => {
+                            cx.background_executor().clone().timer(wait).await;
+                        }
+                        Ok(None) => break,
+                        Err(_) => return,
+                    }
+                }
+            }
+        })
+        .detach();
+
+        // Elapsed & terminal dirty ticker (sleeps on activity_wake_rx when idle)
+        cx.spawn(async move |this, cx| loop {
+            let active = this.update(cx, |this, _| {
                 !this.running_bots.is_empty() || this.terminal_dock.is_some()
             });
-            if running.is_err() {
-                break;
+            match active {
+                Ok(true) => {
+                    cx.background_executor()
+                        .clone()
+                        .timer(Duration::from_millis(1000))
+                        .await;
+                    let ok = this.update(cx, |this, cx| {
+                        let dirty = this.terminal_dock.is_some()
+                            && this.terminal_ui.borrow_mut().take_dirty();
+                        if !this.running_bots.is_empty() || dirty {
+                            cx.notify();
+                        }
+                    });
+                    if ok.is_err() {
+                        break;
+                    }
+                }
+                Ok(false) => {
+                    if activity_wake_rx.recv().await.is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
             }
-            // terminal dirty polling
-            let _ = this.update(cx, |this, cx| {
-                let resize = this.terminal_ui.borrow_mut().pending_resize.take();
-                if let Some((sid, cols, rows)) = resize {
-                    this.bridge.pty_resize(sid, cols, rows);
-                }
-                if this.terminal_ui.borrow_mut().take_dirty() && this.terminal_dock.is_some() {
-                    cx.notify();
-                }
-            });
         })
         .detach();
 
@@ -465,6 +631,31 @@ impl AppState {
 
     pub fn keep_subscription(&mut self, sub: gpui::Subscription) {
         self.subscriptions.push(sub);
+    }
+
+    pub fn schedule_launch_reveal_finish(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let executor = cx.background_executor().clone();
+            executor.timer(Duration::from_millis(780)).await;
+            let _ = this.update(cx, |this, cx| {
+                if matches!(this.launch_phase, LaunchPhase::Revealing) {
+                    this.launch_phase = LaunchPhase::Done;
+                    this.pending_focus_root = true;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn retry_launch_bootstrap(&mut self, cx: &mut Context<Self>) {
+        self.loading = true;
+        self.launch_phase = LaunchPhase::Intro {
+            min_intro_done: true,
+            error: None,
+        };
+        self.bridge.bootstrap();
+        cx.notify();
     }
 
     pub fn start_background(&self) {
@@ -478,9 +669,15 @@ impl AppState {
     pub fn handle_event(&mut self, ev: BridgeEvent, cx: &mut Context<Self>) {
         match ev {
             BridgeEvent::Bootstrapped(result) => match result {
-                Ok(boot) => self.apply_bootstrap(boot, cx),
+                Ok(boot) => {
+                    self.apply_bootstrap(boot, cx);
+                    if advance_launch_bootstrap_ok(&mut self.launch_phase) {
+                        self.schedule_launch_reveal_finish(cx);
+                    }
+                }
                 Err(err) => {
                     self.loading = false;
+                    advance_launch_bootstrap_err(&mut self.launch_phase, err.clone());
                     self.toast(format!("{}: {err}", crate::i18n::t(self.language, "初始化失败")));
                 }
             },
@@ -611,34 +808,29 @@ impl AppState {
                 bot_id,
                 run_id,
                 result,
-            } => match result {
-                Ok(run) => {
-                    if self.latest_runs.get(&bot_id).map(|r| r.id) == Some(run_id) {
-                        self.latest_runs.insert(bot_id.clone(), run);
-                        self.record_hydrated_bot(&bot_id);
-                        if self.center == (CenterMode::Bot { bot_id: bot_id.clone() }) {
-                            cx.notify();
+            } => {
+                if self.hydrating_runs.get(&bot_id) == Some(&run_id) {
+                    self.hydrating_runs.remove(&bot_id);
+                }
+                match result {
+                    Ok(run) => {
+                        if merge_latest_run(&mut self.latest_runs, &bot_id, run) {
+                            self.record_hydrated_bot(&bot_id);
+                            if self.center == (CenterMode::Bot { bot_id: bot_id.clone() }) {
+                                cx.notify();
+                            }
                         }
                     }
-                    if self.hydrating_run_ids.remove(&format!("{bot_id}:{run_id}")) {
-                        self.hydrating_run_ids.remove(&bot_id);
-                    }
-                    if let Some(compare) = self.compare.as_mut() {
-                        if compare.bot_id == bot_id {
-                            // compare dialog handles its own loads through separate events? see actions
+                    Err(_) => {
+                        if let Some(compare) = self.compare.as_mut() {
+                            if compare.loading {
+                                compare.loading = false;
+                                compare.failure = None;
+                            }
                         }
                     }
                 }
-                Err(_) => {
-                    self.hydrating_run_ids.remove(&bot_id);
-                    if let Some(compare) = self.compare.as_mut() {
-                        if compare.loading {
-                            compare.loading = false;
-                            compare.failure = None;
-                        }
-                    }
-                }
-            },
+            }
             BridgeEvent::RunMarked {
                 bot_id: _,
                 run_id,
@@ -816,7 +1008,11 @@ impl AppState {
                 self.handle_terminal_spawned(run_id, result);
             }
             BridgeEvent::PtyBytes { session_id, bytes } => {
-                if let Some(hint) = self.terminal_ui.borrow_mut().feed(&session_id, &bytes) {
+                let (hint, replies) = self.terminal_ui.borrow_mut().feed(&session_id, &bytes);
+                for reply in replies {
+                    self.bridge.pty_write(session_id.clone(), reply);
+                }
+                if let Some(hint) = hint {
                     if let Some(dock) = self.terminal_dock.as_mut() {
                         if dock.session_id.as_deref() == Some(session_id.as_str()) {
                             dock.error = hint;
@@ -829,6 +1025,7 @@ impl AppState {
                     }
                 }
                 self.bridge.pty_parsed(&session_id);
+                self.wake_activity_ticker();
                 let now = Instant::now();
                 if now.duration_since(self.terminal_last_notify) >= Duration::from_millis(16) {
                     self.terminal_last_notify = now;
@@ -860,19 +1057,8 @@ impl AppState {
         self.bots = boot.bots;
         self.schedules = boot.schedules;
         self.settings = Some(boot.settings);
-        let prev = self.latest_runs.clone();
-        let mut next = boot.latest_runs;
-        for (id, run) in next.iter_mut() {
-            if let Some(prev_run) = prev.get(id) {
-                if prev_run.id == run.id
-                    && !is_slim_run(prev_run)
-                    && is_slim_run(run)
-                {
-                    *run = prev_run.clone();
-                }
-            }
-        }
-        self.latest_runs = next;
+        let bot_ids: Vec<String> = self.bots.iter().map(|b| b.id.clone()).collect();
+        self.latest_runs = merge_bootstrap_runs(&self.latest_runs, boot.latest_runs, &bot_ids);
         self.status = Some(boot.status);
         self.scheduler = Some(boot.scheduler);
         self.reports_dir = boot.reports_dir;
@@ -920,6 +1106,7 @@ impl AppState {
         let ts = started_at.unwrap_or_else(now_ms);
         self.running_bots.insert(bot_id.to_string());
         self.running_started_at.entry(bot_id.to_string()).or_insert(ts);
+        self.wake_activity_ticker();
     }
 
     pub fn mark_bot_stopped(&mut self, bot_id: &str) {
@@ -939,11 +1126,27 @@ impl AppState {
                 .or_insert(now + idx as i64);
         }
         self.running_bots = next;
+        if !self.running_bots.is_empty() {
+            self.wake_activity_ticker();
+        }
+    }
+
+    pub fn wake_studio_ticker(&self) {
+        let _ = self.studio_wake_tx.try_send(());
+    }
+
+    pub fn wake_activity_ticker(&self) {
+        let _ = self.activity_wake_tx.try_send(());
+    }
+
+    pub fn wake_toast_timer(&self) {
+        let _ = self.toast_wake_tx.try_send(());
     }
 
     pub fn toast(&mut self, message: impl Into<String>) {
         let message = message.into();
         self.toast = Some((message, Instant::now()));
+        self.wake_toast_timer();
     }
 
     pub fn remember_non_settings_center(&mut self) {
@@ -956,6 +1159,9 @@ impl AppState {
         self.center = self.last_non_settings_center.clone();
         self.inspector_collapsed = true;
         self.pending_focus_root = true;
+        if matches!(self.center, CenterMode::Studio) && self.window_visible {
+            self.wake_studio_ticker();
+        }
     }
 
     pub fn ensure_agent_clis_loaded(&mut self) {
@@ -987,6 +1193,7 @@ impl AppState {
         self.theme = theme;
         self.prefs.theme = Some(theme.as_str().to_string());
         self.save_prefs();
+        crate::tray::sync_window_appearance(theme);
     }
 
     pub fn set_language(&mut self, lang: UiLanguage) {
@@ -1060,6 +1267,9 @@ impl AppState {
             &saved_desks,
             now_ms() as f64,
         );
+        if matches!(self.center, CenterMode::Studio) && self.window_visible {
+            self.wake_studio_ticker();
+        }
     }
 
     pub fn active_relays_like(&self) -> HashMap<String, crate::studio::floors::ActiveRelayLike> {
@@ -1079,14 +1289,8 @@ impl AppState {
             .collect()
     }
 
-    pub fn tick_studio(&mut self, _cx: &mut Context<Self>) -> u64 {
+    pub fn tick_studio(&mut self, _cx: &mut Context<Self>) -> Option<u64> {
         let now_ms_f = now_ms() as f64;
-        if let Some((_, created)) = &self.toast {
-            if created.elapsed() >= Duration::from_secs(4) {
-                self.toast = None;
-                _cx.notify();
-            }
-        }
         if matches!(self.center, CenterMode::Studio) && self.window_visible {
             let now = Instant::now();
             let dt = self
@@ -1132,10 +1336,10 @@ impl AppState {
             if wait <= 50 || self.studio.world.has_idle_living_anim() {
                 _cx.notify();
             }
-            wait
+            Some(wait)
         } else {
             self.studio.last_frame = None;
-            200
+            None
         }
     }
 
@@ -1251,10 +1455,10 @@ impl AppState {
             self.record_hydrated_bot(bot_id);
             return;
         }
-        if self.hydrating_run_ids.contains(bot_id) {
+        if self.hydrating_runs.get(bot_id) == Some(&latest.id) {
             return;
         }
-        self.hydrating_run_ids.insert(bot_id.to_string());
+        self.hydrating_runs.insert(bot_id.to_string(), latest.id);
         self.bridge.read_run(bot_id.to_string(), latest.id);
     }
 
@@ -1476,10 +1680,188 @@ pub fn dehydrate_run(run: &BotRunRecord) -> BotRunRecord {
 use serde_json::Value;
 
 
+pub fn merge_latest_run(
+    latest_runs: &mut HashMap<String, BotRunRecord>,
+    bot_id: &str,
+    run: BotRunRecord,
+) -> bool {
+    let should_insert = match latest_runs.get(bot_id) {
+        None => true,
+        Some(cur) => {
+            cur.id < run.id || (cur.id == run.id && (is_slim_run(cur) || !is_slim_run(&run)))
+        }
+    };
+    if should_insert {
+        latest_runs.insert(bot_id.to_string(), run);
+    }
+    should_insert
+}
+
+pub fn merge_bootstrap_runs(
+    prev: &HashMap<String, BotRunRecord>,
+    mut next: HashMap<String, BotRunRecord>,
+    bot_ids: &[String],
+) -> HashMap<String, BotRunRecord> {
+    for (id, run) in next.iter_mut() {
+        if let Some(prev_run) = prev.get(id) {
+            if prev_run.id > run.id
+                || (prev_run.id == run.id && !is_slim_run(prev_run) && is_slim_run(run))
+            {
+                *run = prev_run.clone();
+            }
+        }
+    }
+    for id in bot_ids {
+        if !next.contains_key(id) {
+            if let Some(prev_run) = prev.get(id) {
+                next.insert(id.clone(), prev_run.clone());
+            }
+        }
+    }
+    next
+}
+
 impl Drop for AppState {
     fn drop(&mut self) {
         self.bridge.pty.close_all();
         self.bridge.scheduler.power.shutdown();
         self.prefs.save(&self.paths.data_dir);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn sample_run(bot_id: &str, id: i64, slim: bool, markdown: &str) -> BotRunRecord {
+        let mut payload = serde_json::Map::new();
+        if slim {
+            payload.insert("_slim".to_string(), Value::Bool(true));
+        }
+        BotRunRecord {
+            id,
+            bot_id: bot_id.to_string(),
+            schedule_id: None,
+            trigger_type: "chain".to_string(),
+            started_at: "2026-12-17T10:00:00".to_string(),
+            finished_at: "2026-12-17T10:00:05".to_string(),
+            status: "ok".to_string(),
+            digest_date: "2026-12-17".to_string(),
+            window_start: String::new(),
+            window_end: String::new(),
+            focus_count: 0,
+            secondary_count: 0,
+            all_sources_failed: false,
+            output: BotRunOutput {
+                kind: "markdown".to_string(),
+                title: "Result".to_string(),
+                summary: "summary".to_string(),
+                item_count: 0,
+                markdown: markdown.to_string(),
+                payload: Value::Object(payload),
+            },
+            deliveries: Vec::new(),
+            error: None,
+            parent_run_id: Some(1),
+            parent_bot_id: Some("upstream".to_string()),
+            root_run_id: Some(1),
+            chain_depth: 1,
+        }
+    }
+
+    #[test]
+    fn rehydrating_newer_run_for_same_bot_is_never_blocked_and_survives_bootstrap() {
+        let mut latest_runs = HashMap::new();
+        let mut hydrating: HashMap<String, i64> = HashMap::new();
+
+        // First hydration completes and clears map entry.
+        let run10 = sample_run("downstream", 10, false, "# First");
+        assert!(merge_latest_run(&mut latest_runs, "downstream", run10));
+        hydrating.insert("downstream".to_string(), 10);
+        if hydrating.get("downstream") == Some(&10) {
+            hydrating.remove("downstream");
+        }
+        assert!(!hydrating.contains_key("downstream"));
+
+        // Second downstream run arrives via RunRead before bootstrap.
+        let run11_full = sample_run("downstream", 11, false, "# Full downstream report");
+        assert!(merge_latest_run(&mut latest_runs, "downstream", run11_full));
+        assert_eq!(latest_runs.get("downstream").map(|r| r.id), Some(11));
+
+        // Stale or slim bootstrap afterwards must NOT overwrite full run 11.
+        let mut boot_map = HashMap::new();
+        boot_map.insert(
+            "downstream".to_string(),
+            sample_run("downstream", 11, true, ""),
+        );
+        let merged = merge_bootstrap_runs(&latest_runs, boot_map, &["downstream".to_string()]);
+        let after = merged.get("downstream").unwrap();
+        assert!(!is_slim_run(after));
+        assert_eq!(after.output.markdown, "# Full downstream report");
+
+        // Older bootstrap run (id 10) must also not overwrite newer run 11.
+        let mut older_boot = HashMap::new();
+        older_boot.insert(
+            "downstream".to_string(),
+            sample_run("downstream", 10, false, "# Old"),
+        );
+        let merged_older = merge_bootstrap_runs(&latest_runs, older_boot, &["downstream".to_string()]);
+        assert_eq!(merged_older.get("downstream").map(|r| r.id), Some(11));
+        assert_eq!(
+            merged_older.get("downstream").unwrap().output.markdown,
+            "# Full downstream report"
+        );
+        let _ = json!({});
+    }
+
+    #[test]
+    fn launch_phase_waits_for_both_min_intro_and_bootstrap() {
+        // Case 1: bootstrap finishes before 1100ms intro timer -> stays in Intro until timer fires.
+        let mut p1 = LaunchPhase::Intro {
+            min_intro_done: false,
+            error: None,
+        };
+        assert!(!advance_launch_bootstrap_ok(&mut p1));
+        assert_eq!(
+            p1,
+            LaunchPhase::Intro {
+                min_intro_done: false,
+                error: None,
+            }
+        );
+        assert!(advance_launch_intro_done(&mut p1, false));
+        assert_eq!(p1, LaunchPhase::Revealing);
+
+        // Case 2: 1100ms intro timer fires while still loading -> stays Intro with min_intro_done = true.
+        let mut p2 = LaunchPhase::Intro {
+            min_intro_done: false,
+            error: None,
+        };
+        assert!(!advance_launch_intro_done(&mut p2, true));
+        assert_eq!(
+            p2,
+            LaunchPhase::Intro {
+                min_intro_done: true,
+                error: None,
+            }
+        );
+        assert!(advance_launch_bootstrap_ok(&mut p2));
+        assert_eq!(p2, LaunchPhase::Revealing);
+
+        // Case 3: bootstrap error surfaces error and does not reveal on timer.
+        let mut p3 = LaunchPhase::Intro {
+            min_intro_done: false,
+            error: None,
+        };
+        advance_launch_bootstrap_err(&mut p3, "db locked".into());
+        assert!(!advance_launch_intro_done(&mut p3, false));
+        assert_eq!(
+            p3,
+            LaunchPhase::Intro {
+                min_intro_done: false,
+                error: Some("db locked".into()),
+            }
+        );
     }
 }

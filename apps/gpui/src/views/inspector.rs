@@ -1,17 +1,17 @@
 
 use gpui::prelude::*;
 use gpui::{
-    div, px, AnyElement, Context, FontWeight, InteractiveElement,
-    ParentElement, SharedString, StatefulInteractiveElement,
-    Styled, Window,
+    div, px, AnyElement, Context, CursorStyle, FontWeight, InteractiveElement, MouseButton,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
 };
+use gpui_component::scroll::ScrollableElement;
 
 use crate::bot_fields::{coerce_params, fields_by_source, parse_arguments_text, FieldKind, FieldValue};
 use crate::bridge::CreateBotRequest;
 use crate::i18n::{t, t_en, UiLanguage};
 use crate::icons;
 use crate::models::*;
-use crate::state::{AppState, BotUpdateContext};
+use crate::state::{ActiveDrag, AppState, BotUpdateContext};
 use crate::theme::{self, Palette};
 use crate::ui;
 use crate::views::chain_stage::would_form_chain_cycle;
@@ -389,19 +389,20 @@ impl AppState {
                     .child(format!("{} · {}", t(lang, "编辑"), bot.name)),
             )
             .child(
-                ui::icon_button("close-inspector", "x", 15., &pal, Some(pal.ink_muted))
-                    .on_click(cx.listener(|this, _ev, _window, cx| {
-                        this.close_inspector(cx);
-                    })),
+                ui::with_tooltip(
+                    ui::icon_button("close-inspector", "x", 15., &pal, Some(pal.ink_muted))
+                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                            this.close_inspector(cx);
+                        })),
+                    t_en(lang, "关闭检查器 (Esc)", "Close inspector (Esc)"),
+                ),
             );
 
         let mut body = div()
-            .id("insp-body")
             .flex()
             .flex_col()
             .flex_1()
             .min_h(px(0.))
-            .overflow_y_scroll()
             .p(px(16.));
 
         // name/description
@@ -1658,9 +1659,54 @@ impl AppState {
                     ),
             );
 
+        let dragging_inspector =
+            matches!(self.active_drag, Some(ActiveDrag::InspectorWidth { .. }));
+        let resize_handle = div()
+            .id("inspector-resize-handle")
+            .absolute()
+            .left(px(-3.))
+            .top_0()
+            .bottom_0()
+            .w(px(6.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor(CursorStyle::ResizeColumn)
+            .group("insp-resize")
+            .child(
+                div()
+                    .h_full()
+                    .w(px(if dragging_inspector { 2.0 } else { 1.0 }))
+                    .bg(if dragging_inspector {
+                        pal.sky
+                    } else {
+                        crate::theme::clear()
+                    })
+                    .group_hover("insp-resize", move |s| s.w(px(2.0)).bg(pal.sky)),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, ev: &gpui::MouseDownEvent, _window, cx| {
+                    if ev.click_count >= 2 {
+                        this.inspector_width = 344.0;
+                        this.prefs.inspector_width = 344.0;
+                        this.save_prefs();
+                        this.active_drag = None;
+                    } else {
+                        this.active_drag = Some(ActiveDrag::InspectorWidth {
+                            start_x: ev.position.x.into(),
+                            start_width: this.inspector_width,
+                        });
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            );
+
         Some(
             div()
                 .id("inspector")
+                .relative()
                 .w(px(width))
                 .flex_shrink_0()
                 .h_full()
@@ -1671,8 +1717,9 @@ impl AppState {
                 .flex()
                 .flex_col()
                 .child(header)
-                .child(body)
+                .child(body.overflow_y_scrollbar().id("insp-body"))
                 .child(footer)
+                .child(resize_handle)
                 .into_any_element(),
         )
     }

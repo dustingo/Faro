@@ -1,8 +1,12 @@
+use std::time::Duration;
+
 use gpui::prelude::*;
 use gpui::{
-    div, px, AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, Window,
+    div, ease_in_out, linear_color_stop, linear_gradient, px, relative, Animation, AnimationExt,
+    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, Window,
 };
+use gpui_component::scroll::ScrollableElement;
 
 use crate::i18n::{t, t_en, UiLanguage};
 use crate::icons;
@@ -370,12 +374,10 @@ pub fn render_bot_content(
     let mut findings_el: Option<AnyElement> = None;
     let slim = is_slim_run(&run);
     if slim {
-        let hint = if run.output.summary.is_empty() {
-            t_en(lang, "正在加载详细内容…", "Loading details…")
-        } else {
-            run.output.summary.clone()
-        };
-        prose.push(ui::hint_text(hint, &pal).into_any_element());
+        if !run.output.summary.is_empty() {
+            prose.push(ui::hint_text(run.output.summary.clone(), &pal).into_any_element());
+        }
+        prose.push(ui::report_skeleton(&pal));
     } else if run.output.kind == "observation" {
         let mut show_work_details = true;
         let observations: Vec<serde_json::Value> = run
@@ -425,6 +427,7 @@ pub fn render_bot_content(
                 &payload,
                 matches!(run.status.as_str(), "failed" | "partial"),
                 &pal,
+                cx,
             ));
         }
         if show_work_details {
@@ -703,13 +706,12 @@ fn render_progress(
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .child(
-                        div()
-                            .size(px(12.))
-                            .rounded(px(6.))
-                            .border_2()
-                            .border_color(pal.sky),
-                    )
+                    .child(ui::spinner(
+                        SharedString::from(format!("bot-run-spinner-{}", bot.id)),
+                        14.,
+                        pal.hairline_strong,
+                        pal.sky,
+                    ))
                     .child(
                         div()
                             .text_size(px(14.))
@@ -732,13 +734,34 @@ fn render_progress(
                     ),
             )
             .child(
-                div().mt(px(16.)).h(px(4.)).w_full().rounded(px(2.)).bg(pal.hairline).child(
-                    div()
-                        .h_full()
-                        .w(gpui::relative(0.38))
-                        .rounded(px(2.))
-                        .bg(pal.sky),
-                ),
+                div()
+                    .mt(px(16.))
+                    .h(px(4.))
+                    .w_full()
+                    .rounded(px(2.))
+                    .bg(pal.hairline)
+                    .overflow_hidden()
+                    .relative()
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .w(relative(0.38))
+                            .rounded(px(2.))
+                            .bg(linear_gradient(
+                                90.,
+                                linear_color_stop(pal.sky, 0.),
+                                linear_color_stop(pal.ok, 1.),
+                            ))
+                            .with_animation(
+                                SharedString::from(format!("bot-run-progress-{}", bot.id)),
+                                Animation::new(Duration::from_millis(1600))
+                                    .repeat()
+                                    .with_easing(ease_in_out),
+                                move |el, t| el.left(relative(-0.38 + t * 1.38)),
+                            ),
+                    ),
             )
             .child(steps)
             .child(
@@ -759,18 +782,23 @@ fn render_progress(
                     )
                     .child(
                         div()
-                            .id("bot-run-log")
                             .mt(px(14.))
-                            .p(px(10.))
-                            .max_h(px(240.))
-                            .overflow_y_scroll()
                             .rounded(px(8.))
                             .border_1()
                             .border_color(pal.hairline)
                             .bg(pal.canvas_bg)
-                            .font_family(theme::mono_font())
-                            .text_size(px(12.))
-                            .child(log_rows),
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .p(px(10.))
+                                    .max_h(px(240.))
+                                    .font_family(theme::mono_font())
+                                    .text_size(px(12.))
+                                    .child(log_rows)
+                                    .overflow_y_scrollbar()
+                                    .id("bot-run-log"),
+                            ),
                     ),
             ),
     )
@@ -888,7 +916,7 @@ fn render_failure_card(
                 .border_1()
                 .border_color(pal.hairline)
                 .bg(pal.canvas_bg)
-                .child(render_plain_pre(&summary, pal)),
+                .child(render_plain_pre("run-summary-pre", &summary, pal)),
         )
         .into_any_element()
 }
@@ -898,6 +926,7 @@ fn render_script_output(
     payload: &serde_json::Value,
     prioritize_stderr: bool,
     pal: &Palette,
+    cx: &mut Context<AppState>,
 ) -> AnyElement {
     let lang = app.language;
     let stdout = payload
@@ -925,7 +954,8 @@ fn render_script_output(
         || exit_code.map(|c| c != 0).unwrap_or(false)
         || error.is_some();
 
-    let log_block = |title: String, body: &str, color: Option<gpui::Rgba>| {
+    let log_block = |log_id: &'static str, title: String, body: &str, color: Option<gpui::Rgba>, cx: &mut Context<AppState>| {
+        let copy_body = body.to_string();
         div()
             .w_full()
             .my(px(8.))
@@ -934,27 +964,59 @@ fn render_script_output(
             .gap(px(6.))
             .child(
                 div()
-                    .text_size(px(13.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(color.unwrap_or(pal.ink_secondary))
-                    .child(title),
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(color.unwrap_or(pal.ink_secondary))
+                            .child(title),
+                    )
+                    .child(
+                        ui::button(
+                            SharedString::from(format!("copy-script-{log_id}")),
+                            t_en(lang, "复制", "Copy"),
+                            pal,
+                            ui::BtnKind::Ghost,
+                            false,
+                        )
+                        .h(px(24.))
+                        .px(px(8.))
+                        .text_size(px(12.))
+                        .child(icons::icon("copy", 12., pal.ink_muted))
+                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                            this.copy_text(
+                                &copy_body,
+                                t_en(this.language, "已复制输出", "Output copied"),
+                                cx,
+                            );
+                        })),
+                    ),
             )
             .child(
                 div()
-                    .id("task-log-pre")
                     .w_full()
-                    .p(px(12.))
-                    .max_h(px(360.))
-                    .overflow_y_scroll()
                     .rounded(px(8.))
                     .border_1()
                     .border_color(pal.hairline)
                     .bg(pal.well_bg)
-                    .font_family(theme::mono_font())
-                    .text_size(px(13.))
-                    .line_height(px(20.))
-                    .text_color(pal.ink)
-                    .child(body.to_string()),
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .w_full()
+                            .p(px(12.))
+                            .max_h(px(360.))
+                            .child(render_plain_pre(
+                                SharedString::from(format!("script-log-{log_id}")),
+                                body,
+                                pal,
+                            ))
+                            .overflow_y_scrollbar()
+                            .id(SharedString::from(format!("task-log-pre-{log_id}"))),
+                    ),
             )
     };
 
@@ -999,12 +1061,13 @@ fn render_script_output(
         }
     }
     let stdout_block = if !stdout.is_empty() {
-        Some(log_block(t(lang, "标准输出"), stdout, None))
+        Some(log_block("stdout", t(lang, "标准输出"), stdout, None, cx))
     } else {
         None
     };
     let stderr_block = if !stderr.is_empty() {
         Some(log_block(
+            "stderr",
             if stderr_is_error {
                 t(lang, "错误输出")
             } else {
@@ -1016,6 +1079,7 @@ fn render_script_output(
             } else {
                 None
             },
+            cx,
         ))
     } else {
         None
@@ -1149,7 +1213,7 @@ fn render_execution_details(
                 .ml(px(6.))
                 .border_l_1()
                 .border_color(pal.hairline_strong);
-            for obs in &observations {
+            for (obs_idx, obs) in observations.iter().enumerate() {
                 let subject = obs.get("subject").and_then(|v| v.as_str()).unwrap_or("");
                 let source_id = obs.get("source_id").and_then(|v| v.as_str()).unwrap_or("");
                 let sample_kind = obs.get("kind").and_then(|v| v.as_str()).unwrap_or("");
@@ -1219,7 +1283,11 @@ fn render_execution_details(
                                 .border_1()
                                 .border_color(pal.hairline)
                                 .bg(pal.well_bg)
-                                .child(render_plain_pre(&body_text, pal)),
+                                .child(render_plain_pre(
+                                    SharedString::from(format!("source-body-pre-{obs_idx}")),
+                                    &body_text,
+                                    pal,
+                                )),
                         ),
                 );
             }

@@ -1,8 +1,9 @@
 use gpui::prelude::*;
 use gpui::{
-    div, px, relative, AnyElement, Context, ElementId, FontWeight, IntoElement, ParentElement,
+    div, px, relative, AnyElement, Context, ElementId, FontWeight, Hsla, IntoElement, ParentElement,
     SharedString, Styled,
 };
+use gpui_component::chart::BarChart;
 use gpui_component::text::TextView;
 
 use crate::markdown::{split_markdown_segments, BarItem, FlowItem, MarkdownSegment, MetricItem, VisualStatus,};
@@ -73,7 +74,41 @@ fn render_metrics(pal: &Palette, items: Vec<MetricItem>) -> AnyElement {
     grid.into_any_element()
 }
 
-fn render_chart(pal: &Palette, items: Vec<BarItem>) -> AnyElement {
+fn render_chart(pal: &Palette, id: ElementId, items: Vec<BarItem>) -> AnyElement {
+    let use_vector_bars = items.len() >= 2
+        && items.len() <= 8
+        && items.iter().all(|i| i.label.chars().count() <= 14);
+    if use_vector_bars {
+        let pal_copy = *pal;
+        return div()
+            .my(px(12.))
+            .p(px(12.))
+            .rounded(px(9.))
+            .border_1()
+            .border_color(pal.hairline)
+            .bg(pal.well_bg)
+            .w_full()
+            .h(px(184.))
+            .child(
+                BarChart::new(items)
+                    .id(id)
+                    .band(|i| i.label.clone())
+                    .value(|i| i.num)
+                    .fill(move |i, _, _, _| -> Hsla {
+                        if i.status == VisualStatus::Neutral {
+                            pal_copy.sky.into()
+                        } else {
+                            status_color(&pal_copy, i.status).into()
+                        }
+                    })
+                    .label(|i| i.display.clone())
+                    .grid(true)
+                    .grid_dashed(true)
+                    .interactive(true),
+            )
+            .into_any_element();
+    }
+
     let global_max = items
         .iter()
         .map(|i| i.num)
@@ -202,7 +237,11 @@ pub fn markdown_view(
                     .into_any_element()
             }
             MarkdownSegment::Metrics(items) => render_metrics(&pal, items),
-            MarkdownSegment::Chart(items) => render_chart(&pal, items),
+            MarkdownSegment::Chart(items) => render_chart(
+                &pal,
+                ElementId::Name(SharedString::from(format!("md-chart-{scope}-{idx}"))),
+                items,
+            ),
             MarkdownSegment::Flow(flow) => render_flow(&pal, flow),
         };
         container = container.child(el);
@@ -210,13 +249,54 @@ pub fn markdown_view(
     container.into_any_element()
 }
 
-pub fn render_plain_pre(text: &str, pal: &Palette) -> AnyElement {
+pub fn wrap_markdown_code_fence(text: &str) -> String {
+    let mut max_run = 0usize;
+    let mut cur_run = 0usize;
+    for ch in text.chars() {
+        if ch == '`' {
+            cur_run += 1;
+            if cur_run > max_run {
+                max_run = cur_run;
+            }
+        } else {
+            cur_run = 0;
+        }
+    }
+    let fence_len = max_run.max(2) + 1;
+    let fence: String = std::iter::repeat_n('`', fence_len).collect();
+    let trimmed = text.trim_end_matches('\n');
+    format!("{fence}text\n{trimmed}\n{fence}")
+}
+
+pub fn render_plain_pre(id: impl Into<ElementId>, text: &str, pal: &Palette) -> AnyElement {
+    let fenced = wrap_markdown_code_fence(text);
     div()
         .w_full()
         .text_size(px(13.))
         .line_height(px(20.))
         .font_family(theme::mono_font())
         .text_color(pal.ink)
-        .child(text.to_string())
+        .child(
+            TextView::markdown(id, SharedString::from(fenced))
+                .selectable(true)
+                .w_full(),
+        )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wrap_markdown_code_fence_escapes_inner_backticks() {
+        let simple = wrap_markdown_code_fence("hello\nworld\n");
+        assert!(simple.starts_with("```text\n"));
+        assert!(simple.ends_with("\n```"));
+        assert!(simple.contains("hello\nworld"));
+
+        let nested = wrap_markdown_code_fence("outer\n```\ninner\n```\nend");
+        assert!(nested.starts_with("````text\n"));
+        assert!(nested.ends_with("\n````"));
+    }
 }

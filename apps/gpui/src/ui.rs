@@ -1,10 +1,17 @@
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
+
 use gpui::prelude::*;
 use gpui::{
-    canvas, div, fill, point, px, size, AnyElement, App, Bounds, Context, Div,
-    ElementId, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, Rgba,
-    SharedString, Stateful, StatefulInteractiveElement, Styled, Window,
+    canvas, div, img, point, px, relative, Animation, AnimationExt, AnyElement, App, Context, Div,
+    ElementId, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, PathBuilder,
+    RenderImage, Rgba, SharedString, Stateful, StatefulInteractiveElement, Styled, Window,
 };
 use gpui_component::input::{Input, Textarea};
+use gpui_component::scroll::ScrollableElement;
+use gpui_component::skeleton::Skeleton;
+use gpui_component::tooltip::Tooltip;
 
 use crate::icons;
 use crate::state::{AppState, DropdownOption, DropdownState, InputRef};
@@ -197,72 +204,133 @@ pub fn divider(p: &Palette) -> Div {
     div().h(px(1.)).w_full().bg(p.hairline)
 }
 
-/// Crisp pixel-art animal avatar painted directly with quads (run-length encoded rows).
-pub fn avatar(avatar_id: Option<&str>, size_px: f32) -> AnyElement {
-    let (w, h, rgba) = crate::studio::render_animal_avatar_rgba(avatar_id);
-    let mut spans: Vec<(u32, u32, u32, Rgba)> = Vec::new();
-    let wu = w as usize;
-    let hu = h as usize;
-    for y in 0..hu {
-        let mut x = 0usize;
-        while x < wu {
-            let idx = (y * wu + x) * 4;
-            let color = Rgba {
-                r: rgba[idx] as f32 / 255.0,
-                g: rgba[idx + 1] as f32 / 255.0,
-                b: rgba[idx + 2] as f32 / 255.0,
-                a: rgba[idx + 3] as f32 / 255.0,
-            };
-            let mut len = 1usize;
-            while x + len < wu {
-                let nidx = (y * wu + x + len) * 4;
-                if rgba[nidx] == rgba[idx]
-                    && rgba[nidx + 1] == rgba[idx + 1]
-                    && rgba[nidx + 2] == rgba[idx + 2]
-                    && rgba[nidx + 3] == rgba[idx + 3]
-                {
-                    len += 1;
-                } else {
-                    break;
+static AVATAR_IMAGES: LazyLock<HashMap<&'static str, Arc<RenderImage>>> = LazyLock::new(|| {
+    const SCALE: usize = 8;
+    let mut map = HashMap::new();
+    for species in crate::studio::ANIMAL_SPECIES {
+        let (w, h, rgba) = crate::studio::render_animal_avatar_rgba(Some(species.id));
+        let wu = w as usize;
+        let hu = h as usize;
+        let sw = wu * SCALE;
+        let sh = hu * SCALE;
+        let mut upscaled = vec![0u8; sw * sh * 4];
+        for y in 0..hu {
+            for x in 0..wu {
+                let src = (y * wu + x) * 4;
+                let pixel = &rgba[src..src + 4];
+                for dy in 0..SCALE {
+                    let row_start = (y * SCALE + dy) * sw;
+                    for dx in 0..SCALE {
+                        let dst = (row_start + x * SCALE + dx) * 4;
+                        upscaled[dst..dst + 4].copy_from_slice(pixel);
+                    }
                 }
             }
-            if rgba[idx + 3] > 0 {
-                spans.push((x as u32, y as u32, len as u32, color));
-            }
-            x += len;
+        }
+        if let Some(image) = crate::assets::rgba_to_render_image(sw as u32, sh as u32, &upscaled) {
+            map.insert(species.id, image);
         }
     }
-    let radius = size_px * 0.28;
+    map
+});
+
+/// Animated circular spinner using GPUI's PathBuilder and AnimationExt.
+pub fn spinner(id: impl Into<ElementId>, size_px: f32, track: Rgba, arc: Rgba) -> AnyElement {
+    let elem_id = id.into();
     div()
-        .w(px(size_px))
-        .h(px(size_px))
-        .rounded(px(radius))
-        .overflow_hidden()
+        .size(px(size_px))
         .flex_shrink_0()
         .child(
-            canvas(
-                move |_bounds, _window, _cx| {},
-                move |bounds, _, window, _| {
-                    let cw = bounds.size.width.as_f32() / w as f32;
-                    let ch = bounds.size.height.as_f32() / h as f32;
-                    for (x, y, len, color) in &spans {
-                        let b = Bounds {
-                            origin: point(
-                                bounds.origin.x + px(*x as f32 * cw),
-                                bounds.origin.y + px(*y as f32 * ch),
-                            ),
-                            size: size(
-                                px(*len as f32 * cw + 0.02),
-                                px(ch + 0.02),
-                            ),
-                        };
-                        window.paint_quad(fill(b, *color));
-                    }
-                },
-            )
-            .size_full(),
+            div()
+                .size_full()
+                .with_animation(
+                    elem_id,
+                    Animation::new(Duration::from_millis(850)).repeat(),
+                    move |_el, delta| {
+                        let start_angle = delta * std::f32::consts::TAU;
+                        let sweep = std::f32::consts::TAU * 0.72;
+                        div().size_full().child(
+                            canvas(
+                                move |_bounds, _window, _cx| {},
+                                move |bounds, _, window, _| {
+                                    let cx_p = bounds.origin.x.as_f32()
+                                        + bounds.size.width.as_f32() * 0.5;
+                                    let cy_p = bounds.origin.y.as_f32()
+                                        + bounds.size.height.as_f32() * 0.5;
+                                    let radius = (bounds
+                                        .size
+                                        .width
+                                        .as_f32()
+                                        .min(bounds.size.height.as_f32())
+                                        * 0.5
+                                        - 1.2)
+                                        .max(2.0);
+                                    let stroke_w = px(1.8);
+
+                                    let mut track_pb = PathBuilder::stroke(stroke_w);
+                                    let steps = 24usize;
+                                    for i in 0..=steps {
+                                        let a = (i as f32 / steps as f32) * std::f32::consts::TAU;
+                                        let pt = point(
+                                            px(cx_p + radius * a.cos()),
+                                            px(cy_p + radius * a.sin()),
+                                        );
+                                        if i == 0 {
+                                            track_pb.move_to(pt);
+                                        } else {
+                                            track_pb.line_to(pt);
+                                        }
+                                    }
+                                    if let Ok(path) = track_pb.build() {
+                                        window.paint_path(path, track);
+                                    }
+
+                                    let mut arc_pb = PathBuilder::stroke(stroke_w);
+                                    let arc_steps = 20usize;
+                                    for i in 0..=arc_steps {
+                                        let a = start_angle + (i as f32 / arc_steps as f32) * sweep;
+                                        let pt = point(
+                                            px(cx_p + radius * a.cos()),
+                                            px(cy_p + radius * a.sin()),
+                                        );
+                                        if i == 0 {
+                                            arc_pb.move_to(pt);
+                                        } else {
+                                            arc_pb.line_to(pt);
+                                        }
+                                    }
+                                    if let Ok(path) = arc_pb.build() {
+                                        window.paint_path(path, arc);
+                                    }
+                                },
+                            )
+                            .size_full(),
+                        )
+                    },
+                ),
         )
         .into_any_element()
+}
+
+/// Crisp pixel-art animal avatar rendered as a GPU-rounded RenderImage.
+pub fn avatar(avatar_id: Option<&str>, size_px: f32) -> AnyElement {
+    let species = crate::studio::resolve_animal_species(avatar_id);
+    let radius = size_px * 0.28;
+    if let Some(image) = AVATAR_IMAGES.get(species.id).cloned() {
+        img(image)
+            .size(px(size_px))
+            .rounded(px(radius))
+            .flex_shrink_0()
+            .into_any_element()
+    } else {
+        let bg = crate::theme::parse_color4(species.palette.bg);
+        div()
+            .size(px(size_px))
+            .rounded(px(radius))
+            .bg(bg)
+            .flex_shrink_0()
+            .into_any_element()
+    }
 }
 
 pub fn render_input_ref(
@@ -423,32 +491,17 @@ impl AppState {
         let dropdown_y = dropdown.y;
         let dropdown_options = dropdown.options.clone();
         let max_h = 288.0;
-        let mut menu = div()
-            .id("dropdown-menu-panel")
-            .absolute()
-            .left(px(dropdown_x.max(8.0)))
-            .top(px(dropdown_y.max(8.0)))
-            .min_w(px(216.))
-            .max_w(px(340.))
+        let mut menu_list = div()
+            .w_full()
             .max_h(px(max_h))
-            .overflow_y_scroll()
             .p(px(4.))
-            .rounded(px(10.))
-            .border_1()
-            .border_color(pal.sheet_border)
-            .bg(pal.sheet_elevated)
-            .shadow_lg()
             .flex()
             .flex_col()
-            .gap(px(1.))
-            .occlude()
-            .on_mouse_down(gpui::MouseButton::Left, |_, _window, cx| {
-                cx.stop_propagation();
-            });
+            .gap(px(1.));
         for (idx, option) in dropdown_options.into_iter().enumerate() {
             let label = option.label.clone();
             let cb = option.on_select.clone();
-            menu = menu.child(
+            menu_list = menu_list.child(
                 div()
                     .id(("dd-opt", idx))
                     .w_full()
@@ -467,8 +520,62 @@ impl AppState {
                     })),
             );
         }
+        let menu = div()
+            .id("dropdown-menu-panel")
+            .absolute()
+            .left(px(dropdown_x.max(8.0)))
+            .top(px(dropdown_y.max(8.0)))
+            .min_w(px(216.))
+            .max_w(px(340.))
+            .rounded(px(10.))
+            .border_1()
+            .border_color(pal.sheet_border)
+            .bg(pal.sheet_elevated)
+            .shadow_lg()
+            .overflow_hidden()
+            .occlude()
+            .on_mouse_down(gpui::MouseButton::Left, |_, _window, cx| {
+                cx.stop_propagation();
+            })
+            .child(menu_list.overflow_y_scrollbar().id("dropdown-menu-scroll"));
         Some(menu.into_any_element())
     }
+}
+
+pub fn animate_modal_card(id: impl Into<ElementId>, card: AnyElement) -> AnyElement {
+    div()
+        .child(card)
+        .with_animation(
+            id,
+            Animation::new(Duration::from_millis(160)),
+            |el, t| {
+                let e = 1.0 - (1.0 - t).powi(3);
+                el.opacity(0.2 + 0.8 * e).mt(px(8.0 * (1.0 - e)))
+            },
+        )
+        .into_any_element()
+}
+
+pub fn with_tooltip<E: StatefulInteractiveElement>(
+    el: E,
+    label: impl Into<SharedString>,
+) -> E {
+    let text = label.into();
+    el.tooltip(move |window, cx| Tooltip::new(text.clone()).build(window, cx))
+}
+
+pub fn report_skeleton(_pal: &Palette) -> AnyElement {
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(10.))
+        .py(px(6.))
+        .child(Skeleton::new().w(px(220.)).h(px(18.)).rounded(px(6.)))
+        .child(Skeleton::new().w_full().h(px(14.)).rounded(px(5.)))
+        .child(Skeleton::new().secondary().w(relative(0.90)).h(px(14.)).rounded(px(5.)))
+        .child(Skeleton::new().secondary().w(relative(0.72)).h(px(14.)).rounded(px(5.)))
+        .into_any_element()
 }
 
 pub fn sync_component_theme(pal: &Palette, kind: ThemeKind, cx: &mut App) {
@@ -484,6 +591,9 @@ pub fn sync_component_theme(pal: &Palette, kind: ThemeKind, cx: &mut App) {
     let sky: Hsla = pal.sky.into();
     let well: Hsla = pal.well_bg.into();
     let soft_bg: Hsla = pal.hover_bg.into();
+    let title_bar_bg: Hsla = pal.rail_bg.into();
+    let title_bar_border: Hsla = pal.hairline.into();
+    let popover_bg: Hsla = pal.sheet_elevated.into();
     gpui_component::Theme::update(cx, move |theme| {
         theme.font_family = ".SystemUIFont".into();
         theme.mono_font_family = "Menlo".into();
@@ -498,6 +608,11 @@ pub fn sync_component_theme(pal: &Palette, kind: ThemeKind, cx: &mut App) {
         theme.colors.input = border;
         theme.colors.muted = well;
         theme.colors.muted_foreground = ink_muted;
+        theme.colors.skeleton = well;
+        theme.colors.popover = popover_bg;
+        theme.colors.popover_foreground = ink;
+        theme.colors.title_bar = title_bar_bg;
+        theme.colors.title_bar_border = title_bar_border;
         theme.colors.accent = soft_bg;
         theme.colors.accent_foreground = ink;
         theme.colors.caret = sky;

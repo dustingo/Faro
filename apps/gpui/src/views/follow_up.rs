@@ -1,6 +1,7 @@
 use gpui::prelude::*;
 use gpui::{
-    div, px, AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement, Styled, Window,
+    canvas, div, px, AnyElement, Context, FontWeight, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
 };
 use gpui_component::input::Textarea;
 
@@ -147,12 +148,14 @@ impl AppState {
             }
             None => {
                 self.follow_up_questions.insert(run.id, trimmed.clone());
+                let anchor = *self.composer_bounds.borrow();
                 self.open_model_picker(
                     crate::state::ModelPickerTarget::FollowUp {
                         run_id: run.id,
                         submit_question: Some(trimmed),
                     },
                     true,
+                    anchor,
                     cx,
                 );
             }
@@ -243,9 +246,15 @@ impl AppState {
         self.dispose_terminal_sessions();
         self.remove_inputs_with_prefix("followup:");
         let session_id = make_session_id();
+        let font_size = if (11.0..=22.0).contains(&self.prefs.terminal_font_size) {
+            self.prefs.terminal_font_size
+        } else {
+            14.0
+        };
+        let (cols, rows) = self.terminal_ui.borrow().estimate_dims(font_size);
         self.terminal_ui
             .borrow_mut()
-            .create_session(&session_id, run_id, 100, 30);
+            .create_session(&session_id, run_id, cols, rows);
         let display_question = question.clone().unwrap_or_default();
         self.follow_up_sent_question = display_question.clone();
         self.terminal_dock = Some(TerminalDockState {
@@ -275,10 +284,11 @@ impl AppState {
             model: model.model,
             runtime_id: model.runtime_id,
             question,
-            cols: 100,
-            rows: 30,
+            cols,
+            rows,
         });
         self.pending_focus_terminal = true;
+        self.wake_activity_ticker();
         cx.notify();
     }
 
@@ -300,9 +310,15 @@ impl AppState {
         }
         self.dispose_terminal_sessions();
         let session_id = make_session_id();
+        let font_size = if (11.0..=22.0).contains(&self.prefs.terminal_font_size) {
+            self.prefs.terminal_font_size
+        } else {
+            14.0
+        };
+        let (cols, rows) = self.terminal_ui.borrow().estimate_dims(font_size);
         self.terminal_ui
             .borrow_mut()
-            .create_session(&session_id, run_id, 100, 30);
+            .create_session(&session_id, run_id, cols, rows);
         if let Some(d) = self.terminal_dock.as_mut() {
             d.session_id = Some(session_id.clone());
             d.status = TerminalStatus::Starting;
@@ -322,10 +338,11 @@ impl AppState {
             model: dock.model.clone(),
             runtime_id: dock.runtime_id.clone(),
             question,
-            cols: 100,
-            rows: 30,
+            cols,
+            rows,
         });
         self.pending_focus_terminal = true;
+        self.wake_activity_ticker();
         cx.notify();
     }
 
@@ -519,6 +536,7 @@ impl AppState {
 
     pub fn render_dock(
         &mut self,
+        vertical_split: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
@@ -556,88 +574,105 @@ impl AppState {
             && !matches!(dock.status, TerminalStatus::Exited | TerminalStatus::Error);
 
         let mut tools = div().flex().items_center().gap(px(2.)).ml_auto();
-        let focus_btn = ui::icon_button(
-            "terminal-focus",
-            "maximize",
-            16.,
-            &pal,
-            Some(pal.ink_secondary),
-        )
-        .on_click(cx.listener(|this, _ev, _window, cx| {
-            this.set_terminal_layout(TerminalLayout::Focus, cx);
-        }));
+        let focus_btn = ui::with_tooltip(
+            ui::icon_button(
+                "terminal-focus",
+                "maximize",
+                16.,
+                &pal,
+                Some(pal.ink_secondary),
+            )
+            .on_click(cx.listener(|this, _ev, _window, cx| {
+                this.set_terminal_layout(TerminalLayout::Focus, cx);
+            })),
+            t_en(lang, "全屏终端", "Focus terminal"),
+        );
         if dock.layout != TerminalLayout::Focus {
             tools = tools.child(focus_btn);
         }
-        let compare_btn = ui::icon_button(
-            "terminal-compare",
-            "panelRight",
-            16.,
-            &pal,
-            Some(pal.ink_secondary),
-        )
-        .on_click(cx.listener(|this, _ev, _window, cx| {
-            this.set_terminal_layout(TerminalLayout::Split, cx);
-        }));
+        let compare_btn = ui::with_tooltip(
+            ui::icon_button(
+                "terminal-compare",
+                "panelRight",
+                16.,
+                &pal,
+                Some(pal.ink_secondary),
+            )
+            .on_click(cx.listener(|this, _ev, _window, cx| {
+                this.set_terminal_layout(TerminalLayout::Split, cx);
+            })),
+            t_en(lang, "分栏对照", "Split view"),
+        );
         if dock.layout != TerminalLayout::Split {
             tools = tools.child(compare_btn);
         }
         tools = tools
             .child(
-                ui::icon_button(
-                    "terminal-fold",
-                    "minus",
-                    16.,
-                    &pal,
-                    Some(pal.ink_secondary),
-                )
-                .on_click(cx.listener(|this, _ev, _window, cx| {
-                    this.set_terminal_layout(TerminalLayout::Fold, cx);
-                })),
+                ui::with_tooltip(
+                    ui::icon_button(
+                        "terminal-fold",
+                        "minus",
+                        16.,
+                        &pal,
+                        Some(pal.ink_secondary),
+                    )
+                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                        this.set_terminal_layout(TerminalLayout::Fold, cx);
+                    })),
+                    t_en(lang, "折叠到状态条", "Minimize"),
+                ),
             )
             .child(
-                ui::icon_button(
-                    "terminal-restart",
-                    "refresh",
-                    16.,
-                    &pal,
-                    Some(pal.ink_secondary),
-                )
-                .on_click(cx.listener(move |this, _ev, _window, cx| {
-                    if this
-                        .terminal_dock
-                        .as_ref()
-                        .map(|d| matches!(d.status, TerminalStatus::Starting | TerminalStatus::Error))
-                        .unwrap_or(false)
-                    {
-                        return;
-                    }
-                    this.terminal_confirm_action(
-                        t_en(this.language, "重新启动", "Restart"),
-                        ConfirmAction::TerminalRestart { run_id },
-                        cx,
-                    );
-                })),
+                ui::with_tooltip(
+                    ui::icon_button(
+                        "terminal-restart",
+                        "refresh",
+                        16.,
+                        &pal,
+                        Some(pal.ink_secondary),
+                    )
+                    .on_click(cx.listener(move |this, _ev, _window, cx| {
+                        if this
+                            .terminal_dock
+                            .as_ref()
+                            .map(|d| matches!(d.status, TerminalStatus::Starting | TerminalStatus::Error))
+                            .unwrap_or(false)
+                        {
+                            return;
+                        }
+                        this.terminal_confirm_action(
+                            t_en(this.language, "重新启动", "Restart"),
+                            ConfirmAction::TerminalRestart { run_id },
+                            cx,
+                        );
+                    })),
+                    t_en(lang, "重启会话", "Restart session"),
+                ),
             )
             .child(
-                ui::icon_button(
-                    "terminal-end",
-                    "square",
-                    16.,
-                    &pal,
-                    Some(pal.ink_secondary),
-                )
-                .on_click(cx.listener(move |this, _ev, _window, cx| {
-                    this.terminal_confirm_action(
-                        t_en(this.language, "结束会话", "End session"),
-                        ConfirmAction::TerminalEnd { run_id, edit: false },
-                        cx,
-                    );
-                })),
+                ui::with_tooltip(
+                    ui::icon_button(
+                        "terminal-end",
+                        "square",
+                        16.,
+                        &pal,
+                        Some(pal.ink_secondary),
+                    )
+                    .on_click(cx.listener(move |this, _ev, _window, cx| {
+                        this.terminal_confirm_action(
+                            t_en(this.language, "结束会话", "End session"),
+                            ConfirmAction::TerminalEnd { run_id, edit: false },
+                            cx,
+                        );
+                    })),
+                    t_en(lang, "结束会话", "End session"),
+                ),
             );
 
+        let term_btn_bounds_ref = self.terminal_model_btn_bounds.clone();
         let model_btn = div()
             .id("terminal-model-picker")
+            .relative()
             .flex()
             .items_center()
             .gap(px(6.))
@@ -650,6 +685,16 @@ impl AppState {
             .text_color(pal.ink_secondary)
             .hover(move |s| s.bg(pal.hover_bg))
             .when(dock.status == TerminalStatus::Starting, |this| this.opacity(0.5))
+            .child(
+                canvas(
+                    move |bounds, _w, _c| {
+                        *term_btn_bounds_ref.borrow_mut() = Some(bounds);
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
             .child(icons::icon("spark", 15., pal.ink_secondary))
             .child(
                 div()
@@ -660,9 +705,11 @@ impl AppState {
             )
             .child(icons::icon("chevronDown", 13., pal.ink_muted))
             .on_click(cx.listener(move |this, _ev, _window, cx| {
+                let anchor = *this.terminal_model_btn_bounds.borrow();
                 this.open_model_picker(
                     crate::state::ModelPickerTarget::TerminalModel { run_id },
                     true,
+                    anchor,
                     cx,
                 );
             }));
@@ -794,8 +841,44 @@ impl AppState {
                     .gap(px(8.))
                     .text_size(px(13.))
                     .text_color(pal.ink_secondary)
-                    .child(div().size(px(11.)).rounded(px(5.5)).border_1().border_color(pal.sky))
+                    .child(ui::spinner(
+                        SharedString::from(format!("terminal-wait-spin-{run_id}")),
+                        12.,
+                        pal.hairline_strong,
+                        pal.sky,
+                    ))
                     .child(status_text.clone()),
+            );
+        } else if self.terminal_display_offset(run_id) > 0 {
+            follow_body = follow_body.child(
+                div()
+                    .id("terminal-jump-bottom")
+                    .absolute()
+                    .bottom(px(20.))
+                    .right(px(26.))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .px(px(11.))
+                    .py(px(6.))
+                    .rounded(px(999.))
+                    .border_1()
+                    .border_color(pal.hairline_strong)
+                    .bg(pal.sheet_elevated)
+                    .shadow_md()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(pal.hover_bg))
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(pal.ink)
+                    .child(t_en(lang, "回到底部 ↓", "Jump to bottom ↓"))
+                    .on_mouse_down(MouseButton::Left, |_ev, _window, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                        this.snap_terminal_to_bottom();
+                        cx.notify();
+                    })),
             );
         }
 
@@ -808,9 +891,9 @@ impl AppState {
             .flex_1()
             .min_w(px(0.))
             .min_h(px(0.))
-            .h_full()
+            .when(!vertical_split, |this| this.h_full().border_l_1())
+            .when(vertical_split, |this| this.w_full().border_t_1())
             .bg(pal.canvas_bg)
-            .border_l_1()
             .border_color(pal.hairline_strong)
             .child(header)
             .child(question_el);
@@ -990,12 +1073,14 @@ impl AppState {
             )
             .child(icons::icon("chevronDown", 13., pal.ink_muted))
             .on_click(cx.listener(move |this, _ev, _window, cx| {
+                let anchor = *this.composer_bounds.borrow();
                 this.open_model_picker(
                     crate::state::ModelPickerTarget::FollowUp {
                         run_id,
                         submit_question: None,
                     },
                     true,
+                    anchor,
                     cx,
                 );
             }));
@@ -1024,7 +1109,9 @@ impl AppState {
                 this.send_follow_up_question(q, cx);
             }));
 
+        let composer_bounds_ref = self.composer_bounds.clone();
         let card = div()
+            .relative()
             .w(px(width))
             .flex()
             .flex_col()
@@ -1036,6 +1123,16 @@ impl AppState {
             .border_1()
             .border_color(pal.hairline_strong)
             .bg(pal.canvas_bg)
+            .child(
+                canvas(
+                    move |bounds, _w, _c| {
+                        *composer_bounds_ref.borrow_mut() = Some(bounds);
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
             .child(textarea)
             .child(
                 div()

@@ -3,6 +3,7 @@ use gpui::{
     div, px, AnyElement, Context, FontWeight, InteractiveElement, IntoElement, MouseButton,
     ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
 };
+use gpui_component::scroll::ScrollableElement;
 
 use crate::i18n::{language_label, t, t_en};
 use crate::icons;
@@ -1069,15 +1070,15 @@ impl AppState {
         let main = main
             .child(
                 div()
-                    .id("settings-scroll-inner")
                     .flex()
                     .flex_col()
                     .flex_1()
                     .min_h(px(0.))
-                    .overflow_y_scroll()
                     .pt(px(12.))
                     .pr(px(6.))
-                    .child(scroll_content),
+                    .child(scroll_content)
+                    .overflow_y_scrollbar()
+                    .id("settings-scroll-inner"),
             )
             .child(save_bar);
 
@@ -1110,7 +1111,7 @@ impl AppState {
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(panel)
+                .child(ui::animate_modal_card("modal-anim-settings", panel.into_any_element()))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _ev, _window, cx| {

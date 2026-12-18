@@ -24,7 +24,7 @@ pub struct PtySpawnPayload {
 pub struct PtySession {
     parsed: SyncSender<()>,
     master: Box<dyn MasterPty + Send>,
-    writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    write_tx: mpsc::Sender<Vec<u8>>,
     child: Box<dyn Child + Send + Sync>,
     bot_id: String,
     run_id: i64,
@@ -108,7 +108,15 @@ impl PtyManager {
 
         let (parsed, receipts) = mpsc::sync_channel(2);
         let reader = pair.master.try_clone_reader()?;
-        let writer = pair.master.take_writer()?;
+        let mut writer = pair.master.take_writer()?;
+        let (write_tx, write_rx) = mpsc::channel::<Vec<u8>>();
+        std::thread::spawn(move || {
+            while let Ok(bytes) = write_rx.recv() {
+                if writer.write_all(&bytes).is_err() || writer.flush().is_err() {
+                    break;
+                }
+            }
+        });
         let child = pair.slave.spawn_command(cmd)?;
         drop(pair.slave);
 
@@ -122,7 +130,7 @@ impl PtyManager {
                 PtySession {
                     parsed,
                     master: pair.master,
-                    writer: Arc::new(Mutex::new(writer)),
+                    write_tx,
                     child,
                     bot_id,
                     run_id,
@@ -183,20 +191,16 @@ impl PtyManager {
     }
 
     pub fn write(&self, session_id: &str, data: &str) -> anyhow::Result<()> {
-        let writer = self
+        let tx = self
             .sessions
             .lock()
             .map_err(|_| anyhow::anyhow!("PTY 会话锁异常"))?
             .get(session_id)
-            .map(|sess| Arc::clone(&sess.writer));
-        let Some(writer) = writer else {
+            .map(|sess| sess.write_tx.clone());
+        let Some(tx) = tx else {
             return Ok(());
         };
-        let mut writer = writer
-            .lock()
-            .map_err(|_| anyhow::anyhow!("PTY 输入锁异常"))?;
-        writer.write_all(data.as_bytes())?;
-        writer.flush()?;
+        let _ = tx.send(data.as_bytes().to_vec());
         Ok(())
     }
 

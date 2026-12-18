@@ -21,6 +21,7 @@ pub struct GuiPrefs {
     pub studio_floor_index: usize,
     pub notices: String, // off | errors | all
     pub inspector_width: f32,
+    pub follow_up_split_ratio: f32,
     pub desk_positions: HashMap<String, [f32; 2]>,
     pub terminal_font_size: f32,
     pub recent_models: Vec<LocalModel>,
@@ -47,6 +48,9 @@ impl GuiPrefs {
         }
         if !(280.0..=640.0).contains(&self.inspector_width) {
             self.inspector_width = 344.0;
+        }
+        if !(0.25..=0.72).contains(&self.follow_up_split_ratio) {
+            self.follow_up_split_ratio = 0.40;
         }
         if !matches!(self.notices.as_str(), "off" | "errors" | "all") {
             self.notices = "off".to_string();
@@ -88,5 +92,34 @@ impl GuiPrefs {
             model: model.model.clone(),
             runtime_id: model.runtime_id.clone(),
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_clamps_follow_up_split_ratio() {
+        let mut prefs = GuiPrefs {
+            follow_up_split_ratio: 0.0,
+            ..Default::default()
+        };
+        prefs.normalize();
+        assert!((prefs.follow_up_split_ratio - 0.40).abs() < f32::EPSILON);
+
+        let mut prefs_high = GuiPrefs {
+            follow_up_split_ratio: 0.95,
+            ..Default::default()
+        };
+        prefs_high.normalize();
+        assert!((prefs_high.follow_up_split_ratio - 0.40).abs() < f32::EPSILON);
+
+        let mut prefs_valid = GuiPrefs {
+            follow_up_split_ratio: 0.55,
+            ..Default::default()
+        };
+        prefs_valid.normalize();
+        assert!((prefs_valid.follow_up_split_ratio - 0.55).abs() < f32::EPSILON);
     }
 }

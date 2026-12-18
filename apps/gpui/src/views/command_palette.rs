@@ -3,6 +3,8 @@ use gpui::{
     div, px, AnyElement, Context, FontWeight, InteractiveElement, IntoElement, KeyDownEvent,
     MouseButton, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
 };
+use gpui_component::kbd::Kbd;
+use gpui_component::scroll::ScrollableElement;
 
 use crate::i18n::{t, t_en};
 use crate::models::*;
@@ -278,14 +280,12 @@ impl AppState {
         }
 
         let mut list = div()
-            .id("palette-list")
             .flex()
             .flex_col()
             .gap(px(2.))
             .flex_1()
             .min_h(px(0.))
             .max_h(px(vh * 0.70 - 80.0))
-            .overflow_y_scroll()
             .p(px(8.));
         if rows.is_empty() {
             list = list.child(
@@ -333,12 +333,15 @@ impl AppState {
                             .child(label.clone()),
                     )
                     .when(!shortcut.is_empty(), |this| {
-                        this.child(
+                        this.child(if idx < base.len() {
+                            Kbd::label(shortcut.clone()).into_any_element()
+                        } else {
                             div()
                                 .text_size(px(12.))
                                 .text_color(pal.ink_muted)
-                                .child(shortcut.clone()),
-                        )
+                                .child(shortcut.clone())
+                                .into_any_element()
+                        })
                     })
                     .on_click(cx.listener(move |this, _ev, window, cx| {
                         this.palette_activate_index(idx, window, cx);
@@ -367,7 +370,7 @@ impl AppState {
             }))
             .child(div().px(px(14.)).pt(px(12.)).pb(px(8.)).child(input_el))
             .child(ui::divider(&pal))
-            .child(list);
+            .child(list.overflow_y_scrollbar().id("palette-list"));
 
         Some(
             div()
@@ -377,7 +380,7 @@ impl AppState {
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(panel)
+                .child(ui::animate_modal_card("modal-anim-palette", panel.into_any_element()))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _ev, _window, cx| {

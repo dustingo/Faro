@@ -1,9 +1,11 @@
 use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    div, px, AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled,
+    canvas, div, point, px, relative, Animation, AnimationExt, AnyElement, Context, FontWeight,
+    InteractiveElement, IntoElement, ParentElement, PathBuilder, Rgba, SharedString,
+    StatefulInteractiveElement, Styled,
 };
 
 use crate::i18n::{t, t_en, UiLanguage};
@@ -143,6 +145,7 @@ pub fn render_chain_stage(
     let done_relay = active_relays.iter().find(|r| r.phase == "done");
     let is_live = live_relay.is_some() || any_running;
 
+    let with_alpha = |c: Rgba, alpha: f32| Rgba { a: alpha, ..c };
     let head_status: AnyElement = if let Some(relay) = live_relay {
         div()
             .flex()
@@ -154,7 +157,16 @@ pub fn render_chain_stage(
             .bg(pal.sky_tint)
             .text_size(px(11.))
             .text_color(pal.sky)
-            .child(div().size(px(6.)).rounded(px(3.)).bg(pal.sky))
+            .child(
+                div().size(px(6.)).rounded(px(3.)).bg(pal.sky).with_animation(
+                    SharedString::from(format!("chain-head-dot-{}", bot.id)),
+                    Animation::new(Duration::from_millis(900)).repeat(),
+                    |el, t| {
+                        let op = 0.4 + 0.6 * (0.5 - 0.5 * (t * std::f32::consts::TAU).cos());
+                        el.opacity(op)
+                    },
+                ),
+            )
             .child(if relay.reason.is_empty() {
                 t(lang, "传递信号")
             } else {
@@ -172,7 +184,16 @@ pub fn render_chain_stage(
             .bg(pal.sky_tint)
             .text_size(px(11.))
             .text_color(pal.sky)
-            .child(div().size(px(6.)).rounded(px(3.)).bg(pal.sky))
+            .child(
+                div().size(px(6.)).rounded(px(3.)).bg(pal.sky).with_animation(
+                    SharedString::from(format!("chain-head-dot-run-{}", bot.id)),
+                    Animation::new(Duration::from_millis(900)).repeat(),
+                    |el, t| {
+                        let op = 0.4 + 0.6 * (0.5 - 0.5 * (t * std::f32::consts::TAU).cos());
+                        el.opacity(op)
+                    },
+                ),
+            )
             .child(t_en(lang, "协同流转中…", "Chain in progress…"))
             .into_any_element()
     } else if done_relay.is_some() {
@@ -239,6 +260,68 @@ pub fn render_chain_stage(
         };
         let bg = if is_current { pal.active_bg } else { pal.canvas_bg };
         let nid = n.id.clone();
+        let avatar_id = if n.config.avatar.is_empty() {
+            None
+        } else {
+            Some(n.config.avatar.as_str())
+        };
+        let is_pulsing = matches!(
+            pulse.map(|p| p.phase.as_str()),
+            Some("sending") | Some("receiving")
+        );
+        let mut avatar_wrap = div()
+            .relative()
+            .size(px(32.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_shrink_0()
+            .child(ui::avatar(avatar_id, 26.));
+        if is_running || is_pulsing {
+            let ring_color = pal.sky;
+            avatar_wrap = avatar_wrap.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .with_animation(
+                        SharedString::from(format!("chain-node-ring-{}", n.id)),
+                        Animation::new(Duration::from_millis(1050)).repeat(),
+                        move |el, t| {
+                            let start_angle = t * std::f32::consts::TAU;
+                            let sweep = std::f32::consts::TAU * 0.65;
+                            el.child(
+                                canvas(
+                                    move |_bounds, _window, _cx| {},
+                                    move |bounds, _, window, _| {
+                                        let cx_p = bounds.origin.x.as_f32()
+                                            + bounds.size.width.as_f32() * 0.5;
+                                        let cy_p = bounds.origin.y.as_f32()
+                                            + bounds.size.height.as_f32() * 0.5;
+                                        let r = bounds.size.width.as_f32() * 0.5 - 0.5;
+                                        let mut arc_pb = PathBuilder::stroke(px(1.8));
+                                        for i in 0..=18 {
+                                            let a = start_angle + (i as f32 / 18.0) * sweep;
+                                            let pt = point(
+                                                px(cx_p + r * a.cos()),
+                                                px(cy_p + r * a.sin()),
+                                            );
+                                            if i == 0 {
+                                                arc_pb.move_to(pt);
+                                            } else {
+                                                arc_pb.line_to(pt);
+                                            }
+                                        }
+                                        if let Ok(path) = arc_pb.build() {
+                                            window.paint_path(path, ring_color);
+                                        }
+                                    },
+                                )
+                                .size_full(),
+                            )
+                        },
+                    ),
+            );
+        }
         div()
             .id(SharedString::from(format!("chain-node-{}", n.id)))
             .w_full()
@@ -254,14 +337,7 @@ pub fn render_chain_stage(
             .cursor_pointer()
             .hover(move |s| s.border_color(pal.hairline_strong).bg(pal.hover_bg))
             .when(!n.enabled, |this| this.opacity(0.6))
-            .child(ui::avatar(
-                if n.config.avatar.is_empty() {
-                    None
-                } else {
-                    Some(n.config.avatar.as_str())
-                },
-                26.,
-            ))
+            .child(avatar_wrap)
             .child(
                 div()
                     .flex_1()
@@ -377,14 +453,48 @@ pub fn render_chain_stage(
                                 })
                                 .child(pill_text),
                         )
-                        .child(
-                            div()
+                        .child({
+                            let mut track = div()
+                                .relative()
                                 .w_full()
                                 .flex()
                                 .items_center()
                                 .child(div().flex_1().h(px(2.)).rounded(px(1.)).bg(line_color))
-                                .child(icons::icon("chevronRight", 12., line_color)),
-                        ),
+                                .child(icons::icon("chevronRight", 12., line_color));
+                            if active {
+                                let dur = if phase == "relaying" { 900 } else { 1450 };
+                                let edge_id = SharedString::from(format!(
+                                    "chain-conduit-comet-{}-{}",
+                                    parent_id, target.id
+                                ));
+                                track = track.child(
+                                    div()
+                                        .absolute()
+                                        .top(px(0.))
+                                        .bottom(px(0.))
+                                        .left(px(0.))
+                                        .right(px(10.))
+                                        .flex()
+                                        .items_center()
+                                        .with_animation(
+                                            edge_id,
+                                            Animation::new(Duration::from_millis(dur)).repeat(),
+                                            move |el, t| {
+                                                let alpha = (1.0 - (t - 0.5).abs() * 1.4).clamp(0.2, 1.0);
+                                                el.child(
+                                                    div()
+                                                        .absolute()
+                                                        .left(relative(t * 0.92))
+                                                        .size(px(7.))
+                                                        .rounded(px(3.5))
+                                                        .bg(with_alpha(pal.sky, alpha)),
+                                                )
+                                            },
+                                        ),
+                                );
+                            }
+                            track
+                        }),
                 );
             }
             flow = flow.child(conduit_stack);

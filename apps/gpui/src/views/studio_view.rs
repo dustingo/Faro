@@ -24,7 +24,7 @@ pub fn render_studio_view(
     let vh = viewport.height.as_f32();
     let rail = rail_width(vw);
     let content_w = (vw - rail).max(1.0);
-    let content_h = (vh - 64.0).max(1.0);
+    let content_h = (vh - 98.0).max(1.0);
     let canvas_w = content_w.min(content_h * 16.0 / 9.0);
     let canvas_h = (content_w * 9.0 / 16.0).min(content_h);
 

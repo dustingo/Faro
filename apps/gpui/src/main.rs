@@ -29,11 +29,13 @@ mod tray;
 mod ui;
 mod views;
 
-use gpui::{prelude::*, Bounds, KeyBinding, TitlebarOptions, WindowBounds, WindowOptions, px, size};
+use gpui::{prelude::*, Bounds, KeyBinding, Menu, MenuItem, OsAction, WindowBounds, WindowOptions, px, size};
+use gpui_component::input::{Copy, Cut, Paste, Redo, SelectAll, Undo};
 
 use crate::app::{
-    GlobalEscapeAction, NewBotAction, OpenPaletteAction, OpenSettingsAction, ShowInboxAction,
-    TerminalEscapeAction,
+    GlobalEscapeAction, NewBotAction, NextBotAction, OpenPaletteAction, OpenSettingsAction,
+    PrevBotAction, QuitAppAction, ShowAutomationsAction, ShowInboxAction, ShowStudioAction,
+    TerminalEscapeAction, ToggleThemeAction,
 };
 use crate::assets::AppAssets;
 use crate::bridge::Bridge;
@@ -66,15 +68,70 @@ fn main() {
         .with_assets(AppAssets)
         .run(move |cx: &mut gpui::App| {
             gpui_component::init(cx);
+            cx.on_action(|_: &QuitAppAction, cx| {
+                cx.quit();
+            });
             cx.bind_keys([
+                KeyBinding::new("cmd-q", QuitAppAction, None),
                 KeyBinding::new("cmd-k", OpenPaletteAction, None),
                 KeyBinding::new("cmd-f", OpenPaletteAction, None),
                 KeyBinding::new("ctrl-k", OpenPaletteAction, None),
                 KeyBinding::new("cmd-n", NewBotAction, None),
+                KeyBinding::new("cmd-1", ShowStudioAction, None),
+                KeyBinding::new("cmd-2", ShowInboxAction, None),
+                KeyBinding::new("cmd-3", ShowAutomationsAction, None),
                 KeyBinding::new("cmd-i", ShowInboxAction, None),
                 KeyBinding::new("cmd-,", OpenSettingsAction, None),
+                KeyBinding::new("alt-down", NextBotAction, None),
+                KeyBinding::new("alt-up", PrevBotAction, None),
                 KeyBinding::new("escape", GlobalEscapeAction, None),
                 KeyBinding::new("escape", TerminalEscapeAction, Some("Terminal")),
+            ]);
+            cx.set_menus([
+                Menu {
+                    name: "Faro".into(),
+                    disabled: false,
+                    items: vec![
+                        MenuItem::action("Settings…", OpenSettingsAction),
+                        MenuItem::separator(),
+                        MenuItem::action("Quit Faro", QuitAppAction),
+                    ],
+                },
+                Menu {
+                    name: "File".into(),
+                    disabled: false,
+                    items: vec![
+                        MenuItem::action("New Bot…", NewBotAction),
+                        MenuItem::action("Command Palette…", OpenPaletteAction),
+                    ],
+                },
+                Menu {
+                    name: "Edit".into(),
+                    disabled: false,
+                    items: vec![
+                        MenuItem::os_action("Undo", Undo, OsAction::Undo),
+                        MenuItem::os_action("Redo", Redo, OsAction::Redo),
+                        MenuItem::separator(),
+                        MenuItem::os_action("Cut", Cut, OsAction::Cut),
+                        MenuItem::os_action("Copy", Copy, OsAction::Copy),
+                        MenuItem::os_action("Paste", Paste, OsAction::Paste),
+                        MenuItem::os_action("Select All", SelectAll, OsAction::SelectAll),
+                    ],
+                },
+                Menu {
+                    name: "View".into(),
+                    disabled: false,
+                    items: vec![
+                        MenuItem::action("Watchroom", ShowStudioAction),
+                        MenuItem::action("Inbox", ShowInboxAction),
+                        MenuItem::action("Automations", ShowAutomationsAction),
+                        MenuItem::separator(),
+                        MenuItem::action("Toggle Theme", ToggleThemeAction),
+                        MenuItem::separator(),
+                        MenuItem::action("Previous Bot", PrevBotAction),
+                        MenuItem::action("Next Bot", NextBotAction),
+                    ],
+                },
             ]);
             cx.on_window_closed(|cx, _window_id| {
                 if cx.windows().is_empty() {
@@ -94,13 +151,9 @@ fn main() {
             let bounds = Bounds::centered(None, size(px(1120.), px(760.)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("Faro".into()),
-                    ..Default::default()
-                }),
                 window_min_size: Some(size(px(840.), px(580.))),
                 app_id: Some("io.faro.desktop".into()),
-                ..Default::default()
+                ..gpui_component::TitleBar::window_options()
             };
             cx.open_window(options, move |window, cx| {
                 let view = cx.new(|cx| {

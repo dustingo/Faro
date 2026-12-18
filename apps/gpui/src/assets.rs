@@ -1,4 +1,4 @@
-use std::{borrow::Cow, sync::Arc};
+use std::{borrow::Cow, sync::{Arc, LazyLock}};
 
 use gpui::{AssetSource, RenderImage, SharedString};
 
@@ -37,5 +37,13 @@ pub fn decode_image_bytes(bytes: &[u8]) -> Option<Arc<RenderImage>> {
     rgba_to_render_image(rgba.width(), rgba.height(), rgba.as_raw())
 }
 
-pub const OFFICE_DARK_BYTES: &[u8] = include_bytes!("../../gui/src/studio/assets/office-dark.webp");
-pub const OFFICE_LIGHT_BYTES: &[u8] = include_bytes!("../../gui/src/studio/assets/office-light.webp");
+pub const OFFICE_DARK_BYTES: &[u8] = include_bytes!("../assets/studio/office-dark.webp");
+pub const OFFICE_LIGHT_BYTES: &[u8] = include_bytes!("../assets/studio/office-light.webp");
+pub const APP_ICON_BYTES: &[u8] = include_bytes!("../assets/icons/128x128@2x.png");
+
+static APP_ICON_IMAGE: LazyLock<Option<Arc<RenderImage>>> =
+    LazyLock::new(|| decode_image_bytes(APP_ICON_BYTES));
+
+pub fn app_icon_image() -> Option<Arc<RenderImage>> {
+    APP_ICON_IMAGE.clone()
+}

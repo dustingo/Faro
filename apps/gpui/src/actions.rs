@@ -328,8 +328,27 @@ impl AppState {
                         ts: now,
                     },
                 );
+                if let Some(to_run_id) = ev.to_run_id.filter(|&id| id > 0) {
+                    self.hydrating_runs.insert(ev.to_bot_id.clone(), to_run_id);
+                    self.bridge.read_run(ev.to_bot_id.clone(), to_run_id);
+                    if self
+                        .active_bot()
+                        .map(|b| b.id == ev.to_bot_id)
+                        .unwrap_or(false)
+                        && self.selected_snapshot.is_none()
+                    {
+                        self.expanded_finding_id = None;
+                        self.bridge.mark_run(
+                            ev.to_bot_id.clone(),
+                            to_run_id,
+                            Some(true),
+                            None,
+                        );
+                    }
+                }
                 self.bridge.bootstrap();
                 self.bridge.refresh_entries();
+                self.sync_studio(cx);
                 let key = edge_key.clone();
                 let to_id = ev.to_bot_id.clone();
                 delay(cx, 4200, move |this, cx| {
@@ -345,6 +364,7 @@ impl AppState {
             "chain_completed" => {
                 self.bridge.bootstrap();
                 self.bridge.refresh_entries();
+                self.sync_studio(cx);
             }
             _ => {}
         }
@@ -1033,6 +1053,7 @@ impl AppState {
                 }
             }
             ContextAction::ShowExecutionDetails => {
+                self.execution_details_open = true;
                 cx.notify();
             }
             ContextAction::AskDeleteRun { bot_id, run_id } => {

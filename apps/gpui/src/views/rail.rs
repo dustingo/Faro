@@ -1,10 +1,13 @@
 use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    div, px, AnyElement, Context, FontWeight, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, StatefulInteractiveElement, Styled, Window,
+    canvas, div, point, px, quad, size, Animation, AnimationExt, AnyElement, BorderStyle, Bounds,
+    Context, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement, PathBuilder,
+    Rgba, SharedString, StatefulInteractiveElement, Styled, Window,
 };
+use gpui_component::scroll::ScrollableElement;
 
 use crate::i18n::{t, t_en, UiLanguage};
 use crate::icons;
@@ -111,26 +114,32 @@ pub fn render_rail(app: &AppState, window: &mut Window, cx: &mut Context<AppStat
                 .child("Faro"),
         )
         .child(
-            ui::icon_button("rail-commands", "search", 16., &pal, Some(pal.ink_secondary))
-                .on_click(cx.listener(|this, _ev, window, cx| {
-                    this.open_command_palette(window, cx);
-                })),
+            ui::with_tooltip(
+                ui::icon_button("rail-commands", "search", 16., &pal, Some(pal.ink_secondary))
+                    .on_click(cx.listener(|this, _ev, window, cx| {
+                        this.open_command_palette(window, cx);
+                    })),
+                t_en(lang, "命令面板 (⌘K)", "Command palette (⌘K)"),
+            ),
         )
         .child(
-            ui::icon_button(
-                "rail-theme",
-                if app.theme == theme::ThemeKind::Dark {
-                    "sun"
-                } else {
-                    "moon"
-                },
-                15.,
-                &pal,
-                Some(pal.ink_secondary),
-            )
-            .on_click(cx.listener(|this, _ev, _window, cx| {
-                this.toggle_theme(cx);
-            })),
+            ui::with_tooltip(
+                ui::icon_button(
+                    "rail-theme",
+                    if app.theme == theme::ThemeKind::Dark {
+                        "sun"
+                    } else {
+                        "moon"
+                    },
+                    15.,
+                    &pal,
+                    Some(pal.ink_secondary),
+                )
+                .on_click(cx.listener(|this, _ev, _window, cx| {
+                    this.toggle_theme(cx);
+                })),
+                t_en(lang, "切换主题", "Toggle theme"),
+            ),
         );
 
     // ---- studio tiles (inbox + watchroom; learning center removed) ----
@@ -254,6 +263,7 @@ pub fn render_rail(app: &AppState, window: &mut Window, cx: &mut Context<AppStat
                 &bot_map,
                 bot,
                 0,
+                true,
                 &mut visited,
                 &groups.children_by_parent,
                 active_bot_id.as_deref(),
@@ -280,6 +290,7 @@ pub fn render_rail(app: &AppState, window: &mut Window, cx: &mut Context<AppStat
                 &bot_map,
                 bot,
                 0,
+                true,
                 &mut visited,
                 &groups.children_by_parent,
                 active_bot_id.as_deref(),
@@ -296,6 +307,7 @@ pub fn render_rail(app: &AppState, window: &mut Window, cx: &mut Context<AppStat
                     &bot_map,
                     bot,
                     0,
+                    true,
                     &mut visited,
                     &groups.children_by_parent,
                     active_bot_id.as_deref(),
@@ -350,21 +362,24 @@ pub fn render_rail(app: &AppState, window: &mut Window, cx: &mut Context<AppStat
                 })),
         )
         .child(
-            ui::icon_button("rail-new-bot", "plus", 19., &pal, Some(pal.ink_secondary))
-                .on_click(cx.listener(|this, _ev, _window, cx| {
-                    this.open_create_bot_modal_request(cx);
-                })),
+            ui::with_tooltip(
+                ui::icon_button("rail-new-bot", "plus", 19., &pal, Some(pal.ink_secondary))
+                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                        this.open_create_bot_modal_request(cx);
+                    })),
+                t_en(lang, "新建 Bot (⌘N)", "New Bot (⌘N)"),
+            ),
         );
 
     let bots_scroll = div()
-        .id("rail-bots-scroll")
         .flex_1()
         .min_h(px(0.))
-        .overflow_y_scroll()
         .px(px(10.))
         .pt(px(6.))
         .pb(px(12.))
-        .child(bot_tree);
+        .child(bot_tree)
+        .overflow_y_scrollbar()
+        .id("rail-bots-scroll");
 
     let footer = div()
         .flex()
@@ -433,6 +448,357 @@ pub fn render_rail(app: &AppState, window: &mut Window, cx: &mut Context<AppStat
         .into_any_element()
 }
 
+fn with_alpha(c: Rgba, alpha: f32) -> Rgba {
+    Rgba { a: alpha, ..c }
+}
+
+fn render_rail_avatar(
+    bot_id: &str,
+    avatar_id: Option<&str>,
+    rail_state: &str,
+    is_relay_active: bool,
+    pal: &Palette,
+) -> AnyElement {
+    let avatar_el = ui::avatar(avatar_id, 35.);
+    let active_color = if is_relay_active || rail_state == "sending" || rail_state == "receiving" {
+        pal.sky
+    } else if rail_state == "running" {
+        pal.amber
+    } else if rail_state == "done" {
+        pal.ok
+    } else if rail_state == "attention" {
+        pal.crit
+    } else {
+        return div()
+            .size(px(39.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_shrink_0()
+            .child(avatar_el)
+            .into_any_element();
+    };
+
+    let mut wrap = div()
+        .relative()
+        .size(px(39.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .child(avatar_el);
+
+    if rail_state == "sending" || rail_state == "receiving" {
+        let anim_id = SharedString::from(format!("rail-avatar-wave-{bot_id}-{rail_state}"));
+        wrap = wrap.child(
+            div()
+                .absolute()
+                .inset_0()
+                .with_animation(
+                    anim_id,
+                    Animation::new(Duration::from_millis(950)).repeat(),
+                    move |el, t| {
+                        let pad = -t * 3.0;
+                        let alpha = (1.0 - t) * 0.85;
+                        el.child(
+                            div()
+                                .absolute()
+                                .top(px(pad))
+                                .bottom(px(pad))
+                                .left(px(pad))
+                                .right(px(pad))
+                                .rounded(px(12. + t * 2.))
+                                .border(px(1.8))
+                                .border_color(with_alpha(active_color, alpha)),
+                        )
+                    },
+                ),
+        );
+    } else if rail_state == "running" {
+        let anim_id = SharedString::from(format!("rail-avatar-orbit-{bot_id}"));
+        wrap = wrap.child(
+            div()
+                .absolute()
+                .inset_0()
+                .with_animation(
+                    anim_id,
+                    Animation::new(Duration::from_millis(1100)).repeat(),
+                    move |el, t| {
+                        let start_angle = t * std::f32::consts::TAU;
+                        let sweep = std::f32::consts::TAU * 0.62;
+                        el.child(
+                            canvas(
+                                move |_bounds, _window, _cx| {},
+                                move |bounds, _, window, _| {
+                                    let cx_p = bounds.origin.x.as_f32()
+                                        + bounds.size.width.as_f32() * 0.5;
+                                    let cy_p = bounds.origin.y.as_f32()
+                                        + bounds.size.height.as_f32() * 0.5;
+                                    let r = bounds.size.width.as_f32() * 0.5 - 0.5;
+                                    let mut track_pb = PathBuilder::stroke(px(1.5));
+                                    for i in 0..=24 {
+                                        let a = (i as f32 / 24.0) * std::f32::consts::TAU;
+                                        let pt = point(px(cx_p + r * a.cos()), px(cy_p + r * a.sin()));
+                                        if i == 0 {
+                                            track_pb.move_to(pt);
+                                        } else {
+                                            track_pb.line_to(pt);
+                                        }
+                                    }
+                                    if let Ok(path) = track_pb.build() {
+                                        window.paint_path(path, with_alpha(active_color, 0.22));
+                                    }
+
+                                    let mut arc_pb = PathBuilder::stroke(px(2.0));
+                                    for i in 0..=18 {
+                                        let a = start_angle + (i as f32 / 18.0) * sweep;
+                                        let pt = point(px(cx_p + r * a.cos()), px(cy_p + r * a.sin()));
+                                        if i == 0 {
+                                            arc_pb.move_to(pt);
+                                        } else {
+                                            arc_pb.line_to(pt);
+                                        }
+                                    }
+                                    if let Ok(path) = arc_pb.build() {
+                                        window.paint_path(path, active_color);
+                                    }
+                                },
+                            )
+                            .size_full(),
+                        )
+                    },
+                ),
+        );
+    } else if rail_state == "done" {
+        wrap = wrap.child(
+            div()
+                .absolute()
+                .inset_0()
+                .rounded(px(12.))
+                .border(px(2.))
+                .border_color(active_color),
+        );
+    } else if rail_state == "attention" {
+        wrap = wrap.child(
+            div()
+                .absolute()
+                .inset_0()
+                .rounded(px(12.))
+                .border(px(1.5))
+                .border_color(with_alpha(active_color, 0.8)),
+        );
+    }
+
+    wrap.into_any_element()
+}
+
+fn render_radar_dot(bot_id: &str, color: Rgba, fast: bool) -> AnyElement {
+    let dur = if fast { 750 } else { 1150 };
+    div()
+        .relative()
+        .size(px(12.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .with_animation(
+                    SharedString::from(format!("rail-dot-pulse-{bot_id}")),
+                    Animation::new(Duration::from_millis(dur)).repeat(),
+                    move |el, t| {
+                        let d = 6.0 + t * 6.0;
+                        let alpha = (1.0 - t) * 0.55;
+                        el.flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .size(px(d))
+                                    .rounded(px(d * 0.5))
+                                    .bg(with_alpha(color, alpha)),
+                            )
+                    },
+                ),
+        )
+        .child(div().size(px(6.)).rounded(px(3.)).bg(color))
+        .into_any_element()
+}
+
+fn render_chain_elbow(
+    bot_id: &str,
+    is_last_child: bool,
+    is_highlighted: bool,
+    relay_phase: &str,
+    pal: &Palette,
+) -> AnyElement {
+    let is_relay_active = relay_phase == "relaying" || relay_phase == "streaming";
+    let stroke_color = if is_relay_active {
+        pal.sky
+    } else if relay_phase == "done" {
+        pal.ok
+    } else if is_highlighted {
+        with_alpha(pal.sky, 0.65)
+    } else {
+        pal.hairline_strong
+    };
+    let stroke_w = if is_relay_active || relay_phase == "done" {
+        2.0
+    } else {
+        1.5
+    };
+
+    let hairline_strong = pal.hairline_strong;
+    let sky = pal.sky;
+    let paint_elbow = move |comet_t: Option<f32>| {
+        canvas(
+            move |_bounds, _window, _cx| {},
+            move |bounds, _, window, _| {
+                let x0 = bounds.origin.x.as_f32() + 6.5;
+                let y_top = bounds.origin.y.as_f32() - 2.0;
+                let y_mid = bounds.origin.y.as_f32() + bounds.size.height.as_f32() * 0.5;
+                let x_end = bounds.origin.x.as_f32() + bounds.size.width.as_f32() - 2.0;
+                let r = 6.0_f32.min((x_end - x0) * 0.6).max(2.0);
+
+                let mut pb = PathBuilder::stroke(px(stroke_w));
+                pb.move_to(point(px(x0), px(y_top)));
+                pb.line_to(point(px(x0), px(y_mid - r)));
+                pb.curve_to(point(px(x0 + r), px(y_mid)), point(px(x0), px(y_mid)));
+                pb.line_to(point(px(x_end), px(y_mid)));
+                if let Ok(path) = pb.build() {
+                    window.paint_path(path, stroke_color);
+                }
+
+                if !is_last_child {
+                    let mut cont_pb = PathBuilder::stroke(px(1.5));
+                    cont_pb.move_to(point(px(x0), px(y_mid - r)));
+                    cont_pb.line_to(point(
+                        px(x0),
+                        px(bounds.origin.y.as_f32() + bounds.size.height.as_f32() + 4.0),
+                    ));
+                    if let Ok(path) = cont_pb.build() {
+                        window.paint_path(path, hairline_strong);
+                    }
+                }
+
+                let mut arrow_pb = PathBuilder::stroke(px(stroke_w));
+                arrow_pb.move_to(point(px(x_end - 3.5), px(y_mid - 2.5)));
+                arrow_pb.line_to(point(px(x_end), px(y_mid)));
+                arrow_pb.line_to(point(px(x_end - 3.5), px(y_mid + 2.5)));
+                if let Ok(path) = arrow_pb.build() {
+                    window.paint_path(path, stroke_color);
+                }
+
+                if let Some(t) = comet_t {
+                    let (cx_p, cy_p) = if t < 0.45 {
+                        let u = t / 0.45;
+                        (x0, y_top + u * ((y_mid - r) - y_top))
+                    } else if t < 0.65 {
+                        let u = (t - 0.45) / 0.20;
+                        let inv = 1.0 - u;
+                        let qx = inv * inv * x0 + 2.0 * inv * u * x0 + u * u * (x0 + r);
+                        let qy = inv * inv * (y_mid - r) + 2.0 * inv * u * y_mid + u * u * y_mid;
+                        (qx, qy)
+                    } else {
+                        let u = (t - 0.65) / 0.35;
+                        (x0 + r + u * (x_end - (x0 + r)), y_mid)
+                    };
+                    let halo = Bounds {
+                        origin: point(px(cx_p - 4.5), px(cy_p - 4.5)),
+                        size: size(px(9.0), px(9.0)),
+                    };
+                    window.paint_quad(quad(
+                        halo,
+                        px(4.5),
+                        with_alpha(sky, 0.34),
+                        px(0.),
+                        crate::theme::clear(),
+                        BorderStyle::Solid,
+                    ));
+                    let core = Bounds {
+                        origin: point(px(cx_p - 2.5), px(cy_p - 2.5)),
+                        size: size(px(5.0), px(5.0)),
+                    };
+                    window.paint_quad(quad(
+                        core,
+                        px(2.5),
+                        sky,
+                        px(0.),
+                        crate::theme::clear(),
+                        BorderStyle::Solid,
+                    ));
+                }
+            },
+        )
+        .size_full()
+    };
+
+    let container = div().w(px(18.)).min_h(px(56.)).h_full().flex_shrink_0();
+    if is_relay_active {
+        let dur = if relay_phase == "relaying" { 950 } else { 1500 };
+        container
+            .child(
+                div().size_full().with_animation(
+                    SharedString::from(format!("rail-elbow-comet-{bot_id}")),
+                    Animation::new(Duration::from_millis(dur)).repeat(),
+                    move |el, t| el.child(paint_elbow(Some(t))),
+                ),
+            )
+            .into_any_element()
+    } else {
+        container.child(paint_elbow(None)).into_any_element()
+    }
+}
+
+fn subtree_stats(
+    bot_id: &str,
+    app: &AppState,
+    data: &RailNodeData,
+    children_by_parent: &HashMap<String, Vec<BotRecord>>,
+    seen: &mut HashSet<String>,
+) -> (usize, bool) {
+    let Some(children) = children_by_parent.get(bot_id) else {
+        return (0, false);
+    };
+    let mut count = 0usize;
+    let mut active = false;
+    for child in children {
+        if !seen.insert(child.id.clone()) {
+            continue;
+        }
+        count += 1;
+        if app.running_bots.contains(&child.id)
+            || app.node_pulse.contains_key(&child.id)
+            || data
+                .relays
+                .values()
+                .any(|r| r.from_bot_id == child.id || r.to_bot_id == child.id)
+        {
+            active = true;
+        }
+        let (sub_c, sub_a) = subtree_stats(&child.id, app, data, children_by_parent, seen);
+        count += sub_c;
+        active |= sub_a;
+    }
+    (count, active)
+}
+
+fn mark_subtree_visited(
+    children: &[BotRecord],
+    children_by_parent: &HashMap<String, Vec<BotRecord>>,
+    visited: &mut HashSet<String>,
+) {
+    for c in children {
+        if visited.insert(c.id.clone()) {
+            if let Some(sub) = children_by_parent.get(&c.id) {
+                mark_subtree_visited(sub, children_by_parent, visited);
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_rail_node(
     app: &AppState,
@@ -440,6 +806,7 @@ fn render_rail_node(
     bot_map: &HashMap<String, BotRecord>,
     bot: &BotRecord,
     depth: usize,
+    is_last_child: bool,
     visited: &mut HashSet<String>,
     children_by_parent: &HashMap<String, Vec<BotRecord>>,
     active_bot_id: Option<&str>,
@@ -460,9 +827,8 @@ fn render_rail_node(
         .as_ref()
         .and_then(|up| data.relays.get(&format!("{up}->{}", bot.id)));
     let pulse = app.node_pulse.get(&bot.id);
-    let is_relay_active = relay
-        .map(|r| r.phase == "relaying" || r.phase == "streaming")
-        .unwrap_or(false);
+    let relay_phase = relay.map(|r| r.phase.as_str()).unwrap_or("");
+    let is_relay_active = relay_phase == "relaying" || relay_phase == "streaming";
     let has_current_issue =
         current_attn > 0 || matches!(bot.last_status.as_deref(), Some("failed") | Some("partial"));
     let rail_state = if !bot.enabled && !is_running {
@@ -489,6 +855,12 @@ fn render_rail_node(
         "paused" => t(lang, "已暂停"),
         _ => t(lang, "待命"),
     };
+    let elapsed = app
+        .running_started_at
+        .get(&bot.id)
+        .copied()
+        .map(format_elapsed_seconds)
+        .unwrap_or_else(|| "0s".into());
     let plain_excerpt = latest
         .map(|r| {
             crate::markdown::strip_markdown_excerpt(Some(
@@ -500,8 +872,16 @@ fn render_rail_node(
             ))
         })
         .unwrap_or_default();
-    let sub_text = if is_running {
-        t(lang, "运行中")
+    let sub_text = if rail_state == "sending" {
+        t_en(lang, "传递信号 →", "Sending signal →")
+    } else if rail_state == "receiving" && is_running {
+        format!("{} · {}", t_en(lang, "协同执行中", "Chained run"), elapsed)
+    } else if rail_state == "receiving" {
+        t_en(lang, "接收协同…", "Receiving handoff…")
+    } else if is_running {
+        format!("{} · {}", t(lang, "运行中"), elapsed)
+    } else if rail_state == "done" {
+        t_en(lang, "✓ 协同完成", "✓ Chain done")
     } else if current_attn > 0 {
         if lang == UiLanguage::En {
             format!("{current_attn} current issue{}", if current_attn > 1 { "s" } else { "" })
@@ -531,7 +911,11 @@ fn render_rail_node(
             type_label
         }
     };
-    let sub_color = if is_running {
+    let sub_color = if is_relay_active || rail_state == "sending" || rail_state == "receiving" {
+        pal.sky
+    } else if rail_state == "done" {
+        pal.ok
+    } else if is_running {
         pal.amber
     } else if current_attn > 0 {
         pal.ink_secondary
@@ -543,35 +927,150 @@ fn render_rail_node(
         "sending" | "receiving" => pal.sky,
         "done" => pal.ok,
         "attention" => pal.crit,
+        "running" if is_relay_active => pal.sky,
         "running" => pal.amber,
         _ => pal.ink_muted,
     };
 
+    let row_bg = if is_relay_active || rail_state == "sending" || rail_state == "receiving" {
+        pal.sky_tint
+    } else if rail_state == "running" {
+        pal.amber_tint
+    } else if rail_state == "done" {
+        with_alpha(pal.ok, 0.08)
+    } else if is_selected {
+        pal.active_bg
+    } else {
+        crate::theme::clear()
+    };
+    let row_border = if is_relay_active || rail_state == "sending" || rail_state == "receiving" {
+        with_alpha(pal.sky, 0.38)
+    } else if rail_state == "running" {
+        with_alpha(pal.amber, 0.38)
+    } else if rail_state == "done" {
+        with_alpha(pal.ok, 0.34)
+    } else if is_selected {
+        pal.hairline
+    } else {
+        crate::theme::clear()
+    };
+
+    let accent_bar: Option<AnyElement> = match rail_state {
+        "sending" | "receiving" => Some(
+            div()
+                .absolute()
+                .left(px(2.))
+                .top(px(8.))
+                .bottom(px(8.))
+                .w(px(3.))
+                .rounded(px(2.))
+                .bg(pal.sky)
+                .with_animation(
+                    SharedString::from(format!("rail-accent-sky-{}", bot.id)),
+                    Animation::new(Duration::from_millis(850)).repeat(),
+                    |el, t| {
+                        let op = 0.55 + 0.45 * (0.5 - 0.5 * (t * std::f32::consts::TAU).cos());
+                        el.opacity(op)
+                    },
+                )
+                .into_any_element(),
+        ),
+        "running" => {
+            let bar_color = if is_relay_active { pal.sky } else { pal.amber };
+            Some(
+                div()
+                    .absolute()
+                    .left(px(2.))
+                    .top(px(8.))
+                    .bottom(px(8.))
+                    .w(px(3.))
+                    .rounded(px(2.))
+                    .bg(bar_color)
+                    .with_animation(
+                        SharedString::from(format!("rail-accent-run-{}", bot.id)),
+                        Animation::new(Duration::from_millis(1200)).repeat(),
+                        |el, t| {
+                            let op = 0.5 + 0.5 * (0.5 - 0.5 * (t * std::f32::consts::TAU).cos());
+                            el.opacity(op)
+                        },
+                    )
+                    .into_any_element(),
+            )
+        }
+        "done" => Some(
+            div()
+                .absolute()
+                .left(px(2.))
+                .top(px(8.))
+                .bottom(px(8.))
+                .w(px(3.))
+                .rounded(px(2.))
+                .bg(pal.ok)
+                .into_any_element(),
+        ),
+        "attention" => Some(
+            div()
+                .absolute()
+                .left(px(2.))
+                .top(px(8.))
+                .bottom(px(8.))
+                .w(px(3.))
+                .rounded(px(2.))
+                .bg(pal.crit)
+                .into_any_element(),
+        ),
+        _ => None,
+    };
+
+    let avatar_id = if bot.config.avatar.is_empty() {
+        None
+    } else {
+        Some(bot.config.avatar.as_str())
+    };
+    let child_bots: Vec<BotRecord> = children_by_parent
+        .get(&bot.id)
+        .map(|list| {
+            list.iter()
+                .filter(|c| !visited.contains(&c.id))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    let (descendant_count, subtree_active) = if child_bots.is_empty() {
+        (0, false)
+    } else {
+        let mut seen = visited.clone();
+        subtree_stats(&bot.id, app, data, children_by_parent, &mut seen)
+    };
+    let is_collapsed =
+        !child_bots.is_empty() && app.collapsed_chains.contains(&bot.id) && !subtree_active;
+
     let mut item = div()
         .id(gpui::SharedString::from(format!("rail-bot-{}", bot.id)))
-        .w_full()
+        .relative()
+        .flex_1()
+        .min_w(px(0.))
         .min_h(px(56.))
-        .px(px(10.))
-        .py(px(10.))
+        .pl(px(12.))
+        .pr(px(10.))
+        .py(px(8.))
         .rounded(px(13.))
+        .border_1()
+        .border_color(row_border)
         .flex()
         .items_center()
-        .gap(px(11.))
+        .gap(px(10.))
         .cursor_pointer()
-        .bg(match rail_state {
-            "running" => pal.amber_tint,
-            _ if is_selected => pal.active_bg,
-            _ => crate::theme::clear(),
-        })
+        .bg(row_bg)
         .hover(move |s| s.bg(pal.hover_bg))
         .when(!bot.enabled && !is_running, |this| this.opacity(0.65))
-        .child(ui::avatar(
-            if bot.config.avatar.is_empty() {
-                None
-            } else {
-                Some(bot.config.avatar.as_str())
-            },
-            35.,
+        .when_some(accent_bar, |this, bar| this.child(bar))
+        .child(render_rail_avatar(
+            &bot.id,
+            avatar_id,
+            rail_state,
+            is_relay_active,
+            pal,
         ))
         .child(
             div()
@@ -594,7 +1093,7 @@ fn render_rail_node(
                                 .text_ellipsis()
                                 .whitespace_nowrap()
                                 .text_size(px(14.))
-                                .font_weight(if is_selected {
+                                .font_weight(if is_selected || is_running {
                                     FontWeight::SEMIBOLD
                                 } else {
                                     FontWeight::MEDIUM
@@ -602,11 +1101,68 @@ fn render_rail_node(
                                 .text_color(pal.ink)
                                 .child(bot.name.clone()),
                         )
+                        .when(!child_bots.is_empty(), |this| {
+                            let toggle_id = bot.id.clone();
+                            this.child(
+                                ui::with_tooltip(
+                                    div()
+                                        .id(SharedString::from(format!("rail-chain-toggle-{}", bot.id)))
+                                        .h(px(18.))
+                                        .px(px(5.))
+                                        .rounded(px(5.))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(2.))
+                                        .bg(pal.pill_bg)
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(pal.active_bg))
+                                        .child(icons::icon(
+                                            if is_collapsed {
+                                                "chevronRight"
+                                            } else {
+                                                "chevronDown"
+                                            },
+                                            11.,
+                                            pal.ink_muted,
+                                        ))
+                                        .when(is_collapsed && descendant_count > 0, |this| {
+                                            this.child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .text_color(pal.ink_muted)
+                                                    .child(format!("+{descendant_count}")),
+                                            )
+                                        })
+                                        .on_mouse_down(MouseButton::Left, |_ev, _window, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                            if this.collapsed_chains.contains(&toggle_id) {
+                                                this.collapsed_chains.remove(&toggle_id);
+                                            } else {
+                                                this.collapsed_chains.insert(toggle_id.clone());
+                                            }
+                                            cx.notify();
+                                        })),
+                                    t_en(lang, "折叠/展开下游联动", "Collapse/expand chain"),
+                                ),
+                            )
+                        })
                         .child(if show_live_dot {
+                            render_radar_dot(
+                                &bot.id,
+                                dot_color,
+                                rail_state == "sending" || rail_state == "receiving",
+                            )
+                        } else if rail_state == "done" {
                             div()
-                                .size(px(7.))
-                                .rounded(px(3.5))
-                                .bg(dot_color)
+                                .px(px(5.))
+                                .rounded(px(6.))
+                                .bg(pal.ok_tint)
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(pal.ok)
+                                .child("✓")
                                 .into_any_element()
                         } else if !is_running && hist_attn > 0 {
                             div()
@@ -626,7 +1182,7 @@ fn render_rail_node(
                         .overflow_hidden()
                         .text_ellipsis()
                         .whitespace_nowrap()
-                        .text_size(px(13.))
+                        .text_size(px(12.5))
                         .text_color(sub_color)
                         .child(if rail_state == "paused" {
                             rail_state_label.clone()
@@ -635,16 +1191,6 @@ fn render_rail_node(
                         }),
                 ),
         );
-    if rail_state == "attention" {
-        item = item.child(
-            div()
-                .w(px(2.))
-                .h(px(28.))
-                .rounded(px(1.))
-                .bg(pal.crit)
-                .flex_shrink_0(),
-        );
-    }
     let bot_id = bot.id.clone();
     let bot_for_menu = bot.clone();
     item = item
@@ -670,54 +1216,34 @@ fn render_rail_node(
         );
 
     let mut node_children: Vec<AnyElement> = Vec::new();
-    if up_id.is_some() {
-        let elbow_color = if is_relay_active { pal.sky } else { pal.hairline_strong };
-        node_children.push(
-            div()
-                .w(px(16.))
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    div()
-                        .w(px(1.))
-                        .h(px(38.))
-                        .bg(elbow_color)
-                        .child(
-                            div()
-                                .w(px(5.))
-                                .h(px(5.))
-                                .rounded(px(2.5))
-                                .bg(elbow_color)
-                                .ml(px(-2.)),
-                        ),
-                )
-                .into_any_element(),
-        );
+    if let Some(up) = up_id.as_ref() {
+        let is_highlighted = is_selected || active_bot_id == Some(up.as_str());
+        node_children.push(render_chain_elbow(
+            &bot.id,
+            is_last_child,
+            is_highlighted,
+            relay_phase,
+            pal,
+        ));
     }
     node_children.push(item.into_any_element());
 
-    let child_bots: Vec<BotRecord> = children_by_parent
-        .get(&bot.id)
-        .map(|list| {
-            list.iter()
-                .filter(|c| !visited.contains(&c.id))
-                .cloned()
-                .collect()
-        })
-        .unwrap_or_default();
     let children_el = if child_bots.is_empty() {
+        div().into_any_element()
+    } else if is_collapsed {
+        mark_subtree_visited(&child_bots, children_by_parent, visited);
         div().into_any_element()
     } else {
         let mut child_els = Vec::new();
-        for child in &child_bots {
+        let total = child_bots.len();
+        for (idx, child) in child_bots.iter().enumerate() {
             child_els.push(render_rail_node(
                 app,
                 data,
                 bot_map,
                 child,
                 depth + 1,
+                idx + 1 == total,
                 visited,
                 children_by_parent,
                 active_bot_id,
@@ -730,14 +1256,14 @@ fn render_rail_node(
             .flex()
             .flex_col()
             .gap(px(4.))
-            .pl(px(if depth >= 2 { 6. } else { 12. }))
+            .pl(px(if depth >= 2 { 6. } else { 10. }))
             .children(child_els)
             .into_any_element()
     };
     div()
         .flex()
         .flex_col()
-        .child(div().flex().items_center().children(node_children))
+        .child(div().flex().items_stretch().children(node_children))
         .child(children_el)
         .into_any_element()
 }
