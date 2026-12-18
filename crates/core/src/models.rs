@@ -204,7 +204,7 @@ pub struct BotConfig {
 pub struct ChainTrigger {
     pub enabled: bool,
     pub upstream_bot_id: String,
-    /// "on_attention" | "on_findings" | "on_failure" | "always"
+    /// "on_attention" | "on_success" | "on_findings" | "on_failure" | "always"
     pub when: String,
 }
 

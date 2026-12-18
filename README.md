@@ -20,7 +20,7 @@ Run lightweight scripts on a schedule, wake local AI CLIs when something breaks,
 
 ### 1. Chained Bots that save tokens and act fast
 
-There is no reason to wake a frontier model every five minutes just to check if a service is healthy. Let a zero-cost shell script or HTTP probe watch your metrics first, and only hand off to an AI Bot when a threshold breaks, new findings appear, or a job fails. Multi-hop handoffs let one Bot diagnose the issue while another summarizes it for your team chat.
+There is no reason to wake a frontier model every five minutes just to check if a service is healthy. Let a zero-cost shell script or HTTP probe watch your metrics first, and only hand off to an AI Bot when a threshold breaks, new findings appear, or a job fails. Multi-hop handoffs let one Bot diagnose the issue while another summarizes it for your team chat. Each link chooses its trigger rule: on attention, only on success (no errors), on findings, on failure, or after every run—so a failed Build never triggers Push.
 
 ### 2. A refined inbox and a live overview
 

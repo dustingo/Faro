@@ -277,6 +277,7 @@ const UI_TEXT = {
 
 const WHEN_LABELS = {
   on_attention: { zh: "异常时", en: "On alert" },
+  on_success: { zh: "仅成功时", en: "On success" },
   on_findings: { zh: "有新发现", en: "On findings" },
   on_failure: { zh: "失败时", en: "On failure" },
   always: { zh: "完成后", en: "Always" },
@@ -293,8 +294,8 @@ const FLOW_SCENARIOS = {
       },
       {
         title: "2. 触发条件到了自动交棒",
-        desc: "下游 Bot 只需选好上游与触发时机（异常时 / 有新发现 / 失败时 / 完成后），保存时自动防止死循环。",
-        code: "disk-watch -> analyst\ntrigger: on alert\npass: alert reason + diff",
+        desc: "下游 Bot 只需选好上游与触发时机（异常时 / 仅成功时 / 有新发现 / 失败时 / 完成后）；例如「构建打包」成功完成才触发「推送」，构建失败则自动跳过。保存时自动防止死循环。",
+        code: "disk-watch -> analyst\ntrigger: on alert\nbuild -> push: on_success (skip on error)",
         tone: "gold",
       },
       {
@@ -313,8 +314,8 @@ const FLOW_SCENARIOS = {
       },
       {
         title: "2. Hand off when conditions match",
-        desc: "Downstream Bots pick an upstream Bot and trigger rule (on alert, findings, failure, or always) with cycle checks.",
-        code: "disk-watch -> analyst\ntrigger: on alert\npass: alert reason + diff",
+        desc: "Downstream Bots pick an upstream Bot and trigger rule (on alert, on success, findings, failure, or always); for example, Push runs only after Build succeeds and is skipped on failure. Cycle checks happen on save.",
+        code: "disk-watch -> analyst\ntrigger: on alert\nbuild -> push: on_success (skip on error)",
         tone: "gold",
       },
       {

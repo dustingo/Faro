@@ -123,11 +123,24 @@ pub fn should_trigger_downstream(when: &str, upstream_run: &BotRunRecord) -> (bo
     let is_failure = upstream_run.status == "failed"
         || upstream_run.status == "partial"
         || upstream_run.all_sources_failed;
+    let is_clean_success = upstream_run.status == "ok"
+        && !upstream_run.all_sources_failed
+        && upstream_run
+            .error
+            .as_deref()
+            .is_none_or(|err| err.trim().is_empty());
     let has_findings = upstream_run.focus_count + upstream_run.secondary_count > 0;
     let agent_changed = upstream_run.status == "ok" && delta == Some("changed");
 
     match when.trim() {
         "always" => (true, "上游执行完成".to_string()),
+        "on_success" => {
+            if is_clean_success {
+                (true, "上游执行成功且无报错".to_string())
+            } else {
+                (false, "上游未成功完成（仅成功时触发）".to_string())
+            }
+        }
         "on_failure" => {
             if is_failure {
                 (true, "上游出现失败/部分异常".to_string())
@@ -598,5 +611,83 @@ mod tests {
         let ctx = build_chain_context(&bot, &run, 88, 1, "上游执行完成");
         assert!(ctx.delta_markdown.contains("disk usage 72%"));
         assert!(ctx.delta_markdown.contains("load avg 1.45"));
+    }
+
+    fn run_with(status: &str) -> BotRunRecord {
+        BotRunRecord {
+            id: 1,
+            bot_id: "upstream".into(),
+            schedule_id: None,
+            trigger_type: "schedule".into(),
+            started_at: String::new(),
+            finished_at: String::new(),
+            status: status.into(),
+            digest_date: String::new(),
+            window_start: String::new(),
+            window_end: String::new(),
+            focus_count: 0,
+            secondary_count: 0,
+            all_sources_failed: false,
+            output: BotRunOutput {
+                kind: "observation".into(),
+                title: String::new(),
+                summary: String::new(),
+                item_count: 0,
+                markdown: String::new(),
+                payload: json!({}),
+            },
+            deliveries: vec![],
+            error: None,
+            parent_run_id: None,
+            parent_bot_id: None,
+            root_run_id: None,
+            chain_depth: 0,
+        }
+    }
+
+    #[test]
+    fn on_success_triggers_only_for_clean_successful_runs() {
+        let ok = run_with("ok");
+        let (should, reason) = should_trigger_downstream("on_success", &ok);
+        assert!(should);
+        assert!(reason.contains("成功"));
+
+        // Findings on a successful run do not block a success-only handoff.
+        let mut ok_with_findings = run_with("ok");
+        ok_with_findings.focus_count = 2;
+        ok_with_findings.secondary_count = 1;
+        assert!(should_trigger_downstream("on_success", &ok_with_findings).0);
+
+        // Any error status, failed sources, or recorded error skips the downstream.
+        for status in ["failed", "partial", "skipped"] {
+            let run = run_with(status);
+            assert!(
+                !should_trigger_downstream("on_success", &run).0,
+                "status={status} must not trigger on_success"
+            );
+        }
+        let mut all_failed = run_with("ok");
+        all_failed.all_sources_failed = true;
+        assert!(!should_trigger_downstream("on_success", &all_failed).0);
+        let mut with_error = run_with("ok");
+        with_error.error = Some("build failed".into());
+        assert!(!should_trigger_downstream("on_success", &with_error).0);
+    }
+
+    #[test]
+    fn on_success_contrasts_with_other_trigger_conditions() {
+        let ok = run_with("ok");
+        assert!(should_trigger_downstream("always", &ok).0);
+        assert!(should_trigger_downstream("on_success", &ok).0);
+        assert!(!should_trigger_downstream("on_attention", &ok).0);
+        assert!(!should_trigger_downstream("on_findings", &ok).0);
+        assert!(!should_trigger_downstream("on_failure", &ok).0);
+
+        let failed = run_with("failed");
+        assert!(should_trigger_downstream("always", &failed).0);
+        assert!(should_trigger_downstream("on_failure", &failed).0);
+        assert!(should_trigger_downstream("on_attention", &failed).0);
+        assert!(!should_trigger_downstream("on_success", &failed).0);
+        assert!(!should_trigger_downstream("on_findings", &failed).0);
     }
 }

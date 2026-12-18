@@ -1324,6 +1324,7 @@ impl AppState {
                     up_select,
                 ));
                 let when_label = match ct.when.as_str() {
+                    "on_success" => t(lang, "仅上游成功完成时（无报错）"),
                     "on_findings" => t(lang, "有新发现或状态变动时"),
                     "on_failure" => t(lang, "仅上游失败或部分异常时"),
                     "always" => t(lang, "上游每次完成后"),
@@ -1336,6 +1337,7 @@ impl AppState {
                     move || {
                         [
                             ("on_attention", t(lang, "有异常或需关注时（推荐）").to_string()),
+                            ("on_success", t(lang, "仅上游成功完成时（无报错）").to_string()),
                             ("on_findings", t(lang, "有新发现或状态变动时").to_string()),
                             ("on_failure", t(lang, "仅上游失败或部分异常时").to_string()),
                             ("always", t(lang, "上游每次完成后").to_string()),

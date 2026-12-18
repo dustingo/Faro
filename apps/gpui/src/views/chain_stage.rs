@@ -23,6 +23,7 @@ pub struct ChainGraph {
 
 pub fn chain_when_label(lang: UiLanguage, when: Option<&str>) -> String {
     match when {
+        Some("on_success") => t_en(lang, "仅成功时", "On success"),
         Some("on_findings") => t_en(lang, "有新发现", "On findings"),
         Some("on_failure") => t_en(lang, "失败时", "On failure"),
         Some("always") => t_en(lang, "完成后", "Always"),
@@ -542,4 +543,15 @@ pub fn render_chain_stage(
         )
         .child(flow)
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chain_when_label_supports_success_in_both_languages() {
+        assert_eq!(chain_when_label(UiLanguage::Zh, Some("on_success")), "仅成功时");
+        assert_eq!(chain_when_label(UiLanguage::En, Some("on_success")), "On success");
+    }
 }

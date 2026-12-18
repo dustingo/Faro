@@ -274,6 +274,7 @@ static MESSAGES: LazyLock<HashMap<&'static str, (&'static str, &'static str)>> =
     ("上游 Bot", ("上游 Bot", "Upstream Bot")),
     ("触发条件", ("触发条件", "Trigger condition")),
     ("有异常或需关注时（推荐）", ("有异常或需关注时（推荐）", "On attention / failure (recommended)")),
+    ("仅上游成功完成时（无报错）", ("仅上游成功完成时（无报错）", "Only when upstream succeeds (no errors)")),
     ("有新发现或状态变动时", ("有新发现或状态变动时", "On findings or delta")),
     ("仅上游失败或部分异常时", ("仅上游失败或部分异常时", "Only on upstream failure")),
     ("上游每次完成后", ("上游每次完成后", "Always after upstream finishes")),
