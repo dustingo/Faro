@@ -77,13 +77,12 @@ fn rail_derived(app: &mut AppState) -> Rc<RailDerived> {
             )
         })
         .collect();
-    let mut group_started = app.group_run_started_at.clone();
     let groups = build_ordered_bot_groups(
         &app.bots,
         &app.running_bots,
         &app.running_started_at,
         &relays,
-        Some(&mut group_started),
+        None,
     );
     let unread_count = app.entries.iter().filter(|r| !r.read).count();
     let data = RailNodeData {
@@ -176,10 +175,9 @@ pub fn render_rail(
             ),
         );
 
-    // ---- top-level tiles (inbox + overview + optional watchroom) ----
+    // ---- top-level tiles (inbox + overview) ----
     let inbox_active = matches!(center_kind, CenterMode::Inbox);
     let overview_active = matches!(center_kind, CenterMode::Overview);
-    let studio_active = matches!(center_kind, CenterMode::Studio);
     let tile = |id: &'static str,
                 icon_name: &'static str,
                 label: String,
@@ -225,24 +223,8 @@ pub fn render_rail(
     } else {
         None
     };
-    let studio_trailing = if !app.running_bots.is_empty() {
-        Some(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(5.))
-                .text_size(px(13.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(pal.sky)
-                .child(div().size(px(6.)).rounded(px(3.)).bg(pal.sky))
-                .child(app.running_bots.len().to_string())
-                .into_any_element(),
-        )
-    } else {
-        None
-    };
 
-    let mut tiles = div()
+    let tiles = div()
         .flex()
         .flex_col()
         .gap(px(2.))
@@ -273,20 +255,6 @@ pub fn render_rail(
                 this.navigate(CenterMode::Overview, cx);
             })),
         );
-    if app.prefs.studio_enabled {
-        tiles = tiles.child(
-            tile(
-                "rail-studio",
-                "radar",
-                t(lang, "值班室"),
-                studio_active,
-                studio_trailing,
-            )
-            .on_click(cx.listener(|this, _ev, _window, cx| {
-                this.navigate(CenterMode::Studio, cx);
-            })),
-        );
-    }
 
     // ---- bots tree ----
     let bot_tree = if !app.bots_expanded {

@@ -36,13 +36,16 @@ fi
 
 for asset in \
   "apps/gpui/assets/icons/icon.icns" \
-  "apps/gpui/assets/icons/128x128@2x.png" \
-  "apps/gpui/assets/studio/office-dark.webp" \
-  "apps/gpui/assets/studio/office-light.webp"; do
+  "apps/gpui/assets/icons/128x128@2x.png"; do
   if [ ! -f "$asset" ]; then
     echo "FAIL: missing GPUI asset: $asset" >&2
     exit 1
   fi
 done
+
+if [ -e "apps/gpui/src/studio" ] || [ -e "apps/gpui/assets/studio" ]; then
+  echo "FAIL: retired Watchroom/Studio files still present" >&2
+  exit 1
+fi
 
 echo "PASS: all guardrails satisfied."

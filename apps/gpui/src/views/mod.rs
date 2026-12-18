@@ -12,7 +12,6 @@ pub mod overview;
 pub mod rail;
 pub mod schedules;
 pub mod settings;
-pub mod studio_view;
 pub mod timeline;
 pub mod toolbar;
 

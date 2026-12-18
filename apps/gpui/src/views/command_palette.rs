@@ -17,7 +17,6 @@ enum PaletteChoice {
     Inbox,
     Overview,
     NewBot,
-    Studio,
     Automations,
     Settings,
     ShowBot(String),
@@ -42,9 +41,6 @@ fn base_choices(app: &AppState, query: &str) -> Vec<(String, PaletteChoice, Stri
         ),
         (t(lang, "新建 Bot"), PaletteChoice::NewBot, "⌘N".into()),
     ];
-    if app.prefs.studio_enabled {
-        out.push((t(lang, "值班室"), PaletteChoice::Studio, String::new()));
-    }
     out.extend([
         (
             t(lang, "定时计划"),
@@ -182,7 +178,6 @@ impl AppState {
             PaletteChoice::Inbox => self.navigate(CenterMode::Inbox, cx),
             PaletteChoice::Overview => self.navigate(CenterMode::Overview, cx),
             PaletteChoice::NewBot => self.open_create_bot_modal_request(cx),
-            PaletteChoice::Studio => self.navigate(CenterMode::Studio, cx),
             PaletteChoice::Automations => self.navigate(CenterMode::Automations, cx),
             PaletteChoice::Settings => self.navigate(CenterMode::Settings, cx),
             PaletteChoice::ShowBot(id) => self.show_bot(&id, None, cx),

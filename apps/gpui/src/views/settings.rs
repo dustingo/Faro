@@ -617,46 +617,6 @@ impl AppState {
                         div()
                             .flex()
                             .flex_col()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .child(
-                                div()
-                                    .text_size(px(13.))
-                                    .text_color(pal.ink)
-                                    .child(t_en(lang, "值班室动画", "Watchroom animation")),
-                            )
-                            .child(ui::hint_text(
-                                t_en(
-                                    lang,
-                                    "开启后显示像素办公室并持续播放动画（会额外占用一些 CPU 与显存）；关闭后隐藏入口并释放相关资源。立即生效。",
-                                    "Shows the pixel office and plays continuous animation (uses extra CPU and GPU memory). Hidden and released when off. Applies immediately.",
-                                ),
-                                &pal,
-                            )),
-                    )
-                    .child(
-                        ui::switch_control(
-                            "glob-studio-enabled",
-                            self.prefs.studio_enabled,
-                            &pal,
-                        )
-                        .on_click(cx.listener(|this, _ev, _window, cx| {
-                            let next = !this.prefs.studio_enabled;
-                            this.set_studio_enabled(next, cx);
-                        })),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.))
-                    .py(px(7.))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
                             .child(
                                 div()
                                     .text_size(px(13.))

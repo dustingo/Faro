@@ -48,8 +48,6 @@ pub fn decode_image_bytes(bytes: &[u8]) -> Option<Arc<RenderImage>> {
     rgba_into_render_image(width, height, rgba)
 }
 
-pub const OFFICE_DARK_BYTES: &[u8] = include_bytes!("../assets/studio/office-dark.webp");
-pub const OFFICE_LIGHT_BYTES: &[u8] = include_bytes!("../assets/studio/office-light.webp");
 pub const APP_ICON_BYTES: &[u8] = include_bytes!("../assets/icons/128x128@2x.png");
 
 static APP_ICON_IMAGE: LazyLock<Option<Arc<RenderImage>>> =
@@ -75,14 +73,5 @@ mod tests {
     fn rgba_into_render_image_rejects_wrong_buffer_size() {
         assert!(rgba_into_render_image(2, 2, vec![0; 15]).is_none());
         assert!(rgba_into_render_image(0, 2, Vec::new()).is_none());
-    }
-
-    #[test]
-    fn office_backdrop_decodes_to_world_size() {
-        for bytes in [OFFICE_DARK_BYTES, OFFICE_LIGHT_BYTES] {
-            let (width, height, rgba) = decode_rgba_bytes(bytes).unwrap();
-            assert_eq!((width, height), (480, 270));
-            assert_eq!(rgba.len(), 480 * 270 * 4);
-        }
     }
 }

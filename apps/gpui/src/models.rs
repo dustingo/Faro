@@ -62,7 +62,6 @@ impl crate::comparison::NoticeEntry for RunEntry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CenterMode {
     Bot { bot_id: String },
-    Studio,
     Inbox,
     Overview,
     Automations,
@@ -73,7 +72,6 @@ impl CenterMode {
     pub fn kind(&self) -> &'static str {
         match self {
             CenterMode::Bot { .. } => "bot",
-            CenterMode::Studio => "studio",
             CenterMode::Inbox => "inbox",
             CenterMode::Overview => "overview",
             CenterMode::Automations => "automations",
@@ -258,9 +256,6 @@ pub enum ContextAction {
     EditSchedule(String),
     ToggleSchedule { schedule_id: String, enabled: bool },
     AskDeleteSchedule(String),
-    StudioMoveDesk(String),
-    StudioOpenBotSettings(String),
-    StudioResetDesk(String),
     None,
 }
 

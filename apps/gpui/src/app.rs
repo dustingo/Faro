@@ -24,7 +24,6 @@ actions!(
     [
         QuitAppAction,
         ToggleThemeAction,
-        ShowStudioAction,
         ShowAutomationsAction,
         NextBotAction,
         PrevBotAction,
@@ -89,26 +88,13 @@ impl AppState {
     pub fn attach_window_observers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         crate::tray::sync_window_appearance(self.theme);
         window.focus(&self.focus_handle, cx);
-        let weak = cx.entity().downgrade();
-        window.on_window_should_close(cx, move |_window, cx| {
+        window.on_window_should_close(cx, move |_window, _cx| {
             crate::tray::hide_windows();
-            let _ = weak.update(cx, |this, cx| {
-                this.window_visible = false;
-                this.studio.last_frame = None;
-                cx.notify();
-            });
             false
         });
         let sub = cx.observe_window_visibility(window, |this, visibility, _window, cx| {
-            this.window_visible = matches!(visibility, WindowVisibility::Visible);
-            if !this.window_visible {
-                this.studio.last_frame = None;
-            } else {
-                this.sync_studio(cx);
+            if matches!(visibility, WindowVisibility::Visible) {
                 this.sync_tray(cx);
-                if matches!(this.center, CenterMode::Studio) {
-                    this.wake_studio_ticker();
-                }
             }
             cx.notify();
         });
@@ -172,19 +158,6 @@ impl AppState {
         if !self.inspector_collapsed {
             self.close_inspector(cx);
             return;
-        }
-        if matches!(self.center, CenterMode::Studio) {
-            if self.studio.move_desk.is_some() {
-                self.studio.move_desk = None;
-                self.toast(t_en(self.language, "已取消移动", "Move cancelled"));
-                cx.notify();
-                return;
-            }
-            if self.studio.focused_bot_id.is_some() {
-                self.studio.focused_bot_id = None;
-                cx.notify();
-                return;
-            }
         }
         let _ = self.collapse_follow_up(cx);
     }
@@ -555,7 +528,6 @@ impl AppState {
                 }
             }
             CenterMode::Automations => views::schedules::render_center_automations(self, window, cx),
-            CenterMode::Studio => views::studio_view::render_studio_view(self, window, cx),
             CenterMode::Settings => div().into_any_element(),
         }
     }
@@ -601,7 +573,7 @@ impl Render for AppState {
 
         let content = self.render_main_content(&effective_center, window, cx);
         let content_el: AnyElement =
-            if matches!(effective_center, CenterMode::Studio | CenterMode::Inbox) {
+            if matches!(effective_center, CenterMode::Inbox) {
                 div()
                     .flex()
                     .flex_1()
@@ -789,7 +761,6 @@ impl Render for AppState {
                 .find(|b| b.id == *bot_id)
                 .map(|b| b.name.clone())
                 .unwrap_or_else(|| t(self.language, "Bot").to_string()),
-            CenterMode::Studio => t(self.language, "值班室"),
             CenterMode::Inbox => t_en(self.language, "收件箱", "Inbox"),
             CenterMode::Overview => t_en(self.language, "数据概览", "Overview"),
             CenterMode::Automations => t(self.language, "定时计划"),
@@ -906,27 +877,6 @@ impl Render for AppState {
             .on_action(cx.listener(move |this, _: &ToggleThemeAction, _window, cx| {
                 if launch_done {
                     this.toggle_theme(cx);
-                }
-            }))
-            .on_action(cx.listener(move |this, _: &ShowStudioAction, _window, cx| {
-                if launch_done
-                    && this.create_draft.is_none()
-                    && this.schedule_modal.is_none()
-                    && this.confirm_dialog.is_none()
-                    && this.compare.is_none()
-                    && this.palette.is_none()
-                {
-                    if this.prefs.studio_enabled {
-                        this.navigate(CenterMode::Studio, cx);
-                    } else {
-                        this.settings_section = "general".to_string();
-                        this.toast(t_en(
-                            this.language,
-                            "值班室已在设置中关闭，可在通用设置里开启",
-                            "Watchroom is off. Enable it in General settings.",
-                        ));
-                        this.navigate(CenterMode::Settings, cx);
-                    }
                 }
             }))
             .on_action(cx.listener(move |this, _: &ShowOverviewAction, _window, cx| {

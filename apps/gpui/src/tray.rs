@@ -361,20 +361,15 @@ impl crate::state::AppState {
         match ev {
             TrayEvent::Show => {
                 show_windows();
-                self.window_visible = true;
                 self.pending_focus_root = true;
-                self.studio.last_frame = None;
-                self.sync_studio(cx);
             }
             TrayEvent::Inbox => {
                 show_windows();
-                self.window_visible = true;
                 self.pending_focus_root = true;
                 self.navigate(crate::models::CenterMode::Inbox, cx);
             }
             TrayEvent::NewBot => {
                 show_windows();
-                self.window_visible = true;
                 self.pending_focus_root = true;
                 self.open_create_bot_modal_request(cx);
             }
@@ -389,7 +384,6 @@ impl crate::state::AppState {
                 if let Some(tray) = self.tray.clone() {
                     if let Some(id) = tray.recent_ids().get(idx).cloned() {
                         show_windows();
-                        self.window_visible = true;
                         self.pending_focus_root = true;
                         self.show_bot(&id, None, cx);
                     }

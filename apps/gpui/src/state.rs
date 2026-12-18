@@ -165,36 +165,6 @@ pub enum ScheduleActionContext {
     Delete { name: String },
 }
 
-pub struct StudioUiState {
-    pub world: crate::studio::DioramaWorld,
-    pub focused_bot_id: Option<String>,
-    pub move_desk: Option<String>,
-    pub unread: HashSet<String>,
-    pub last_frame: Option<Instant>,
-    pub last_stroll_check: Instant,
-    pub canvas: Rc<RefCell<crate::studio::canvas_view::StudioCanvasCache>>,
-    pub snapshot: Rc<RefCell<crate::studio::canvas_view::StudioSnapshot>>,
-}
-
-impl StudioUiState {
-    pub fn new() -> Self {
-        Self {
-            world: crate::studio::DioramaWorld::new(),
-            focused_bot_id: None,
-            move_desk: None,
-            unread: HashSet::new(),
-            last_frame: None,
-            last_stroll_check: Instant::now(),
-            canvas: Rc::new(RefCell::new(crate::studio::canvas_view::StudioCanvasCache::new())),
-            snapshot: Rc::new(RefCell::new(
-                crate::studio::canvas_view::StudioSnapshot::empty(
-                    crate::studio::types::StudioTheme::Dark,
-                ),
-            )),
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LaunchPhase {
     Intro {
@@ -315,13 +285,10 @@ pub struct AppState {
     pub rail_cache: Option<(u64, UiLanguage, Rc<crate::views::rail::RailDerived>)>,
     pub inbox_cache: Option<Rc<crate::views::inbox::InboxDerived>>,
     pub overview_cache: Option<crate::views::overview::OverviewCache>,
-    pub studio_partition_cache:
-        Option<(u64, Rc<crate::studio::floors::StudioFloorPartition<BotRecord>>)>,
     pub selected_snapshot: Option<BotRunRecord>,
     pub expanded_finding_id: Option<String>,
     pub running_bots: HashSet<String>,
     pub running_started_at: HashMap<String, i64>,
-    pub group_run_started_at: HashMap<String, i64>,
     pub stopping_bots: HashSet<String>,
     pub run_logs: HashMap<String, Vec<RunProgressEvent>>,
     pub active_relays: HashMap<String, ChainRelayState>,
@@ -348,8 +315,6 @@ pub struct AppState {
     pub context_menu: Option<ContextMenuState>,
     pub confirm_dialog: Option<ConfirmDialogState>,
     pub toast: Option<(String, Instant)>,
-    pub studio: StudioUiState,
-    pub studio_view: Entity<crate::views::studio_view::StudioCanvasView>,
     pub model_picker: Option<ModelPickerState>,
     pub palette: Option<PaletteState>,
     pub compare: Option<CompareState>,
@@ -367,7 +332,6 @@ pub struct AppState {
     pub collapsed_chains: HashSet<String>,
     pub schedule_search: String,
     pub new_notice_filter: crate::comparison::NoticeFilter,
-    pub window_visible: bool,
     pub pending_bot_update: Option<BotUpdateContext>,
     pub pending_schedule_action: Option<ScheduleActionContext>,
     pub next_request_id: u64,
@@ -396,11 +360,9 @@ pub struct AppState {
     pub pending_focus_palette: bool,
     pub pending_focus_model_picker: bool,
     pub model_picker_focus: FocusHandle,
-    pub studio_focus: FocusHandle,
     pub composer_bounds: Rc<RefCell<Option<gpui::Bounds<gpui::Pixels>>>>,
     pub terminal_model_btn_bounds: Rc<RefCell<Option<gpui::Bounds<gpui::Pixels>>>>,
     pub textarea_heights: HashMap<String, f32>,
-    studio_wake_tx: async_channel::Sender<()>,
     activity_wake_tx: async_channel::Sender<()>,
     toast_wake_tx: async_channel::Sender<()>,
 }
@@ -446,22 +408,10 @@ impl AppState {
         } else {
             0.40
         };
-        let (studio_wake_tx, studio_wake_rx) = async_channel::bounded(1);
         let (activity_wake_tx, activity_wake_rx) = async_channel::bounded(1);
         let (toast_wake_tx, toast_wake_rx) = async_channel::bounded(1);
         let focus_handle = cx.focus_handle();
-        let initial_center = if prefs.studio_enabled {
-            CenterMode::Studio
-        } else {
-            CenterMode::Inbox
-        };
-        let studio = StudioUiState::new();
-        let studio_view = cx.new(|_| {
-            crate::views::studio_view::StudioCanvasView::new(
-                studio.snapshot.clone(),
-                studio.canvas.clone(),
-            )
-        });
+        let initial_center = CenterMode::Inbox;
         let terminal_focus = cx.focus_handle();
         let terminal_ui = Rc::new(RefCell::new(crate::terminal::TerminalUi::new()));
         let terminal_canvas_params =
@@ -511,12 +461,10 @@ impl AppState {
             rail_cache: None,
             inbox_cache: None,
             overview_cache: None,
-            studio_partition_cache: None,
             selected_snapshot: None,
             expanded_finding_id: None,
             running_bots: HashSet::new(),
             running_started_at: HashMap::new(),
-            group_run_started_at: HashMap::new(),
             stopping_bots: HashSet::new(),
             run_logs: HashMap::new(),
             active_relays: HashMap::new(),
@@ -543,8 +491,6 @@ impl AppState {
             context_menu: None,
             confirm_dialog: None,
             toast: None,
-            studio,
-            studio_view,
             model_picker: None,
             palette: None,
             compare: None,
@@ -562,7 +508,6 @@ impl AppState {
             collapsed_chains: HashSet::new(),
             schedule_search: String::new(),
             new_notice_filter: crate::comparison::NoticeFilter::new(),
-            window_visible: true,
             pending_bot_update: None,
             pending_schedule_action: None,
             next_request_id: 1,
@@ -591,11 +536,9 @@ impl AppState {
             pending_focus_palette: false,
             pending_focus_model_picker: false,
             model_picker_focus: cx.focus_handle(),
-            studio_focus: cx.focus_handle(),
             composer_bounds: Rc::new(RefCell::new(None)),
             terminal_model_btn_bounds: Rc::new(RefCell::new(None)),
             textarea_heights: HashMap::new(),
-            studio_wake_tx,
             activity_wake_tx,
             toast_wake_tx,
         };
@@ -632,24 +575,6 @@ impl AppState {
             });
             if ok.is_err() {
                 break;
-            }
-        })
-        .detach();
-
-        // Studio animation ticker (sleeps indefinitely on studio_wake_rx when not viewing Studio)
-        cx.spawn(async move |this, cx| loop {
-            let next_wait = this.update(cx, |this, cx| this.tick_studio(cx));
-            match next_wait {
-                Ok(Some(wait_ms)) => {
-                    let executor = cx.background_executor().clone();
-                    executor.timer(Duration::from_millis(wait_ms)).await;
-                }
-                Ok(None) => {
-                    if studio_wake_rx.recv().await.is_err() {
-                        break;
-                    }
-                }
-                Err(_) => break,
             }
         })
         .detach();
@@ -1249,7 +1174,6 @@ impl AppState {
             self.prune_inactive_memory(Some(&bot_id));
             self.ensure_run_hydrated(&bot_id);
         }
-        self.sync_studio(cx);
         self.sync_tray(cx);
     }
 
@@ -1306,13 +1230,6 @@ impl AppState {
         }
     }
 
-    pub fn wake_studio_ticker(&self) {
-        if !self.prefs.studio_enabled {
-            return;
-        }
-        let _ = self.studio_wake_tx.try_send(());
-    }
-
     pub fn wake_activity_ticker(&self) {
         let _ = self.activity_wake_tx.try_send(());
     }
@@ -1337,9 +1254,6 @@ impl AppState {
         self.center = self.last_non_settings_center.clone();
         self.inspector_collapsed = true;
         self.pending_focus_root = true;
-        if matches!(self.center, CenterMode::Studio) && self.window_visible {
-            self.wake_studio_ticker();
-        }
     }
 
     pub fn ensure_agent_clis_loaded(&mut self) {
@@ -1450,186 +1364,6 @@ impl AppState {
         }
     }
 
-    pub fn set_studio_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {        if self.prefs.studio_enabled == enabled {
-            return;
-        }
-        self.prefs.studio_enabled = enabled;
-        self.save_prefs();
-        if enabled {
-            self.sync_studio(cx);
-        } else {
-            // Drop the world and image caches so disabling actually releases memory.
-            self.studio = StudioUiState::new();
-            let snapshot = self.studio.snapshot.clone();
-            let cache = self.studio.canvas.clone();
-            self.studio_view.update(cx, |view, _| view.rebind(snapshot, cache));
-            if matches!(self.center, CenterMode::Studio) {
-                self.center = CenterMode::Inbox;
-            }
-            if matches!(self.last_non_settings_center, CenterMode::Studio) {
-                self.last_non_settings_center = CenterMode::Inbox;
-            }
-        }
-        cx.notify();
-    }
-
-    pub fn sync_studio(&mut self, _cx: &mut Context<Self>) {
-        if !self.prefs.studio_enabled {
-            return;
-        }
-        if self.schedules.is_empty() && self.bots.is_empty() && self.loading {
-            return;
-        }
-        let partition = self.studio_partition();
-        if partition.floors.is_empty() {
-            self.prefs.studio_floor_index = 0;
-        } else if self.prefs.studio_floor_index >= partition.floors.len() {
-            self.prefs.studio_floor_index = partition.floors.len() - 1;
-        }
-        let floor_bots: Vec<BotRecord> = partition
-            .floors
-            .get(self.prefs.studio_floor_index)
-            .map(|f| f.bots.clone())
-            .unwrap_or_default();
-        if let Some(move_id) = self.studio.move_desk.clone() {
-            if !floor_bots.iter().any(|b| b.id == move_id) {
-                self.studio.move_desk = None;
-            }
-        }
-        if let Some(focused) = self.studio.focused_bot_id.clone() {
-            if !floor_bots.iter().any(|b| b.id == focused) {
-                self.studio.focused_bot_id = None;
-            }
-        }
-        self.studio.unread = self
-            .entries
-            .iter()
-            .filter(|r| !r.read)
-            .map(|r| r.bot_id.clone())
-            .collect();
-        let attention = self.attention_items();
-        let attention_ids: HashSet<String> = attention.iter().map(|a| a.bot_id.clone()).collect();
-        let saved_desks: HashMap<String, (f32, f32)> = self
-            .prefs
-            .desk_positions
-            .iter()
-            .map(|(k, v)| (k.clone(), (v[0], v[1])))
-            .collect();
-        let targets = self
-            .settings
-            .as_ref()
-            .map(|s| s.delivery_targets.clone())
-            .unwrap_or_default();
-        self.studio.world.sync_workspace(
-            &floor_bots,
-            &self.latest_runs,
-            &self.running_bots,
-            &targets,
-            &attention_ids,
-            &saved_desks,
-            now_ms() as f64,
-        );
-        if matches!(self.center, CenterMode::Studio) && self.window_visible {
-            self.wake_studio_ticker();
-        }
-    }
-
-    pub fn active_relays_like(&self) -> HashMap<String, crate::studio::floors::ActiveRelayLike> {
-        self.active_relays
-            .iter()
-            .map(|(k, v)| {
-                (
-                    k.clone(),
-                    crate::studio::floors::ActiveRelayLike {
-                        from_bot_id: v.from_bot_id.clone(),
-                        to_bot_id: v.to_bot_id.clone(),
-                        phase: v.phase.clone(),
-                        ts: v.ts,
-                    },
-                )
-            })
-            .collect()
-    }
-
-    pub fn tick_studio(&mut self, cx: &mut Context<Self>) -> Option<u64> {
-        if !self.prefs.studio_enabled {
-            self.studio.last_frame = None;
-            return None;
-        }
-        let now_ms_f = now_ms() as f64;
-        if matches!(self.center, CenterMode::Studio) && self.window_visible {
-            let now = Instant::now();
-            let dt = self
-                .studio
-                .last_frame
-                .map(|last| (now.duration_since(last)).as_secs_f64().min(0.2))
-                .unwrap_or(0.0);
-            self.studio.last_frame = Some(now);
-            // step in bounded increments for fidelity
-            let mut remaining = dt;
-            while remaining > 0.0001 {
-                let step = remaining.min(0.05);
-                self.studio.world.step(step, now_ms_f);
-                remaining -= step;
-            }
-            // idle stroll every 7 seconds
-            if self.studio.last_stroll_check.elapsed() >= Duration::from_secs(7) {
-                self.studio.last_stroll_check = now;
-                if !self.studio.world.has_urgent_motion() {
-                    self.studio.world.trigger_idle_stroll(now_ms_f);
-                }
-            }
-            let moving = !self.studio.world.packets.is_empty()
-                || !self.studio.world.planes.is_empty()
-                || self.studio.world.actors.iter().any(|a| {
-                    matches!(
-                        a.state,
-                        crate::studio::ActorState::WalkingIdle | crate::studio::ActorState::ToDesk
-                    )
-                });
-            let wait = if self.studio.world.has_urgent_motion() {
-                if moving {
-                    16
-                } else {
-                    50
-                }
-            } else if self.studio.world.has_idle_living_anim() {
-                135
-            } else {
-                250
-            };
-            // only notify when something visibly changed; repaint only the
-            // isolated studio canvas view instead of the whole window tree.
-            if wait <= 50 || self.studio.world.has_idle_living_anim() {
-                let pal = *crate::theme::palette(self.theme);
-                let theme = if self.theme == crate::theme::ThemeKind::Light {
-                    crate::studio::types::StudioTheme::Light
-                } else {
-                    crate::studio::types::StudioTheme::Dark
-                };
-                let next = crate::studio::canvas_view::StudioSnapshot {
-                    desks: self.studio.world.desks.clone(),
-                    actors: self.studio.world.actors.clone(),
-                    pylons: self.studio.world.pylons.clone(),
-                    packets: self.studio.world.packets.clone(),
-                    planes: self.studio.world.planes.clone(),
-                    time_sec: self.studio.world.time_sec,
-                    theme,
-                    selected_bot_id: self.studio.focused_bot_id.clone(),
-                    unread: self.studio.unread.clone(),
-                    palette: pal,
-                };
-                *self.studio.snapshot.borrow_mut() = next;
-                let view = self.studio_view.clone();
-                let _ = view.update(cx, |_, cx| cx.notify());
-            }
-            Some(wait)
-        } else {
-            self.studio.last_frame = None;
-            None
-        }
-    }
-
     pub fn touch_data(&mut self) {
         self.data_rev = self.data_rev.wrapping_add(1);
     }
@@ -1648,27 +1382,6 @@ impl AppState {
         ));
         self.attention_cache = Some((self.data_rev, self.language, items.clone()));
         items
-    }
-
-    pub fn studio_partition(
-        &mut self,
-    ) -> Rc<crate::studio::floors::StudioFloorPartition<BotRecord>> {
-        if let Some((rev, partition)) = &self.studio_partition_cache {
-            if *rev == self.data_rev {
-                return partition.clone();
-            }
-        }
-        let relays = self.active_relays_like();
-        let partition = Rc::new(crate::studio::partition_studio_floors(
-            &self.bots,
-            &self.running_bots,
-            &self.running_started_at,
-            &relays,
-            Some(&mut self.group_run_started_at),
-            8,
-        ));
-        self.studio_partition_cache = Some((self.data_rev, partition.clone()));
-        partition
     }
 
     pub fn sync_tray(&mut self, _cx: &mut Context<Self>) {
@@ -1772,7 +1485,6 @@ impl AppState {
             self.bridge.notify_desktop(message);
         }
         self.sync_tray(cx);
-        self.sync_studio(cx);
     }
 
     pub fn ensure_run_hydrated(&mut self, bot_id: &str) {

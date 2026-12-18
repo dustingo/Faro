@@ -435,7 +435,7 @@ impl AppState {
         }
 
         let ai = draft.mode == CreateMode::Ai;
-        let avatar = crate::studio::ANIMAL_SPECIES
+        let avatar = crate::animal_sprites::ANIMAL_SPECIES
             .first()
             .map(|s| s.id.to_string())
             .unwrap_or_default();

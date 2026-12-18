@@ -20,7 +20,7 @@ mod pty;
 mod rail_sort;
 mod state;
 #[allow(dead_code)]
-mod studio;
+mod animal_sprites;
 mod terminal;
 mod terminal_help;
 #[allow(dead_code)]
@@ -35,7 +35,7 @@ use gpui_component::input::{Copy, Cut, Paste, Redo, SelectAll, Undo};
 use crate::app::{
     GlobalEscapeAction, NewBotAction, NextBotAction, OpenPaletteAction, OpenSettingsAction,
     PrevBotAction, QuitAppAction, ShowAutomationsAction, ShowInboxAction, ShowOverviewAction,
-    ShowStudioAction, TerminalEscapeAction, ToggleThemeAction,
+    TerminalEscapeAction, ToggleThemeAction,
 };
 use crate::assets::AppAssets;
 use crate::bridge::Bridge;
@@ -77,7 +77,6 @@ fn main() {
                 KeyBinding::new("cmd-f", OpenPaletteAction, None),
                 KeyBinding::new("ctrl-k", OpenPaletteAction, None),
                 KeyBinding::new("cmd-n", NewBotAction, None),
-                KeyBinding::new("cmd-1", ShowStudioAction, None),
                 KeyBinding::new("cmd-2", ShowInboxAction, None),
                 KeyBinding::new("cmd-3", ShowAutomationsAction, None),
                 KeyBinding::new("cmd-4", ShowOverviewAction, None),
@@ -124,7 +123,6 @@ fn main() {
                     disabled: false,
                     items: vec![
                         MenuItem::action("Overview", ShowOverviewAction),
-                        MenuItem::action("Watchroom", ShowStudioAction),
                         MenuItem::action("Inbox", ShowInboxAction),
                         MenuItem::action("Automations", ShowAutomationsAction),
                         MenuItem::separator(),

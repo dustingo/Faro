@@ -55,7 +55,7 @@ fn adapter_metrics(adapter: &str) -> &'static [(&'static str, &'static str)] {
 }
 
 pub fn resolve_avatar_id(avatar: &str) -> String {
-    let species = crate::studio::resolve_animal_species(if avatar.trim().is_empty() {
+    let species = crate::animal_sprites::resolve_animal_species(if avatar.trim().is_empty() {
         None
     } else {
         Some(avatar)
@@ -1532,7 +1532,7 @@ impl AppState {
 
             // avatar picker
             let mut avatar_grid = div().flex().flex_wrap().gap(px(8.));
-            for species in crate::studio::ANIMAL_SPECIES {
+            for species in crate::animal_sprites::ANIMAL_SPECIES {
                 let sid = species.id.to_string();
                 let active = selected_avatar == sid;
                 let label = species.label.to_string();

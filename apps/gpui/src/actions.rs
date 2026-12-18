@@ -81,13 +81,12 @@ impl AppState {
             ));
         }
         self.bridge.bootstrap();
-        self.sync_studio(cx);
     }
 
     pub fn handle_bot_updated(
         &mut self,
         updated_bot: BotRecord,
-        cx: &mut Context<Self>,
+        _cx: &mut Context<Self>,
     ) {
         match self.pending_bot_update.take() {
             Some(BotUpdateContext::InspectorSave) => {
@@ -139,7 +138,6 @@ impl AppState {
             }
             None => {}
         }
-        self.sync_studio(cx);
     }
 
     pub fn handle_bot_update_error(&mut self, err: String) {
@@ -164,7 +162,7 @@ impl AppState {
         &mut self,
         bot_id: &str,
         result: Result<crate::bridge::RunBotPayload, String>,
-        cx: &mut Context<Self>,
+        _cx: &mut Context<Self>,
     ) {
         let active_same = self.active_bot().map(|b| b.id == bot_id).unwrap_or(false);
         match result {
@@ -208,7 +206,6 @@ impl AppState {
             }
         }
         self.mark_bot_stopped(bot_id);
-        self.sync_studio(cx);
     }
 
     pub fn handle_progress_event(&mut self, ev: RunProgressEvent, _cx: &mut Context<Self>) {
@@ -217,9 +214,6 @@ impl AppState {
         } else if ev.phase == "finished" && self.running_bots.contains(&ev.bot_id) {
             self.mark_bot_stopped(&ev.bot_id);
         }
-        self.studio
-            .world
-            .handle_progress_event(&ev, now_ms() as f64);
         let logs = self.run_logs.entry(ev.bot_id.clone()).or_default();
         logs.push(ev);
         if logs.len() > 100 {
@@ -230,9 +224,6 @@ impl AppState {
 
     pub fn handle_chain_event(&mut self, ev: ChainEvent, cx: &mut Context<Self>) {
         let now = now_ms();
-        self.studio
-            .world
-            .handle_chain_event(&ev, now as f64);
         let edge_key = format!("{}->{}", ev.from_bot_id, ev.to_bot_id);
         match ev.kind.as_str() {
             "handoff_start" => {
@@ -350,8 +341,7 @@ impl AppState {
                 }
                 self.bridge.bootstrap();
                 self.bridge.refresh_entries();
-                self.sync_studio(cx);
-                let key = edge_key.clone();
+                        let key = edge_key.clone();
                 let to_id = ev.to_bot_id.clone();
                 delay(cx, 4200, move |this, cx| {
                     let mut changed = false;
@@ -371,8 +361,7 @@ impl AppState {
             "chain_completed" => {
                 self.bridge.bootstrap();
                 self.bridge.refresh_entries();
-                self.sync_studio(cx);
-            }
+                    }
             _ => {}
         }
     }
@@ -380,9 +369,6 @@ impl AppState {
     // ================== Navigation ==================
 
     pub fn navigate(&mut self, center: CenterMode, cx: &mut Context<Self>) {
-        if matches!(center, CenterMode::Studio) && !self.prefs.studio_enabled {
-            return;
-        }
         if matches!(self.center, CenterMode::Settings) && !matches!(center, CenterMode::Settings) {
             if let Ok(collected) = self.collect_settings_from_inputs(cx) {
                 if self.settings_dirty {
@@ -397,7 +383,6 @@ impl AppState {
         self.context_menu = None;
         self.dropdown = None;
         self.palette = None;
-        self.sync_studio(cx);
         cx.notify();
     }
 
@@ -425,7 +410,6 @@ impl AppState {
                     .mark_run(bot_id.to_string(), latest.id, Some(true), None);
             }
         }
-        self.sync_studio(cx);
         cx.notify();
     }
 
@@ -570,7 +554,6 @@ impl AppState {
         ));
         self.latest_runs.remove(bot_id);
         self.touch_data();
-        self.sync_studio(cx);
         cx.notify();
     }
 
@@ -1199,23 +1182,6 @@ impl AppState {
                     danger: true,
                     action: ConfirmAction::DeleteSchedule(id),
                 });
-            }
-            ContextAction::StudioMoveDesk(bot_id) => {
-                self.studio.move_desk = Some(bot_id);
-                self.toast(t_en(
-                    self.language,
-                    "点击办公区空位摆放工位，按 Esc 取消",
-                    "Click an empty office spot to place the desk; Esc cancels",
-                ));
-            }
-            ContextAction::StudioOpenBotSettings(bot_id) => {
-                self.inspector_advanced_open = true;
-                self.open_bot_inspector(&bot_id, cx);
-            }
-            ContextAction::StudioResetDesk(bot_id) => {
-                self.prefs.desk_positions.remove(&bot_id);
-                self.save_prefs();
-                self.sync_studio(cx);
             }
             ContextAction::None => {}
         }

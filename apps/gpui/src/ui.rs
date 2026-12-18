@@ -210,8 +210,8 @@ pub fn divider(p: &Palette) -> Div {
 static AVATAR_IMAGES: LazyLock<HashMap<&'static str, Arc<RenderImage>>> = LazyLock::new(|| {
     const SCALE: usize = 8;
     let mut map = HashMap::new();
-    for species in crate::studio::ANIMAL_SPECIES {
-        let (w, h, rgba) = crate::studio::render_animal_avatar_rgba(Some(species.id));
+    for species in crate::animal_sprites::ANIMAL_SPECIES {
+        let (w, h, rgba) = crate::animal_sprites::render_animal_avatar_rgba(Some(species.id));
         let wu = w as usize;
         let hu = h as usize;
         let sw = wu * SCALE;
@@ -319,7 +319,7 @@ pub fn spinner(id: impl Into<ElementId>, size_px: f32, track: Rgba, arc: Rgba) -
 
 /// Crisp pixel-art animal avatar rendered as a GPU-rounded RenderImage.
 pub fn avatar(avatar_id: Option<&str>, size_px: f32) -> AnyElement {
-    let species = crate::studio::resolve_animal_species(avatar_id);
+    let species = crate::animal_sprites::resolve_animal_species(avatar_id);
     let radius = size_px * 0.28;
     if let Some(image) = AVATAR_IMAGES.get(species.id).cloned() {
         img(image)

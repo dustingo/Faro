@@ -205,5 +205,5 @@ pub fn rgba_from_hex(raw: &str, fallback: Rgba) -> Rgba {
 }
 
 pub fn parse_color4(raw: &str) -> Rgba {
-    color4_to_rgba(crate::studio::parse_color(raw))
+    color4_to_rgba(crate::animal_sprites::parse_color(raw))
 }

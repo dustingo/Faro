@@ -203,7 +203,6 @@ impl AppState {
                             self.expanded_finding_id = None;
                             self.inspector_collapsed = true;
                             self.history_modal_open = false;
-                            self.sync_studio(cx);
                         }
                     }
                 }

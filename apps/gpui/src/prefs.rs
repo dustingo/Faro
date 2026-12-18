@@ -96,12 +96,9 @@ pub struct FollowUpPref {
 pub struct GuiPrefs {
     pub theme: Option<String>,
     pub language: Option<String>,
-    pub studio_enabled: bool,
-    pub studio_floor_index: usize,
     pub notices: String, // off | errors | all
     pub inspector_width: f32,
     pub follow_up_split_ratio: f32,
-    pub desk_positions: HashMap<String, [f32; 2]>,
     pub terminal_font_size: f32,
     pub recent_models: Vec<LocalModel>,
     pub last_follow_up: Option<FollowUpPref>,
@@ -192,9 +189,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn legacy_prefs_default_studio_disabled() {
-        let prefs: GuiPrefs = serde_json::from_str(r#"{"notices":"off"}"#).unwrap();
-        assert!(!prefs.studio_enabled);
+    fn legacy_prefs_ignore_removed_studio_fields() {
+        let prefs: GuiPrefs = serde_json::from_str(
+            r#"{"notices":"off","studio_enabled":true,"studio_floor_index":2,"desk_positions":{"bot":[1.0,2.0]}}"#,
+        )
+        .unwrap();
+        assert_eq!(prefs.notices, "off");
     }
 
     #[test]

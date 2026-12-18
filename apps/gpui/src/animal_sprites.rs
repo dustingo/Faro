@@ -1,5 +1,5 @@
 //! 8 animal species × 4 head frames (11×18 pixel matrices) and palette helpers.
-//! Ported 1:1 from `studio/animal-sprites.ts`.
+//! Shared animal avatar sprites and palette helpers.
 
 use std::collections::HashMap;
 
@@ -722,7 +722,7 @@ const AVATAR_COLLAR: [&str; 3] = [
     "..OOCCSSssSSCCOO..",
 ];
 
-/// Crisp close-up 18x18 pixel-art SVG avatar matching the exact Watchroom animal species.
+/// Crisp close-up 18x18 pixel-art SVG avatar matching the Faro animal species.
 pub fn render_animal_avatar_svg<'a>(avatar_id: impl Into<Option<&'a str>>) -> String {
     let species = resolve_animal_species(avatar_id);
     let pal_map = build_color_map(&species.palette, "#60a5fa");

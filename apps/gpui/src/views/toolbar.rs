@@ -34,7 +34,6 @@ pub fn render_toolbar(app: &AppState, window: &mut gpui::Window, cx: &mut Contex
         match effective_center {
             CenterMode::Inbox => t_en(lang, "收件箱", "Inbox"),
             CenterMode::Overview => t_en(lang, "数据概览", "Overview"),
-            CenterMode::Studio => t(lang, "值班室"),
             CenterMode::Automations => t(lang, "定时计划"),
             CenterMode::Settings => t_en(lang, "设置", "Settings"),
             CenterMode::Bot { .. } => "Faro".to_string(),

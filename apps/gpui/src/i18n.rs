@@ -289,7 +289,6 @@ static MESSAGES: LazyLock<HashMap<&'static str, (&'static str, &'static str)>> =
     ("接收协同", ("接收协同", "Receiving")),
     ("已协同完成", ("已协同完成", "Synced")),
     ("跳过", ("跳过", "Skipped")),
-    ("值班室", ("值班室", "Watchroom")),
     ("请填写 Bot 名称", ("请填写 Bot 名称", "Enter a Bot name")),
     ("请填写任务指令", ("请填写任务指令", "Enter a task instruction")),
     ("请选择本机 CLI 和模型", ("请选择本机 CLI 和模型", "Select a local CLI and model")),
