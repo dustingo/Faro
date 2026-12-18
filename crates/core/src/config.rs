@@ -435,3 +435,29 @@ pub fn default_user_data_dir() -> PathBuf {
     }
     PathBuf::from("data")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agent_system_prompt_prefers_non_empty_disk_override() {
+        let dir = std::env::temp_dir().join(format!(
+            "faro_agent_prompt_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        assert_eq!(load_agent_system_prompt(Some(&dir)), DEFAULT_AGENT_PROMPT_MD);
+        std::fs::write(dir.join("agent_system.md"), "  custom prompt  ").unwrap();
+        assert_eq!(
+            load_agent_system_prompt(Some(&dir)),
+            "  custom prompt  "
+        );
+        std::fs::write(dir.join("agent_system.md"), "   \n").unwrap();
+        assert_eq!(load_agent_system_prompt(Some(&dir)), DEFAULT_AGENT_PROMPT_MD);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -51,7 +51,7 @@
 
 Rust 以受限模式启动后台 AI 任务。各 CLI 的工具权限、配置加载和登录方式可能与交互终端不同。Claude Code 在受限模式下会忽略用户设置。Faro 只在可执行文件与本机查找结果一致且没有冲突覆盖时，补充允许的认证、HTTPS 端点和模型变量。具体参数见 [agent_cli.rs](../crates/core/src/agent_cli.rs)。
 
-[系统提示词](../config/prompts/agent_system.md)约定输出格式和跨次记忆。[AI 适配器](../crates/core/src/adapters/agent.rs)默认超时 5 分钟。Bot 运行环境中的非零超时优先于任务参数 `timeout_seconds`。
+[系统提示词](../config/prompts/agent_system.md)约定工作边界与安全、交付格式、可视化块和跨次记忆标记。[AI 适配器](../crates/core/src/adapters/agent.rs)默认超时 5 分钟。Bot 运行环境中的非零超时优先于任务参数 `timeout_seconds`。
 
 ## 结果探索
 
