@@ -32,4 +32,4 @@ url = "2"
 lto = "thin"
 codegen-units = 1
 strip = true
-opt-level = "s"
+opt-level = 3

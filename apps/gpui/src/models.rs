@@ -34,6 +34,20 @@ impl RunEntry {
     pub fn from_value(v: &Value) -> Option<Self> {
         serde_json::from_value(v.clone()).ok()
     }
+
+    pub fn from_index_record(r: faro_core::db::RunIndexRecord) -> Self {
+        Self {
+            id: r.id,
+            bot_id: r.bot_id,
+            status: r.status,
+            trigger_type: r.trigger_type,
+            finished_at: r.finished_at,
+            read: r.read,
+            starred: r.starred,
+            summary: r.summary,
+            focus_count: r.focus_count,
+        }
+    }
 }
 
 impl crate::comparison::NoticeEntry for RunEntry {

@@ -2,6 +2,7 @@
 //! Ported from `studio/pixel-art.ts`.
 
 use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex};
 
 use crate::studio::animal_sprites::{build_color_map, parse_color, resolve_animal_species};
 use crate::studio::types::BotRole;
@@ -280,13 +281,28 @@ fn role_accent_color(role: BotRole) -> &'static str {
     }
 }
 
+type PonyCacheKey = (&'static str, BotRole, PonyFrameKey, bool);
+static PONY_SPRITE_CACHE: LazyLock<Mutex<HashMap<PonyCacheKey, Arc<Sprite>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static MICRO_ICON_CACHE: LazyLock<Mutex<HashMap<&'static str, Arc<Sprite>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
 pub fn get_pony_sprite<'a>(
     avatar_id: impl Into<Option<&'a str>>,
     role: BotRole,
     frame: PonyFrameKey,
     facing: i8,
-) -> Sprite {
+) -> Arc<Sprite> {
     let species = resolve_animal_species(avatar_id);
+    let key = (species.id, role, frame, facing < 0);
+    if let Some(cached) = PONY_SPRITE_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned()
+    {
+        return cached;
+    }
     let (head, body): ([&str; 11], [&str; 9]) = match frame {
         PonyFrameKey::Idle0 => (species.heads.open, BODY_IDLE_0),
         PonyFrameKey::Idle1 => (species.heads.open, BODY_IDLE_1),
@@ -316,10 +332,23 @@ pub fn get_pony_sprite<'a>(
     }
 
     let pal = build_color_map(&species.palette, role_accent_color(role));
-    compile_sprite(&rows, &pal)
+    let sprite = Arc::new(compile_sprite(&rows, &pal));
+    PONY_SPRITE_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, sprite.clone());
+    sprite
 }
 
-pub fn get_micro_icon(name: &str) -> Sprite {
+pub fn get_micro_icon(name: &'static str) -> Arc<Sprite> {
+    if let Some(cached) = MICRO_ICON_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(name)
+        .cloned()
+    {
+        return cached;
+    }
     let (rows, pal_raw): (&[&str], &[(&str, &str)]) = match name {
         "z" => (
             &[
@@ -355,5 +384,10 @@ pub fn get_micro_icon(name: &str) -> Sprite {
     for (k, v) in pal_raw {
         pal.insert(k.chars().next().unwrap(), parse_color(v));
     }
-    compile_str_rows(rows, &pal)
+    let sprite = Arc::new(compile_str_rows(rows, &pal));
+    MICRO_ICON_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(name, sprite.clone());
+    sprite
 }

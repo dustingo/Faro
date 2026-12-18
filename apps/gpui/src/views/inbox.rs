@@ -73,18 +73,33 @@ pub fn build_inbox_rows(items: &[RunEntry], section: RunRowsSection) -> Vec<RunL
     rows
 }
 
-pub fn filtered_inbox_entries(app: &AppState) -> Vec<RunEntry> {
-    let lang = app.language;
-    let alerts: HashSet<i64> =
-        collect_attention_items(lang, &app.bots, &app.latest_runs, &app.entries)
-            .into_iter()
-            .filter_map(|item| {
-                item.run_id
-                    .or_else(|| app.latest_runs.get(&item.bot_id).map(|r| r.id))
-            })
-            .collect();
+pub struct InboxDerived {
+    rev: u64,
+    lang: UiLanguage,
+    filter: usize,
+    pub filtered: Rc<Vec<RunEntry>>,
+    pub rows: Rc<Vec<RunListRow>>,
+    pub item_sizes: Rc<Vec<gpui::Size<gpui::Pixels>>>,
+    pub names: Rc<HashMap<String, String>>,
+}
+
+pub fn inbox_derived(app: &mut AppState) -> Rc<InboxDerived> {
     let filter = app.inbox_filter.min(3);
-    app.entries
+    if let Some(cached) = &app.inbox_cache {
+        if cached.rev == app.data_rev && cached.lang == app.language && cached.filter == filter {
+            return cached.clone();
+        }
+    }
+    let attention = app.attention_items();
+    let alerts: HashSet<i64> = attention
+        .iter()
+        .filter_map(|item| {
+            item.run_id
+                .or_else(|| app.latest_runs.get(&item.bot_id).map(|r| r.id))
+        })
+        .collect();
+    let filtered: Vec<RunEntry> = app
+        .entries
         .iter()
         .filter(|r| match filter {
             0 => true,
@@ -93,7 +108,38 @@ pub fn filtered_inbox_entries(app: &AppState) -> Vec<RunEntry> {
             _ => r.starred,
         })
         .cloned()
-        .collect()
+        .collect();
+    let filtered = Rc::new(filtered);
+    let rows = Rc::new(build_inbox_rows(&filtered, RunRowsSection::Inbox));
+    let item_sizes = Rc::new(
+        rows.iter()
+            .map(|r| match r {
+                RunListRow::DayHeader(_) => size(px(1080.), px(INBOX_DAY_HEADER_H)),
+                RunListRow::Run { .. } => size(px(1080.), px(INBOX_RUN_ROW_H)),
+            })
+            .collect(),
+    );
+    let names = Rc::new(
+        app.bots
+            .iter()
+            .map(|b| (b.id.clone(), b.name.clone()))
+            .collect(),
+    );
+    let derived = Rc::new(InboxDerived {
+        rev: app.data_rev,
+        lang: app.language,
+        filter,
+        filtered,
+        rows,
+        item_sizes,
+        names,
+    });
+    app.inbox_cache = Some(derived.clone());
+    derived
+}
+
+pub fn filtered_inbox_entries(app: &mut AppState) -> Rc<Vec<RunEntry>> {
+    inbox_derived(app).filtered.clone()
 }
 
 pub fn is_error_status(status: &str) -> bool {
@@ -107,7 +153,8 @@ pub fn render_inbox(
 ) -> AnyElement {
     let pal = *theme::palette(app.theme);
     let lang = app.language;
-    let filtered = filtered_inbox_entries(app);
+    let derived = inbox_derived(app);
+    let filtered = derived.filtered.clone();
     let filter = app.inbox_filter.min(3);
     let count_label = if lang == UiLanguage::En {
         format!(
@@ -196,7 +243,15 @@ pub fn render_inbox(
             })),
         );
 
-    let rows = render_run_rows(app, &filtered, RunRowsSection::Inbox, None, &pal, cx);
+    let rows = render_run_rows_cached(
+        app,
+        &filtered,
+        RunRowsSection::Inbox,
+        None,
+        &pal,
+        cx,
+        Some(&derived),
+    );
     let mut wrap = div()
         .size_full()
         .flex()
@@ -219,6 +274,18 @@ pub fn render_run_rows(
     selected: Option<i64>,
     pal: &Palette,
     cx: &mut Context<AppState>,
+) -> AnyElement {
+    render_run_rows_cached(app, items, section, selected, pal, cx, None)
+}
+
+fn render_run_rows_cached(
+    app: &mut AppState,
+    items: &[RunEntry],
+    section: RunRowsSection,
+    selected: Option<i64>,
+    pal: &Palette,
+    cx: &mut Context<AppState>,
+    cached: Option<&InboxDerived>,
 ) -> AnyElement {
     let lang = app.language;
     if items.is_empty() {
@@ -260,23 +327,27 @@ pub fn render_run_rows(
             )
             .into_any_element();
     }
-    let rows_data = build_inbox_rows(items, section);
-    let item_sizes: Rc<Vec<gpui::Size<gpui::Pixels>>> = Rc::new(
-        rows_data
-            .iter()
-            .map(|r| match r {
-                RunListRow::DayHeader(_) => size(px(1080.), px(INBOX_DAY_HEADER_H)),
-                RunListRow::Run { .. } => size(px(1080.), px(INBOX_RUN_ROW_H)),
-            })
-            .collect(),
-    );
-    let names: Rc<HashMap<String, String>> = Rc::new(
-        app.bots
-            .iter()
-            .map(|b| (b.id.clone(), b.name.clone()))
-            .collect(),
-    );
-    let rows_rc = Rc::new(rows_data);
+    let (rows_rc, item_sizes, names) = if let Some(c) = cached {
+        (c.rows.clone(), c.item_sizes.clone(), c.names.clone())
+    } else {
+        let rows_data = build_inbox_rows(items, section);
+        let item_sizes: Rc<Vec<gpui::Size<gpui::Pixels>>> = Rc::new(
+            rows_data
+                .iter()
+                .map(|r| match r {
+                    RunListRow::DayHeader(_) => size(px(1080.), px(INBOX_DAY_HEADER_H)),
+                    RunListRow::Run { .. } => size(px(1080.), px(INBOX_RUN_ROW_H)),
+                })
+                .collect(),
+        );
+        let names: Rc<HashMap<String, String>> = Rc::new(
+            app.bots
+                .iter()
+                .map(|b| (b.id.clone(), b.name.clone()))
+                .collect(),
+        );
+        (Rc::new(rows_data), item_sizes, names)
+    };
     let scroll_handle = match section {
         RunRowsSection::Inbox => app.inbox_scroll.clone(),
         RunRowsSection::History => app.history_scroll.clone(),

@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::prelude::*;
@@ -12,7 +13,9 @@ use gpui_component::scroll::ScrollableElement;
 use crate::i18n::{t, t_en, UiLanguage};
 use crate::icons;
 use crate::models::*;
-use crate::rail_sort::{build_ordered_bot_groups, valid_chain_upstream, ActiveRelayLike};
+use crate::rail_sort::{
+    build_ordered_bot_groups, valid_chain_upstream, ActiveRelayLike, OrderedBotGroups,
+};
 use crate::state::AppState;
 use crate::theme::{self, Palette};
 use crate::ui;
@@ -25,16 +28,23 @@ struct RailNodeData {
     relays: HashMap<String, ActiveRelayLike>,
 }
 
-pub fn render_rail(app: &AppState, window: &mut Window, cx: &mut Context<AppState>) -> AnyElement {
-    let pal = *theme::palette(app.theme);
-    let lang = app.language;
-    let vw = window.viewport_size().width.as_f32();
-    let width = rail_width(vw);
+pub struct RailDerived {
+    data: RailNodeData,
+    bot_map: HashMap<String, BotRecord>,
+    groups: OrderedBotGroups,
+    unread_count: usize,
+}
 
-    let attention = collect_attention_items(lang, &app.bots, &app.latest_runs, &app.entries);
+fn rail_derived(app: &mut AppState) -> Rc<RailDerived> {
+    if let Some((rev, lang, derived)) = &app.rail_cache {
+        if *rev == app.data_rev && *lang == app.language {
+            return derived.clone();
+        }
+    }
+    let attention = app.attention_items();
     let mut current_attention: HashMap<String, i64> = HashMap::new();
     let mut hist_attention: HashMap<String, i64> = HashMap::new();
-    for item in &attention {
+    for item in attention.iter() {
         if item.run_id.is_some() {
             *hist_attention.entry(item.bot_id.clone()).or_insert(0) += 1;
         } else {
@@ -47,12 +57,6 @@ pub fn render_rail(app: &AppState, window: &mut Window, cx: &mut Context<AppStat
             .entry(row.bot_id.clone())
             .or_insert_with(|| row.summary.clone());
     }
-    let active_bot_id = if matches!(app.center, CenterMode::Bot { .. }) {
-        app.active_bot().map(|b| b.id)
-    } else {
-        None
-    };
-
     let bot_map: HashMap<String, BotRecord> = app
         .bots
         .iter()
@@ -81,14 +85,44 @@ pub fn render_rail(app: &AppState, window: &mut Window, cx: &mut Context<AppStat
         &relays,
         Some(&mut group_started),
     );
+    let unread_count = app.entries.iter().filter(|r| !r.read).count();
     let data = RailNodeData {
         current_attention,
         hist_attention,
         excerpts,
         relays,
     };
+    let derived = Rc::new(RailDerived {
+        data,
+        bot_map,
+        groups,
+        unread_count,
+    });
+    app.rail_cache = Some((app.data_rev, app.language, derived.clone()));
+    derived
+}
 
-    let unread_count = app.entries.iter().filter(|r| !r.read).count();
+pub fn render_rail(
+    app: &mut AppState,
+    window: &mut Window,
+    cx: &mut Context<AppState>,
+) -> AnyElement {
+    let pal = *theme::palette(app.theme);
+    let lang = app.language;
+    let vw = window.viewport_size().width.as_f32();
+    let width = rail_width(vw);
+
+    let derived = rail_derived(app);
+    let data = &derived.data;
+    let bot_map = &derived.bot_map;
+    let groups = &derived.groups;
+    let active_bot_id = if matches!(app.center, CenterMode::Bot { .. }) {
+        app.active_bot().map(|b| b.id)
+    } else {
+        None
+    };
+
+    let unread_count = derived.unread_count;
     let center_kind = if matches!(app.center, CenterMode::Settings) {
         app.last_non_settings_center.clone()
     } else {

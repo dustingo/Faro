@@ -212,7 +212,7 @@ impl DioramaWorld {
             .join("|");
         let pylons_sig = next_pylons
             .iter()
-            .map(|p| format!("{}:{}", p.id, p.color))
+            .map(|p| format!("{}:{:?}", p.id, p.color))
             .collect::<Vec<_>>()
             .join("|");
         let sig = format!("{desks_sig}::{pylons_sig}");
@@ -575,7 +575,7 @@ impl DioramaWorld {
                 id: "file".to_string(),
                 channel: "file".to_string(),
                 label: String::new(),
-                color: "#94a3b8".to_string(),
+                color: [0x94, 0xa3, 0xb8, 255],
                 x: DISPATCH_POS.x,
                 y: DISPATCH_POS.y,
                 pulse: 0.0,
@@ -590,7 +590,7 @@ impl DioramaWorld {
                 to: WorldPoint::new(pylon.x, pylon.y),
                 progress: -(idx as f32) * 0.14,
                 speed: 0.95,
-                color: pylon.color.clone(),
+                color: pylon.color,
                 arrival: PlaneArrival::Pylon(pylon.id.clone()),
             });
         }

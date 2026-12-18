@@ -1,14 +1,15 @@
 //! Native GPUI renderer for the pixel Watchroom ("studio").
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex};
 
 use gpui::prelude::*;
 use gpui::{
     canvas, fill, point, px, quad, rgb, size, App, BorderStyle, Bounds,
-    FontWeight, Pixels, Point, RenderImage, Rgba, SharedString, TextAlign, TextRun, Window,
+    FontWeight, Pixels, Point, RenderImage, Rgba, ShapedLine, SharedString, TextAlign, TextRun,
+    Window,
 };
 
 use crate::assets::{decode_rgba_bytes, rgba_into_render_image, OFFICE_DARK_BYTES, OFFICE_LIGHT_BYTES};
@@ -23,21 +24,31 @@ use crate::studio::pixel_props::{
 use crate::studio::types::{
     ActorState, BotActor, BotRole, BubbleTone, ConduitPacket, DeskSlot, PaperPlane, StudioTheme,
 };
-use crate::theme::{color4_to_rgba, parse_color4};
+use crate::theme::color4_to_rgba;
 use crate::theme::Palette;
 
 #[derive(Clone)]
 struct CachedBg {
     theme: StudioTheme,
-    k: u32,
     image: Arc<RenderImage>,
 }
 
+const BG_UPSCALE: usize = 4;
+
+#[derive(Clone)]
+struct CachedShapedText {
+    text: String,
+    font_size_bits: u32,
+    weight_bits: u32,
+    color: [u32; 4],
+    line: ShapedLine,
+}
+
 pub struct StudioCanvasCache {
-    base_light: Option<Vec<u8>>,
-    base_dark: Option<Vec<u8>>,
+    base: Option<(StudioTheme, Vec<u8>)>,
     cached_bg: Option<CachedBg>,
     backdrop: Option<(StudioTheme, Arc<RenderImage>)>,
+    text_cache: Vec<CachedShapedText>,
     pub last_viewport: StudioViewport,
     pub last_bounds: Option<Bounds<Pixels>>,
     pub nameplate_rects: Vec<(String, f32, f32, f32, f32)>,
@@ -46,22 +57,60 @@ pub struct StudioCanvasCache {
 impl StudioCanvasCache {
     pub fn new() -> Self {
         Self {
-            base_light: None,
-            base_dark: None,
+            base: None,
             cached_bg: None,
             backdrop: None,
+            text_cache: Vec::new(),
             last_viewport: compute_viewport(1.0, 1.0),
             last_bounds: None,
             nameplate_rects: Vec::new(),
         }
     }
 
+    fn shape_text_cached(
+        &mut self,
+        window: &Window,
+        text: &str,
+        font_size: f32,
+        weight: FontWeight,
+        color: Rgba,
+    ) -> ShapedLine {
+        let font_size_bits = font_size.to_bits();
+        let weight_bits = weight.0.to_bits();
+        let color_bits = [
+            color.r.to_bits(),
+            color.g.to_bits(),
+            color.b.to_bits(),
+            color.a.to_bits(),
+        ];
+        if let Some(cached) = self.text_cache.iter().find(|cached| {
+            cached.font_size_bits == font_size_bits
+                && cached.weight_bits == weight_bits
+                && cached.color == color_bits
+                && cached.text == text
+        }) {
+            return cached.line.clone();
+        }
+        let line = shape_text(window, text, font_size, weight, color);
+        if self.text_cache.len() >= 512 {
+            self.text_cache.clear();
+        }
+        self.text_cache.push(CachedShapedText {
+            text: text.to_string(),
+            font_size_bits,
+            weight_bits,
+            color: color_bits,
+            line: line.clone(),
+        });
+        line
+    }
+
     fn base_for(&mut self, theme: StudioTheme) -> Option<&[u8]> {
-        let slot = match theme {
-            StudioTheme::Light => &mut self.base_light,
-            StudioTheme::Dark => &mut self.base_dark,
+        let needs_decode = match &self.base {
+            Some((cached_theme, _)) => *cached_theme != theme,
+            None => true,
         };
-        if slot.is_none() {
+        if needs_decode {
             let bytes = match theme {
                 StudioTheme::Light => OFFICE_LIGHT_BYTES,
                 StudioTheme::Dark => OFFICE_DARK_BYTES,
@@ -71,9 +120,9 @@ impl StudioCanvasCache {
             if width != WORLD_W as u32 || height != WORLD_H as u32 {
                 return None;
             }
-            *slot = Some(rgba);
+            self.base = Some((theme, rgba));
         }
-        slot.as_deref()
+        self.base.as_ref().map(|(_, rgba)| rgba.as_slice())
     }
 
     pub fn ensure_backdrop(&mut self, theme: StudioTheme) -> Option<Arc<RenderImage>> {
@@ -88,37 +137,40 @@ impl StudioCanvasCache {
         Some(image)
     }
 
-    fn ensure_bg(&mut self, theme: StudioTheme, k: u32) -> Option<Arc<RenderImage>> {
+    fn ensure_bg(&mut self, theme: StudioTheme) -> Option<Arc<RenderImage>> {
         if let Some(bg) = &self.cached_bg {
-            if bg.theme == theme && bg.k == k {
+            if bg.theme == theme {
                 return Some(bg.image.clone());
             }
         }
-        let w = WORLD_W as u32;
-        let h = WORLD_H as u32;
+        let w = WORLD_W as usize;
+        let h = WORLD_H as usize;
+        let k = BG_UPSCALE;
+        let kw = w * k;
+        let kh = h * k;
         let up = {
             let base = self.base_for(theme)?;
-            let mut up = vec![0u8; (w * k) as usize * (h * k) as usize * 4];
-            let kw = (w * k) as usize;
-            for sy in 0..h as usize {
-                for sx in 0..w as usize {
-                    let si = (sy * w as usize + sx) * 4;
+            let mut up = vec![0u8; kw * kh * 4];
+            let mut row = vec![0u8; kw * 4];
+            for sy in 0..h {
+                for sx in 0..w {
+                    let si = (sy * w + sx) * 4;
                     let pixel = &base[si..si + 4];
-                    for dy in 0..k as usize {
-                        let row = (sy * k as usize + dy) * kw;
-                        for dx in 0..k as usize {
-                            let di = (row + sx * k as usize + dx) * 4;
-                            up[di..di + 4].copy_from_slice(pixel);
-                        }
+                    for dx in 0..k {
+                        let off = (sx * k + dx) * 4;
+                        row[off..off + 4].copy_from_slice(pixel);
                     }
+                }
+                for dy in 0..k {
+                    let start = (sy * k + dy) * kw * 4;
+                    up[start..start + kw * 4].copy_from_slice(&row);
                 }
             }
             up
         };
-        let image = rgba_into_render_image(w * k, h * k, up)?;
+        let image = rgba_into_render_image(kw as u32, kh as u32, up)?;
         self.cached_bg = Some(CachedBg {
             theme,
-            k,
             image: image.clone(),
         });
         Some(image)
@@ -137,6 +189,28 @@ pub struct StudioSnapshot {
     pub selected_bot_id: Option<String>,
     pub unread: HashSet<String>,
     pub palette: Palette,
+}
+
+impl StudioSnapshot {
+    pub fn empty(theme: StudioTheme) -> Self {
+        let kind = if theme.is_light() {
+            crate::theme::ThemeKind::Light
+        } else {
+            crate::theme::ThemeKind::Dark
+        };
+        Self {
+            desks: Vec::new(),
+            actors: Vec::new(),
+            pylons: Vec::new(),
+            packets: Vec::new(),
+            planes: Vec::new(),
+            time_sec: 0.0,
+            theme,
+            selected_bot_id: None,
+            unread: HashSet::new(),
+            palette: *crate::theme::palette(kind),
+        }
+    }
 }
 
 fn choose_pony_frame(actor: &BotActor, time_sec: f64) -> PonyFrameKey {
@@ -223,39 +297,73 @@ fn packet_point(pkt: &ConduitPacket) -> (f32, f32) {
     )
 }
 
+static SPRITE_IMAGES: LazyLock<Mutex<HashMap<usize, (Arc<Sprite>, Arc<RenderImage>)>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+const SPRITE_IMAGE_UPSCALE: usize = 4;
+
+fn sprite_render_image(sprite: &Arc<Sprite>) -> Option<Arc<RenderImage>> {
+    let key = Arc::as_ptr(sprite) as usize;
+    if let Some((_, image)) = SPRITE_IMAGES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+    {
+        return Some(image.clone());
+    }
+    let w = sprite.width as usize;
+    let h = sprite.height as usize;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let k = SPRITE_IMAGE_UPSCALE;
+    let sw = w * k;
+    let sh = h * k;
+    let mut rgba = vec![0u8; sw * sh * 4];
+    let mut row = vec![0u8; sw * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let pixel = sprite.pixels[y * w + x];
+            for dx in 0..k {
+                let off = (x * k + dx) * 4;
+                row[off..off + 4].copy_from_slice(&pixel);
+            }
+        }
+        for dy in 0..k {
+            let start = (y * k + dy) * sw * 4;
+            rgba[start..start + sw * 4].copy_from_slice(&row);
+        }
+    }
+    let image = rgba_into_render_image(sw as u32, sh as u32, rgba)?;
+    SPRITE_IMAGES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, (sprite.clone(), image.clone()));
+    Some(image)
+}
+
 pub fn paint_sprite(
     window: &mut Window,
-    sprite: &Sprite,
+    sprite: &Arc<Sprite>,
     origin_x: f32,
     origin_y: f32,
     scale: f32,
     canvas_origin: Point<Pixels>,
 ) {
-    let w = sprite.width as usize;
-    let h = sprite.height as usize;
-    for y in 0..h {
-        let mut x = 0usize;
-        while x < w {
-            let color = sprite.pixels[y * w + x];
-            let mut len = 1usize;
-            while x + len < w && sprite.pixels[y * w + x + len] == color {
-                len += 1;
-            }
-            if color[3] > 0 {
-                let wx = origin_x + x as f32;
-                let wy = origin_y + y as f32;
-                let bounds = Bounds {
-                    origin: point(
-                        canvas_origin.x + px(wx * scale),
-                        canvas_origin.y + px(wy * scale),
-                    ),
-                    size: size(px(len as f32 * scale + 0.02), px(scale + 0.02)),
-                };
-                window.paint_quad(fill(bounds, color4_to_rgba(color)));
-            }
-            x += len;
-        }
-    }
+    let Some(image) = sprite_render_image(sprite) else {
+        return;
+    };
+    let bounds = Bounds {
+        origin: point(
+            canvas_origin.x + px(origin_x * scale),
+            canvas_origin.y + px(origin_y * scale),
+        ),
+        size: size(
+            px(sprite.width as f32 * scale),
+            px(sprite.height as f32 * scale),
+        ),
+    };
+    let _ = window.paint_image(bounds, bounds, gpui::Corners::default(), image, 0, false);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -303,8 +411,33 @@ fn paint_world_rect_rgba(
     window.paint_quad(fill(bounds, color));
 }
 
-#[allow(clippy::too_many_arguments)]
+fn shape_text(
+    window: &Window,
+    text: &str,
+    font_size: f32,
+    weight: FontWeight,
+    color: Rgba,
+) -> ShapedLine {
+    let run = TextRun {
+        len: text.len(),
+        font: gpui::Font {
+            family: ".SystemUIFont".into(),
+            weight,
+            ..Default::default()
+        },
+        color: color.into(),
+        ..Default::default()
+    };
+    window.text_system().shape_line(
+        SharedString::from(text.to_string()),
+        px(font_size),
+        &[run],
+        None,
+    )
+}
+
 fn paint_text(
+    cache: &mut StudioCanvasCache,
     window: &mut Window,
     cx: &mut App,
     text: &str,
@@ -319,43 +452,8 @@ fn paint_text(
     if text.is_empty() {
         return;
     }
-    let run = TextRun {
-        len: text.len(),
-        font: gpui::Font {
-            family: ".SystemUIFont".into(),
-            weight,
-            ..Default::default()
-        },
-        color: color.into(),
-        ..Default::default()
-    };
-    let line = window.text_system().shape_line(
-        SharedString::from(text.to_string()),
-        px(font_size),
-        &[run],
-        None,
-    );
+    let line = cache.shape_text_cached(window, text, font_size, weight, color);
     let _ = line.paint(origin, line_height, align, align_width, window, cx);
-}
-
-fn measure_text(window: &Window, text: &str, font_size: f32, weight: FontWeight) -> f32 {
-    let run = TextRun {
-        len: text.len(),
-        font: gpui::Font {
-            family: ".SystemUIFont".into(),
-            weight,
-            ..Default::default()
-        },
-        color: gpui::black(),
-        ..Default::default()
-    };
-    let line = window.text_system().shape_line(
-        SharedString::from(text.to_string()),
-        px(font_size),
-        &[run],
-        None,
-    );
-    line.width.as_f32()
 }
 
 fn paint_pill(
@@ -399,7 +497,7 @@ fn to_screen(vp: &StudioViewport, origin: Point<Pixels>, wx: f32, wy: f32) -> (f
 
 /// Renders the studio canvas. Returns the canvas element (sized full) and updates the cache.
 pub fn studio_canvas(
-    snapshot: StudioSnapshot,
+    snapshot: Rc<RefCell<StudioSnapshot>>,
     cache: Rc<RefCell<StudioCanvasCache>>,
     seed_time: f64,
 ) -> impl IntoElement {
@@ -407,18 +505,17 @@ pub fn studio_canvas(
     let snapshot_paint = snapshot.clone();
     let cache_paint = cache;
     canvas(
-        move |bounds, window, _cx| {
+        move |bounds, _window, _cx| {
             let view_w = bounds.size.width.as_f32().max(1.0);
             let view_h = bounds.size.height.as_f32().max(1.0);
             let vp = compute_viewport(view_w, view_h);
-            let dpr = window.scale_factor();
-            let k = ((vp.scale * dpr).round() as u32).clamp(1, 6);
+            let snapshot = snapshot.borrow();
             let bg = {
                 let mut cache = cache_pre.borrow_mut();
                 cache.last_viewport = vp;
                 cache.last_bounds = Some(bounds);
                 cache.nameplate_rects.clear();
-                cache.ensure_bg(snapshot.theme, k)
+                cache.ensure_bg(snapshot.theme)
             };
             (vp, bg, bounds)
         },
@@ -428,7 +525,8 @@ pub fn studio_canvas(
             let origin = prepared_bounds.origin;
             let view_w = prepared_bounds.size.width.as_f32().max(1.0);
             let view_h = prepared_bounds.size.height.as_f32().max(1.0);
-            let s = snapshot_paint;
+            let snapshot_guard = snapshot_paint.borrow();
+            let s = &*snapshot_guard;
             let scale = vp.scale;
             let is_light = s.theme.is_light();
             let p = &s.palette;
@@ -675,14 +773,14 @@ pub fn studio_canvas(
                             let burst = (t * 1.6).rem_euclid(1.0) as f32;
                             let spread = (2.0 + burst * 9.0).round();
                             let c1 = if burst < 0.5 {
-                                parse_color4("#fbbf24")
+                                rgb(0xfbbf24)
                             } else {
-                                parse_color4("#60a5fa")
+                                rgb(0x60a5fa)
                             };
                             let c2 = if burst < 0.5 {
-                                parse_color4("#34d399")
+                                rgb(0x34d399)
                             } else {
-                                parse_color4("#f472b6")
+                                rgb(0xf472b6)
                             };
                             paint_world_rect_rgba(
                                 window,
@@ -814,7 +912,7 @@ pub fn studio_canvas(
                 let ty = pl.from.y
                     + (pl.to.y - pl.from.y) * prev_p
                     - (prev_p * std::f32::consts::PI).sin() * 26.0;
-                let trail = parse_color4(&pl.color);
+                let trail = color4_to_rgba(pl.color);
                 paint_world_rect_rgba(
                     window,
                     origin,
@@ -839,9 +937,9 @@ pub fn studio_canvas(
                 if actor.hovered || is_selected {
                     let color: Rgba = if is_selected {
                         if is_light {
-                            parse_color4("#2563eb")
+                            rgb(0x2563eb)
                         } else {
-                            parse_color4("#60a5fa")
+                            rgb(0x60a5fa)
                         }
                     } else if is_light {
                         Rgba {
@@ -929,6 +1027,7 @@ pub fn studio_canvas(
                     .then(a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal))
             });
             let mut new_rects: Vec<(String, f32, f32, f32, f32)> = Vec::new();
+            let mut canvas_cache = cache_paint.borrow_mut();
             for actor in visible_actors {
                 let near_own_desk = actor.state != ActorState::WalkingIdle
                     && actor.state != ActorState::ToDesk
@@ -946,15 +1045,27 @@ pub fn studio_canvas(
                     .map(|id| id == actor.bot_id)
                     .unwrap_or(false);
                 let show_full = actor.hovered || is_selected;
-                let display_name = if show_full {
-                    actor.name.clone()
+                let display_name: &str = if show_full {
+                    actor.name.as_str()
                 } else {
-                    actor.short_name.clone()
+                    actor.short_name.as_str()
                 };
+                let text_color: Rgba = if is_selected {
+                    rgb(0xffffff)
+                } else if is_light {
+                    rgb(0x1e1b18)
+                } else {
+                    rgb(0xeef2f7)
+                };
+                let name_line = canvas_cache.shape_text_cached(
+                    window,
+                    display_name,
+                    10.5,
+                    FontWeight::SEMIBOLD,
+                    text_color,
+                );
                 let max_label_w = (view_w - 36.0).max(80.0);
-                let measured_w = measure_text(window, &display_name, 10.5, FontWeight::SEMIBOLD)
-                    .ceil()
-                    .min(max_label_w);
+                let measured_w = name_line.width.as_f32().ceil().min(max_label_w);
                 let pw = (actor.label_width + 10.0).max(measured_w + 22.0);
                 let ph = 18.0;
                 let local_x = (plate_x - origin.x.as_f32()).clamp(6.0, (view_w - pw - 6.0).max(6.0));
@@ -1059,15 +1170,15 @@ pub fn studio_canvas(
                     actor.state,
                     ActorState::Working | ActorState::Judging | ActorState::Notifying
                 ) {
-                    parse_color4("#3b82f6")
+                    rgb(0x3b82f6)
                 } else if actor.state == ActorState::Repairing {
-                    parse_color4("#ef4444")
+                    rgb(0xef4444)
                 } else if actor.state == ActorState::Celebrating {
-                    parse_color4("#22c55e")
+                    rgb(0x22c55e)
                 } else if actor.enabled {
-                    parse_color4("#94a3b8")
+                    rgb(0x94a3b8)
                 } else {
-                    parse_color4("#64748b")
+                    rgb(0x64748b)
                 };
                 paint_dot(
                     window,
@@ -1076,30 +1187,16 @@ pub fn studio_canvas(
                     2.5,
                     dot_color,
                 );
-                let text_color: Rgba = if is_selected {
-                    rgb(0xffffff)
-                } else if is_light {
-                    parse_color4("#1e1b18")
-                } else {
-                    parse_color4("#eef2f7")
-                };
-                paint_text(
-                    window,
-                    cx,
-                    &display_name,
+                let _ = name_line.paint(
                     point(origin.x + px(px_loc + 14.0), origin.y + px(py_loc)),
-                    10.5,
                     px(ph),
-                    FontWeight::SEMIBOLD,
-                    text_color,
                     TextAlign::Left,
                     None,
+                    window,
+                    cx,
                 );
             }
-            {
-                let mut cache = cache_paint.borrow_mut();
-                cache.nameplate_rects = new_rects;
-            }
+            canvas_cache.nameplate_rects = new_rects;
 
             // 9. Speech bubbles
             let mut bubbles: Vec<(&BotActor, &crate::studio::types::SpeechBubble)> = s
@@ -1150,7 +1247,7 @@ pub fn studio_canvas(
                         } else {
                             Rgba { r: 69.0 / 255.0, g: 18.0 / 255.0, b: 23.0 / 255.0, a: 0.94 }
                         },
-                        parse_color4("#ef4444"),
+                        rgb(0xef4444),
                     ),
                     BubbleTone::Warn => (
                         if is_light {
@@ -1158,7 +1255,7 @@ pub fn studio_canvas(
                         } else {
                             Rgba { r: 64.0 / 255.0, g: 42.0 / 255.0, b: 14.0 / 255.0, a: 0.94 }
                         },
-                        parse_color4("#f59e0b"),
+                        rgb(0xf59e0b),
                     ),
                     BubbleTone::Ok => (
                         if is_light {
@@ -1166,7 +1263,7 @@ pub fn studio_canvas(
                         } else {
                             Rgba { r: 18.0 / 255.0, g: 52.0 / 255.0, b: 32.0 / 255.0, a: 0.94 }
                         },
-                        parse_color4("#22c55e"),
+                        rgb(0x22c55e),
                     ),
                     BubbleTone::Active => (
                         if is_light {
@@ -1174,7 +1271,7 @@ pub fn studio_canvas(
                         } else {
                             Rgba { r: 23.0 / 255.0, g: 27.0 / 255.0, b: 36.0 / 255.0, a: 0.94 }
                         },
-                        parse_color4("#3b82f6"),
+                        rgb(0x3b82f6),
                     ),
                     BubbleTone::Normal => (
                         if is_light {
@@ -1195,11 +1292,12 @@ pub fn studio_canvas(
                 };
                 paint_pill(window, bounds, 8.0, fill_c, border_c);
                 let text_color: Rgba = if is_light {
-                    parse_color4("#1e1b18")
+                    rgb(0x1e1b18)
                 } else {
-                    parse_color4("#f1f5f9")
+                    rgb(0xf1f5f9)
                 };
                 paint_text(
+                    &mut canvas_cache,
                     window,
                     cx,
                     &bubble.text,

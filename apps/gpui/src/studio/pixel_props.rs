@@ -1,6 +1,9 @@
 //! Pixel furniture (desk, chair) sprites and dynamic props (monitor, LEDs, cables).
 //! Ported from `studio/pixel-props.ts`.
 
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex};
+
 use crate::studio::animal_sprites::parse_color;
 use crate::studio::pixel_art::Sprite;
 use crate::studio::types::{BeaconPylon, BotRole, StudioTheme};
@@ -48,8 +51,36 @@ fn hex(raw: &str) -> [u8; 4] {
     parse_color(raw)
 }
 
+const fn hex6(v: u32) -> [u8; 4] {
+    [(v >> 16) as u8, ((v >> 8) & 0xff) as u8, (v & 0xff) as u8, 255]
+}
+
+type DeskCacheKey = (bool, BotRole);
+static DESK_SPRITE_CACHE: LazyLock<Mutex<HashMap<DeskCacheKey, Arc<Sprite>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static CHAIR_SPRITE_CACHE: LazyLock<Mutex<HashMap<bool, Arc<Sprite>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
 /// 3/4 top-down pixel desk (`46 x 22` logical px).
-pub fn get_pixel_desk_sprite(theme: StudioTheme, role: BotRole) -> Sprite {
+pub fn get_pixel_desk_sprite(theme: StudioTheme, role: BotRole) -> Arc<Sprite> {
+    let key = (theme.is_light(), role);
+    if let Some(cached) = DESK_SPRITE_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned()
+    {
+        return cached;
+    }
+    let sprite = Arc::new(build_pixel_desk_sprite(theme, role));
+    DESK_SPRITE_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, sprite.clone());
+    sprite
+}
+
+fn build_pixel_desk_sprite(theme: StudioTheme, role: BotRole) -> Sprite {
     let mut s = Sprite::new(46, 22);
     let is_light = theme.is_light();
     let outline = hex("#161412");
@@ -111,7 +142,25 @@ pub fn get_pixel_desk_sprite(theme: StudioTheme, role: BotRole) -> Sprite {
 }
 
 /// Swivel chair placed directly behind the pony `(seatX, seatY)`.
-pub fn get_pixel_chair_sprite(theme: StudioTheme) -> Sprite {
+pub fn get_pixel_chair_sprite(theme: StudioTheme) -> Arc<Sprite> {
+    let key = theme.is_light();
+    if let Some(cached) = CHAIR_SPRITE_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned()
+    {
+        return cached;
+    }
+    let sprite = Arc::new(build_pixel_chair_sprite(theme));
+    CHAIR_SPRITE_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, sprite.clone());
+    sprite
+}
+
+fn build_pixel_chair_sprite(theme: StudioTheme) -> Sprite {
     let mut s = Sprite::new(16, 16);
     let is_light = theme.is_light();
     let outline = hex("#161412");
@@ -140,28 +189,28 @@ pub fn monitor_rects(
     let my = (desk_y - 12.0).round();
 
     let glow_color = if error {
-        hex("#ef4444")
+        hex6(0xef4444)
     } else {
         match role {
-            BotRole::Scout => hex("#38bdf8"),
-            BotRole::Writer => hex("#f59e0b"),
-            BotRole::Engineer => hex("#4ade80"),
+            BotRole::Scout => hex6(0x38bdf8),
+            BotRole::Writer => hex6(0xf59e0b),
+            BotRole::Engineer => hex6(0x4ade80),
         }
     };
 
     // Monitor stand
-    out.push((mx + 6.0, my + 12.0, 4.0, 3.0, hex("#161412")));
-    out.push((mx + 4.0, my + 14.0, 8.0, 2.0, hex("#161412")));
+    out.push((mx + 6.0, my + 12.0, 4.0, 3.0, hex6(0x161412)));
+    out.push((mx + 4.0, my + 14.0, 8.0, 2.0, hex6(0x161412)));
     // Monitor frame
-    out.push((mx + 1.0, my + 1.0, 14.0, 11.0, hex("#161412")));
-    out.push((mx + 2.0, my + 2.0, 12.0, 9.0, hex("#313847")));
+    out.push((mx + 1.0, my + 1.0, 14.0, 11.0, hex6(0x161412)));
+    out.push((mx + 2.0, my + 2.0, 12.0, 9.0, hex6(0x313847)));
     // Screen interior
     let interior = if active {
-        hex("#111827")
+        hex6(0x111827)
     } else if error {
-        hex("#2a1215")
+        hex6(0x2a1215)
     } else {
-        hex("#1a1f29")
+        hex6(0x1a1f29)
     };
     out.push((mx + 3.0, my + 3.0, 10.0, 7.0, interior));
 
@@ -172,25 +221,25 @@ pub fn monitor_rects(
             my + 5.0,
             8.0,
             3.0,
-            hex(if blink { "#ef4444" } else { "#991b1b" }),
+            if blink { hex6(0xef4444) } else { hex6(0x991b1b) },
         ));
     } else if active {
         let step = (time_sec * 6.0).floor() as i64;
         let w1 = (4 + ((step * 3) % 5)) as f32;
         out.push((mx + 4.0, my + 4.0, w1, 1.0, glow_color));
         let w2 = (3 + (((step + 2) * 5) % 6)) as f32;
-        out.push((mx + 4.0, my + 6.0, w2, 1.0, parse_color("rgba(255,255,255,0.75)")));
+        out.push((mx + 4.0, my + 6.0, w2, 1.0, [255, 255, 255, 191]));
         let w3 = (2 + (((step + 1) * 4) % 7)) as f32;
         out.push((mx + 4.0, my + 8.0, w3, 1.0, glow_color));
 
         let cast = match role {
-            BotRole::Scout => parse_color("rgba(56,189,248,0.14)"),
-            BotRole::Writer => parse_color("rgba(245,158,11,0.14)"),
-            BotRole::Engineer => parse_color("rgba(74,222,128,0.14)"),
+            BotRole::Scout => [56, 189, 248, 36],
+            BotRole::Writer => [245, 158, 11, 36],
+            BotRole::Engineer => [74, 222, 128, 36],
         };
         out.push((mx + 3.0, my + 12.0, 14.0, 6.0, cast));
     } else {
-        out.push((mx + 11.0, my + 8.0, 1.0, 1.0, hex("#64748b")));
+        out.push((mx + 11.0, my + 8.0, 1.0, 1.0, hex6(0x64748b)));
     }
 
     out
@@ -206,14 +255,14 @@ pub fn server_led_rects(pylons: &[BeaconPylon], time_sec: f64) -> Vec<Rect> {
         let idle_twinkle =
             (((time_sec * 1.5 + i as f64 * 1.7).floor() as i64) % 3 + 3) % 3 == 0;
         let color = if active_pulse || idle_twinkle {
-            parse_color(&py.color)
+            py.color
         } else {
-            hex("#334155")
+            hex6(0x334155)
         };
         out.push((lx, ly, 3.0, 2.0, color));
         if active_pulse {
-            out.push((lx - 1.0, ly - 1.0, 5.0, 4.0, parse_color("rgba(255,255,255,0.7)")));
-            out.push((lx, ly, 3.0, 2.0, parse_color(&py.color)));
+            out.push((lx - 1.0, ly - 1.0, 5.0, 4.0, [255, 255, 255, 179]));
+            out.push((lx, ly, 3.0, 2.0, py.color));
         }
     }
     out
@@ -221,12 +270,16 @@ pub fn server_led_rects(pylons: &[BeaconPylon], time_sec: f64) -> Vec<Rect> {
 
 pub fn floor_cable_color(theme: StudioTheme) -> [u8; 4] {
     if theme.is_light() {
-        parse_color("rgba(59,130,246,0.34)")
+        [59, 130, 246, 87]
     } else {
-        parse_color("rgba(96,165,250,0.30)")
+        [96, 165, 250, 77]
     }
 }
 
 pub fn floor_cable_node_color(theme: StudioTheme) -> [u8; 4] {
-    hex(if theme.is_light() { "#3b82f6" } else { "#60a5fa" })
+    if theme.is_light() {
+        hex6(0x3b82f6)
+    } else {
+        hex6(0x60a5fa)
+    }
 }

@@ -400,7 +400,7 @@ pub fn compute_beacon_pylons(targets: &[DeliveryTarget]) -> Vec<BeaconPylon> {
         .into_iter()
         .enumerate()
         .map(|(idx, (id, channel, label))| BeaconPylon {
-            color: channel_color(&channel).to_string(),
+            color: crate::studio::animal_sprites::parse_color(channel_color(&channel)),
             x: DISPATCH_POS.x - 12.0 + idx as f32 * 8.0,
             y: DISPATCH_POS.y,
             pulse: 0.0,

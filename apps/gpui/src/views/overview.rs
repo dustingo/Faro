@@ -1,5 +1,7 @@
 //! Native, static data-visualization overview (KPIs, run trend, status mix, Bot pulse).
 
+use std::rc::Rc;
+
 use chrono::{Duration, Local, NaiveDate};
 use gpui::prelude::*;
 use gpui::{
@@ -88,6 +90,7 @@ pub fn daily_activity(
 }
 
 /// Recent statuses for one Bot, oldest to newest (entries are newest-first).
+#[cfg(test)]
 pub fn bot_recent_statuses(entries: &[RunEntry], bot_id: &str, limit: usize) -> Vec<String> {
     let mut statuses: Vec<String> = entries
         .iter()
@@ -133,30 +136,111 @@ struct BotPulse {
     latest_focus: i64,
 }
 
+pub struct OverviewDerived {
+    attention_len: usize,
+    days: Vec<(NaiveDate, DayStats)>,
+    totals: DayStats,
+    recent_14: usize,
+    unread: usize,
+    enabled_bots: usize,
+    running_count: usize,
+    active_schedules: usize,
+    pulses: Vec<BotPulse>,
+}
+
+pub struct OverviewCache {
+    rev: u64,
+    lang: UiLanguage,
+    today: NaiveDate,
+    derived: Rc<OverviewDerived>,
+}
+
+fn overview_derived(app: &mut AppState) -> Rc<OverviewDerived> {
+    let today = Local::now().date_naive();
+    if let Some(cache) = &app.overview_cache {
+        if cache.rev == app.data_rev && cache.lang == app.language && cache.today == today {
+            return cache.derived.clone();
+        }
+    }
+    let attention = app.attention_items();
+    let days = daily_activity(&app.entries, today, TREND_DAYS);
+    let totals = DayStats::from_entries(&app.entries);
+    let recent_14: usize = days.iter().map(|(_, day)| day.total()).sum();
+    let unread = app.entries.iter().filter(|entry| !entry.read).count();
+    let enabled_bots = app.bots.iter().filter(|bot| bot.enabled).count();
+    let running_count = app.running_bots.len();
+    let active_schedules = app.schedules.iter().filter(|schedule| schedule.enabled).count();
+    let pulses = build_bot_pulses(&app.bots, &app.entries, &app.running_bots);
+    let derived = Rc::new(OverviewDerived {
+        attention_len: attention.len(),
+        days,
+        totals,
+        recent_14,
+        unread,
+        enabled_bots,
+        running_count,
+        active_schedules,
+        pulses,
+    });
+    app.overview_cache = Some(OverviewCache {
+        rev: app.data_rev,
+        lang: app.language,
+        today,
+        derived: derived.clone(),
+    });
+    derived
+}
+
+#[derive(Default)]
+struct BotPulseAcc<'a> {
+    total_runs: usize,
+    ok_runs: usize,
+    recent_statuses: Vec<&'a str>,
+    latest: Option<&'a RunEntry>,
+}
+
 fn build_bot_pulses(
     bots: &[BotRecord],
     entries: &[RunEntry],
     running_bots: &std::collections::HashSet<String>,
 ) -> Vec<BotPulse> {
+    let mut by_bot: std::collections::HashMap<&str, BotPulseAcc<'_>> =
+        std::collections::HashMap::with_capacity(bots.len());
+    for entry in entries {
+        let acc = by_bot.entry(entry.bot_id.as_str()).or_default();
+        acc.total_runs += 1;
+        if entry.status == "ok" {
+            acc.ok_runs += 1;
+        }
+        if acc.latest.is_none() {
+            acc.latest = Some(entry);
+        }
+        if acc.recent_statuses.len() < BOT_PULSE_RUNS {
+            acc.recent_statuses.push(entry.status.as_str());
+        }
+    }
     let mut pulses: Vec<BotPulse> = bots
         .iter()
         .map(|bot| {
-            let bot_entries: Vec<&RunEntry> = entries
-                .iter()
-                .filter(|entry| entry.bot_id == bot.id)
-                .collect();
-            let total_runs = bot_entries.len();
-            let ok_runs = bot_entries
-                .iter()
-                .filter(|entry| entry.status == "ok")
-                .count();
-            let success_rate = if total_runs == 0 {
-                None
-            } else {
-                Some(((ok_runs as f32 / total_runs as f32) * 100.0).round() as u32)
-            };
-            let statuses = bot_recent_statuses(entries, &bot.id, BOT_PULSE_RUNS);
-            let latest = bot_entries.first().copied();
+            let acc = by_bot.get(bot.id.as_str());
+            let total_runs = acc.map(|a| a.total_runs).unwrap_or(0);
+            let success_rate = acc.and_then(|a| {
+                if a.total_runs == 0 {
+                    None
+                } else {
+                    Some(((a.ok_runs as f32 / a.total_runs as f32) * 100.0).round() as u32)
+                }
+            });
+            let statuses: Vec<String> = acc
+                .map(|a| {
+                    a.recent_statuses
+                        .iter()
+                        .rev()
+                        .map(|status| (*status).to_string())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let latest = acc.and_then(|a| a.latest);
             BotPulse {
                 bot: bot.clone(),
                 running: running_bots.contains(&bot.id),
@@ -769,15 +853,13 @@ pub fn render_overview(
     let available = (vw - rail_width(vw)).max(320.0);
     let inner_w = (available.min(1080.0) - 64.0).max(240.0);
 
-    let attention = collect_attention_items(lang, &app.bots, &app.latest_runs, &app.entries);
-    let today = Local::now().date_naive();
-    let days = daily_activity(&app.entries, today, TREND_DAYS);
-    let totals = DayStats::from_entries(&app.entries);
-    let recent_14: usize = days.iter().map(|(_, day)| day.total()).sum();
-    let unread = app.entries.iter().filter(|entry| !entry.read).count();
-    let enabled_bots = app.bots.iter().filter(|bot| bot.enabled).count();
-    let running_count = app.running_bots.len();
-    let active_schedules = app.schedules.iter().filter(|schedule| schedule.enabled).count();
+    let data = overview_derived(app);
+    let totals = data.totals;
+    let recent_14 = data.recent_14;
+    let unread = data.unread;
+    let enabled_bots = data.enabled_bots;
+    let running_count = data.running_count;
+    let active_schedules = data.active_schedules;
     let total = totals.total();
 
     let refresh = ui::button(
@@ -947,7 +1029,7 @@ pub fn render_overview(
             pal.amber,
             pal.amber_tint,
             t_en(lang, "待关注", "Needs attention"),
-            attention.len().to_string(),
+            data.attention_len.to_string(),
             if lang == UiLanguage::En {
                 format!("{unread} unread")
             } else {
@@ -968,7 +1050,7 @@ pub fn render_overview(
             },
         ));
 
-    let trend_el = build_trend_card(&pal, lang, &days, recent_14);
+    let trend_el = build_trend_card(&pal, lang, &data.days, recent_14);
     let status_el = build_status_card(&pal, lang, &totals);
     let charts_row = if inner_w < 760.0 {
         div()
@@ -987,7 +1069,7 @@ pub fn render_overview(
             .child(div().w(px(300.)).flex_shrink_0().child(status_el))
     };
 
-    let pulses = build_bot_pulses(&app.bots, &app.entries, &app.running_bots);
+    let pulses = &data.pulses;
     let gap = 12.0_f32;
     let cols = if inner_w >= 920.0 {
         3.0
@@ -1009,7 +1091,7 @@ pub fn render_overview(
                 .child(t_en(lang, "还没有 Bot", "No Bots yet")),
         );
     } else {
-        for pulse in &pulses {
+        for pulse in pulses {
             cards = cards.child(render_bot_card(pulse, &pal, lang, card_w, cx));
         }
     }
@@ -1110,4 +1192,45 @@ mod tests {
         };
         assert_eq!(stats.success_pct(), Some(75));
     }
+    fn sample_bot(id: &str, name: &str) -> BotRecord {
+        BotRecord {
+            id: id.into(),
+            name: name.into(),
+            description: String::new(),
+            bot_type: "cli_task".into(),
+            enabled: true,
+            config: BotConfig::default(),
+            spec: None,
+            created_at: "2026-12-01T00:00:00".into(),
+            updated_at: "2026-12-01T00:00:00".into(),
+            last_run_at: None,
+            last_status: None,
+            last_focus_count: 0,
+            last_secondary_count: 0,
+            last_error: None,
+        }
+    }
+
+    #[test]
+    fn build_bot_pulses_matches_single_bot_summary_in_chronological_order() {
+        let bots = vec![sample_bot("b1", "One"), sample_bot("b2", "Two")];
+        let entries = vec![
+            entry(4, "b1", "2026-12-18T10:00:00", "ok"),
+            entry(3, "b2", "2026-12-17T10:00:00", "failed"),
+            entry(2, "b1", "2026-12-16T10:00:00", "ok"),
+            entry(1, "b1", "2026-12-15T10:00:00", "failed"),
+        ];
+        let running = std::collections::HashSet::new();
+        let pulses = build_bot_pulses(&bots, &entries, &running);
+        let one = pulses.iter().find(|p| p.bot.id == "b1").unwrap();
+        assert_eq!(one.total_runs, 3);
+        assert_eq!(one.success_rate, Some(67));
+        assert_eq!(one.statuses, vec!["failed", "ok", "ok"]);
+        assert_eq!(one.latest_id, Some(4));
+        let two = pulses.iter().find(|p| p.bot.id == "b2").unwrap();
+        assert_eq!(two.total_runs, 1);
+        assert_eq!(two.success_rate, Some(0));
+        assert_eq!(two.statuses, vec!["failed"]);
+    }
+
 }

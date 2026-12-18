@@ -1,3 +1,7 @@
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, LazyLock, Mutex};
+
 use gpui::prelude::*;
 use gpui::{
     div, px, relative, AnyElement, Context, ElementId, FontWeight, Hsla, IntoElement, ParentElement,
@@ -30,7 +34,7 @@ fn status_text_color(pal: &Palette, status: VisualStatus) -> gpui::Rgba {
     }
 }
 
-fn render_metrics(pal: &Palette, items: Vec<MetricItem>) -> AnyElement {
+fn render_metrics(pal: &Palette, items: &[MetricItem]) -> AnyElement {
     let mut grid = div().flex().flex_wrap().gap(px(10.)).my(px(12.));
     for item in items {
         let border = match item.status {
@@ -52,21 +56,21 @@ fn render_metrics(pal: &Palette, items: Vec<MetricItem>) -> AnyElement {
                 div()
                     .text_size(px(11.))
                     .text_color(pal.ink_muted)
-                    .child(item.label),
+                    .child(item.label.clone()),
             )
             .child(
                 div()
                     .text_size(px(18.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(pal.ink)
-                    .child(item.value),
+                    .child(item.value.clone()),
             );
         if !item.delta.is_empty() {
             card = card.child(
                 div()
                     .text_size(px(11.))
                     .text_color(status_text_color(pal, item.status))
-                    .child(item.delta),
+                    .child(item.delta.clone()),
             );
         }
         grid = grid.child(card);
@@ -74,7 +78,7 @@ fn render_metrics(pal: &Palette, items: Vec<MetricItem>) -> AnyElement {
     grid.into_any_element()
 }
 
-fn render_chart(pal: &Palette, id: ElementId, items: Vec<BarItem>) -> AnyElement {
+fn render_chart(pal: &Palette, id: ElementId, items: &[BarItem]) -> AnyElement {
     let use_vector_bars = items.len() >= 2
         && items.len() <= 8
         && items.iter().all(|i| i.label.chars().count() <= 14);
@@ -90,7 +94,7 @@ fn render_chart(pal: &Palette, id: ElementId, items: Vec<BarItem>) -> AnyElement
             .w_full()
             .h(px(184.))
             .child(
-                BarChart::new(items)
+                BarChart::new(items.to_vec())
                     .id(id)
                     .band(|i| i.label.clone())
                     .value(|i| i.num)
@@ -143,8 +147,8 @@ fn render_chart(pal: &Palette, id: ElementId, items: Vec<BarItem>) -> AnyElement
                         .justify_between()
                         .text_size(px(13.))
                         .text_color(pal.ink_secondary)
-                        .child(item.label)
-                        .child(item.display),
+                        .child(item.label.clone())
+                        .child(item.display.clone()),
                 )
                 .child(
                     div()
@@ -166,11 +170,11 @@ fn render_chart(pal: &Palette, id: ElementId, items: Vec<BarItem>) -> AnyElement
     chart.into_any_element()
 }
 
-fn render_flow(pal: &Palette, flow: FlowItem) -> AnyElement {
+fn render_flow(pal: &Palette, flow: &FlowItem) -> AnyElement {
     let mut row = div().flex().flex_wrap().items_center().gap(px(6.)).my(px(12.));
     for (idx, node) in flow.nodes.iter().enumerate() {
         if idx > 0 {
-            let edge = flow.edges.get(idx - 1).cloned().unwrap_or_default();
+            let edge = flow.edges.get(idx - 1).map(String::as_str).unwrap_or("");
             row = row.child(
                 div()
                     .flex()
@@ -182,7 +186,7 @@ fn render_flow(pal: &Palette, flow: FlowItem) -> AnyElement {
                             div()
                                 .text_size(px(11.))
                                 .text_color(pal.ink_muted)
-                                .child(edge),
+                                .child(edge.to_string()),
                         )
                     })
                     .child(crate::icons::icon("chevronRight", 14., pal.ink_muted)),
@@ -204,6 +208,29 @@ fn render_flow(pal: &Palette, flow: FlowItem) -> AnyElement {
     row.into_any_element()
 }
 
+type CachedSegments = (u64, usize, Arc<Vec<MarkdownSegment>>);
+static SEGMENT_CACHE: LazyLock<Mutex<Vec<CachedSegments>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+const SEGMENT_CACHE_CAP: usize = 8;
+
+fn cached_markdown_segments(source: &str) -> Arc<Vec<MarkdownSegment>> {
+    let mut hasher = DefaultHasher::new();
+    source.hash(&mut hasher);
+    let hash = hasher.finish();
+    let len = source.len();
+    {
+        let cache = SEGMENT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, _, segments)) = cache.iter().find(|(h, l, _)| *h == hash && *l == len) {
+            return segments.clone();
+        }
+    }
+    let segments = Arc::new(split_markdown_segments(source));
+    let mut cache = SEGMENT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    cache.retain(|(h, l, _)| !(*h == hash && *l == len));
+    cache.insert(0, (hash, len, segments.clone()));
+    cache.truncate(SEGMENT_CACHE_CAP);
+    segments
+}
+
 pub fn markdown_view(
     app: &AppState,
     source: &str,
@@ -211,12 +238,12 @@ pub fn markdown_view(
     _cx: &mut Context<AppState>,
 ) -> AnyElement {
     let pal = *theme::palette(app.theme);
-    let segments = split_markdown_segments(source);
+    let segments = cached_markdown_segments(source);
     if segments.is_empty() {
         return div().into_any_element();
     }
     let mut container = div().flex().flex_col().w_full();
-    for (idx, segment) in segments.into_iter().enumerate() {
+    for (idx, segment) in segments.iter().enumerate() {
         let el: AnyElement = match segment {
             MarkdownSegment::Markdown(text) => {
                 let trimmed = text.trim();
@@ -298,5 +325,14 @@ mod tests {
         let nested = wrap_markdown_code_fence("outer\n```\ninner\n```\nend");
         assert!(nested.starts_with("````text\n"));
         assert!(nested.ends_with("\n````"));
+    }
+
+    #[test]
+    fn cached_segments_reuses_parsed_segments() {
+        let source = "```metrics\nCPU: 72%\n```";
+        let first = cached_markdown_segments(source);
+        let second = cached_markdown_segments(source);
+        assert!(Arc::ptr_eq(&first, &second));
+        assert!(matches!(first.as_slice(), [MarkdownSegment::Metrics(_)]));
     }
 }

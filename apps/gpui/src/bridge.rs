@@ -269,7 +269,10 @@ impl Bridge {
             |paths| {
                 let db = Database::open(&paths.db_path).map_err(|e| e.to_string())?;
                 let rows = db.run_index("").map_err(|e| e.to_string())?;
-                Ok(rows.iter().filter_map(RunEntry::from_value).collect())
+                Ok(rows
+                    .into_iter()
+                    .map(RunEntry::from_index_record)
+                    .collect())
             },
             BridgeEvent::Entries,
         );
@@ -281,7 +284,10 @@ impl Bridge {
             move |paths| {
                 let db = Database::open(&paths.db_path).map_err(|e| e.to_string())?;
                 let rows = db.run_index(&q).map_err(|e| e.to_string())?;
-                Ok(rows.iter().filter_map(RunEntry::from_value).collect())
+                Ok(rows
+                    .into_iter()
+                    .map(RunEntry::from_index_record)
+                    .collect())
             },
             move |result| BridgeEvent::SearchResults { query, result },
         );

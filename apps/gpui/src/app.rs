@@ -317,7 +317,10 @@ impl AppState {
         };
         if let Some(target_run_idx) = next_run_idx {
             self.inbox_selected_index = Some(target_run_idx);
-            let rows = views::inbox::build_inbox_rows(&filtered, views::inbox::RunRowsSection::Inbox);
+            let rows = views::inbox::build_inbox_rows(
+                filtered.as_slice(),
+                views::inbox::RunRowsSection::Inbox,
+            );
             if let Some(vlist_idx) = rows.iter().position(|r| {
                 matches!(r, views::inbox::RunListRow::Run { run_idx, .. } if *run_idx == target_run_idx)
             }) {

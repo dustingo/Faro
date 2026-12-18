@@ -108,16 +108,20 @@ fn index_stress_and_cross_bot_read() {
     WITH RECURSIVE counts(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM counts WHERE x<200)
     INSERT INTO bots(id,name,bot_type,created_at,updated_at) SELECT 'bot'||x,'Test '||x,'cli_task','a','b' FROM counts;
     WITH RECURSIVE counts(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM counts WHERE x<10000)
-    INSERT INTO bot_runs(bot_id,trigger_type,started_at,finished_at,status,digest_date,window_start,window_end,digest_json)
+    INSERT INTO bot_runs(bot_id,trigger_type,started_at,finished_at,status,digest_date,window_start,window_end,digest_json,digest_search)
     SELECT 'bot'||(1+(x-1)%200),'manual','s','f','ok','d','s','f',
-    json_object('kind','observation','summary','demo','markdown','report','payload',json_object('stdout',printf('%01024d',x)||' probe#'||x)) FROM counts; COMMIT;").unwrap();
+    json_object('kind','observation','summary','demo','markdown','report','payload',json_object('stdout',printf('%01024d',x)||' probe#'||x)),
+    'demo report probe#'||x FROM counts; COMMIT;").unwrap();
     let start = std::time::Instant::now();
-    assert_eq!(db.run_index("").unwrap().len(), 10000);
+    assert_eq!(
+        db.run_index("").unwrap().len(),
+        faro_core::db::RUN_INDEX_LIMIT as usize
+    );
     let index = start.elapsed();
     let start = std::time::Instant::now();
     let result = db.run_index("probe#9999").unwrap();
     assert_eq!(result.len(), 1);
-    assert_eq!(result[0]["id"], 9999);
+    assert_eq!(result[0].id, 9999);
     println!(
         "200 Bots / 10000 records: index {:?}, search {:?}",
         index,

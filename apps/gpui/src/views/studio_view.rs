@@ -1,16 +1,48 @@
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use gpui::{
     canvas, div, fill, point, px, size, AnyElement, Context, FontWeight, InteractiveElement,
-    IntoElement, MouseButton, ParentElement, StatefulInteractiveElement, Styled, Window,
+    IntoElement, MouseButton, ParentElement, Render, StatefulInteractiveElement, Styled, Window,
 };
 
 use crate::i18n::t_en;
 use crate::models::{ContextAction, ContextMenuItem, ContextMenuState};
 use crate::state::AppState;
-use crate::studio::canvas_view::{studio_canvas, StudioSnapshot};
+use crate::studio::canvas_view::{studio_canvas, StudioCanvasCache, StudioSnapshot};
 use crate::studio::types::StudioTheme;
 use crate::theme::{self};
 use crate::ui;
 use crate::views::rail_width;
+
+pub struct StudioCanvasView {
+    snapshot: Rc<RefCell<StudioSnapshot>>,
+    cache: Rc<RefCell<StudioCanvasCache>>,
+}
+
+impl StudioCanvasView {
+    pub fn new(
+        snapshot: Rc<RefCell<StudioSnapshot>>,
+        cache: Rc<RefCell<StudioCanvasCache>>,
+    ) -> Self {
+        Self { snapshot, cache }
+    }
+
+    pub fn rebind(
+        &mut self,
+        snapshot: Rc<RefCell<StudioSnapshot>>,
+        cache: Rc<RefCell<StudioCanvasCache>>,
+    ) {
+        self.snapshot = snapshot;
+        self.cache = cache;
+    }
+}
+
+impl Render for StudioCanvasView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        studio_canvas(self.snapshot.clone(), self.cache.clone(), 0.0)
+    }
+}
 
 pub fn render_studio_view(
     app: &mut AppState,
@@ -28,14 +60,7 @@ pub fn render_studio_view(
     let canvas_w = content_w.min(content_h * 16.0 / 9.0);
     let canvas_h = (content_w * 9.0 / 16.0).min(content_h);
 
-    let partition = crate::studio::partition_studio_floors(
-        &app.bots,
-        &app.running_bots,
-        &app.running_started_at,
-        &app.active_relays_like(),
-        Some(&mut app.group_run_started_at),
-        8,
-    );
+    let partition = app.studio_partition();
     let floor_idx = app.prefs.studio_floor_index.min(partition.floors.len().saturating_sub(1));
     let floor = partition.floors.get(floor_idx);
 
@@ -55,9 +80,10 @@ pub fn render_studio_view(
         unread: app.studio.unread.clone(),
         palette: pal,
     };
-
-    let cache = app.studio.canvas.clone();
     let studio_theme = snapshot.theme;
+    *app.studio.snapshot.borrow_mut() = snapshot;
+    let studio_view = app.studio_view.clone();
+    let _ = app.studio_view.update(cx, |_, cx| cx.notify());
     let backdrop_cache = app.studio.canvas.clone();
     let backdrop_tint = if studio_theme.is_light() {
         gpui::Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.28 }
@@ -106,7 +132,7 @@ pub fn render_studio_view(
         .shadow_lg()
         .track_focus(&app.studio_focus)
         .key_context("StudioCanvas")
-        .child(studio_canvas(snapshot, cache, app.studio.world.time_sec))
+        .child(studio_view)
         .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| {
             this.handle_studio_key_down(ev, window, cx);
         }))

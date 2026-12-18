@@ -16,13 +16,15 @@ use gpui::{
     canvas, div, fill, point, px, quad, size, BorderStyle, Bounds, ClipboardItem, Context,
     CursorStyle, ElementInputHandler, EntityInputHandler, FontStyle, FontWeight, InteractiveElement,
     IntoElement, KeyDownEvent, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement, Pixels, Point, Rgba, ScrollDelta, ScrollEvent, SharedString,
-    Styled, TextAlign, TextRun, TouchPhase, UTF16Selection, Window,
+    FocusHandle, MouseUpEvent, ParentElement, Pixels, Point, Rgba, Render, ScrollDelta, ScrollEvent,
+    ShapedLine, SharedString, Styled, TextAlign, TextRun, TouchPhase, UTF16Selection, WeakEntity,
+    Window,
 };
 
+use crate::bridge::Bridge;
 use crate::state::AppState;
 use crate::terminal_help::terminal_hint_detector;
-use crate::theme::{self, Palette};
+use crate::theme::{self};
 
 #[derive(Clone)]
 pub struct EventProxy {
@@ -143,6 +145,28 @@ pub struct TerminalSession {
     pub scroll_px: f32,
     pub hovered_link: Option<(Line, Column, Column, String)>,
     pub hovered_link_active: bool,
+    hover_probe: Option<(i32, usize)>,
+    shape_cache: Vec<RowShapedCache>,
+    scratch: TerminalScratch,
+}
+
+#[derive(Default)]
+struct RowShapedCache {
+    fingerprint: Option<u64>,
+    runs: Vec<CachedShapedRun>,
+}
+
+struct CachedShapedRun {
+    start_col: usize,
+    shaped: ShapedLine,
+}
+
+#[derive(Default)]
+struct TerminalScratch {
+    rects: Vec<LayoutRect>,
+    block_rects: Vec<BlockElementRect>,
+    decorations: Vec<DecorationQuad>,
+    batched_runs: Vec<BatchedTextRun>,
 }
 
 impl TerminalSession {
@@ -192,6 +216,9 @@ impl TerminalSession {
             scroll_px: 0.0,
             hovered_link: None,
             hovered_link_active: false,
+            hover_probe: None,
+            shape_cache: Vec::new(),
+            scratch: TerminalScratch::default(),
         }
     }
 
@@ -201,6 +228,7 @@ impl TerminalSession {
         self.selection = None;
         self.hovered_link = None;
         self.hovered_link_active = false;
+        self.hover_probe = None;
         self.scroll_px = 0.0;
     }
 
@@ -598,7 +626,7 @@ struct TermColors {
     cursor_u8: Rgb,
 }
 
-fn term_colors(_pal: &Palette, is_light: bool) -> TermColors {
+fn term_colors(is_light: bool) -> TermColors {
     if is_light {
         TermColors {
             fg: gpui::rgb(0x111318),
@@ -947,6 +975,12 @@ fn collect_block_element(
 }
 
 /// Pure helper that converts a row of terminal cells into batched text runs (tested directly).
+#[inline]
+fn hash_mix(hash: &mut u64, value: u64) {
+    *hash ^= value;
+    *hash = hash.wrapping_mul(0x100_0000_01b3);
+}
+
 pub fn batch_row_cells(
     row_idx: i32,
     cells: &[(usize, char, Option<&[char]>, Flags, Rgba, bool, bool)],
@@ -1156,39 +1190,69 @@ pub fn select_word_bounds_in_row(chars: &[char], col: usize) -> (usize, usize) {
 }
 
 pub fn find_url_at_col(row_text: &str, col: usize) -> Option<(String, usize, usize)> {
-    let chars: Vec<char> = row_text.chars().collect();
-    if col >= chars.len() {
+    if col >= row_text.chars().count() {
         return None;
     }
-    let mut i = 0usize;
-    while i < chars.len() {
-        let rest: String = chars[i..].iter().collect();
-        let is_url = rest.starts_with("https://") || rest.starts_with("http://");
-        if is_url {
-            let start = i;
-            let mut end = i;
-            while end < chars.len() && !chars[end].is_whitespace() && !chars[end].is_control() {
-                end += 1;
+    let mut cursor = row_text;
+    let mut start_char = 0usize;
+    while !cursor.is_empty() {
+        let prefix_len = if cursor.starts_with("https://") {
+            8
+        } else if cursor.starts_with("http://") {
+            7
+        } else {
+            0
+        };
+        if prefix_len > 0 {
+            let mut end_char = start_char;
+            let mut end_byte = 0usize;
+            for (off, ch) in cursor.char_indices() {
+                if ch.is_whitespace() || ch.is_control() {
+                    break;
+                }
+                end_char += 1;
+                end_byte = off + ch.len_utf8();
             }
-            while end > start
-                && matches!(
-                    chars[end - 1],
+            let mut trimmed_byte = end_byte;
+            while end_char > start_char {
+                let Some(last) = cursor[..trimmed_byte].chars().next_back() else {
+                    break;
+                };
+                if matches!(
+                    last,
                     '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '"' | ')' | ']' | '}' | '>'
-                )
-            {
-                end -= 1;
-            }
-            let min_prefix = if rest.starts_with("https://") { 8 } else { 7 };
-            if end > start + min_prefix {
-                let end_inclusive = end - 1;
-                if col >= start && col <= end_inclusive {
-                    let url: String = chars[start..=end_inclusive].iter().collect();
-                    return Some((url, start, end_inclusive));
+                ) {
+                    trimmed_byte -= last.len_utf8();
+                    end_char -= 1;
+                } else {
+                    break;
                 }
             }
-            i = end.max(start + 1);
+            let min_prefix = prefix_len;
+            if end_char > start_char + min_prefix {
+                let end_inclusive = end_char - 1;
+                if col >= start_char && col <= end_inclusive {
+                    return Some((
+                        cursor[..trimmed_byte].to_string(),
+                        start_char,
+                        end_inclusive,
+                    ));
+                }
+            }
+            let skip_chars = end_char.max(start_char + 1) - start_char;
+            let skip_byte = cursor
+                .char_indices()
+                .nth(skip_chars)
+                .map(|(off, _)| off)
+                .unwrap_or(cursor.len());
+            cursor = &cursor[skip_byte..];
+            start_char += skip_chars;
         } else {
-            i += 1;
+            let Some(ch) = cursor.chars().next() else {
+                break;
+            };
+            cursor = &cursor[ch.len_utf8()..];
+            start_char += 1;
         }
     }
     None
@@ -1214,39 +1278,96 @@ pub fn encode_scroll_report(
     Some(out)
 }
 
-pub fn terminal_element(
-    app: &mut AppState,
+#[derive(Clone, Copy)]
+pub struct TerminalCanvasParams {
     run_id: i64,
-    _window: &mut Window,
-    cx: &mut Context<AppState>,
-) -> gpui::AnyElement {
-    let pal = *theme::palette(app.theme);
-    let is_light = app.theme == theme::ThemeKind::Light;
-    let font_size = if (11.0..=22.0).contains(&app.prefs.terminal_font_size) {
-        app.prefs.terminal_font_size
-    } else {
-        14.0
-    };
-    let focus_handle = app.terminal_focus.clone();
-    let ui = app.terminal_ui.clone();
-    let link_active = ui
-        .borrow()
-        .session_for_run(run_id)
-        .map(|s| s.hovered_link_active)
-        .unwrap_or(false);
-    let bridge = app.bridge.clone();
-    let entity = cx.entity();
-    let colors = term_colors(&pal, is_light);
+    font_size: f32,
+    colors: TermColors,
+}
 
-    let canvas_el = canvas(
+impl TerminalCanvasParams {
+    pub fn new() -> Self {
+        Self {
+            run_id: 0,
+            font_size: 14.0,
+            colors: term_colors(false),
+        }
+    }
+
+    pub fn update(&mut self, run_id: i64, font_size: f32, is_light: bool) {
+        self.run_id = run_id;
+        self.font_size = font_size;
+        self.colors = term_colors(is_light);
+    }
+}
+
+pub struct TerminalCanvasView {
+    params: Rc<RefCell<TerminalCanvasParams>>,
+    focus_handle: FocusHandle,
+    ui: Rc<RefCell<TerminalUi>>,
+    bridge: Bridge,
+    app_entity: WeakEntity<AppState>,
+}
+
+impl TerminalCanvasView {
+    pub fn new(
+        params: Rc<RefCell<TerminalCanvasParams>>,
+        focus_handle: FocusHandle,
+        ui: Rc<RefCell<TerminalUi>>,
+        bridge: Bridge,
+        app_entity: WeakEntity<AppState>,
+    ) -> Self {
+        Self {
+            params,
+            focus_handle,
+            ui,
+            bridge,
+            app_entity,
+        }
+    }
+}
+
+impl Render for TerminalCanvasView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let params = *self.params.borrow();
+        let run_id = params.run_id;
+        let font_size = params.font_size;
+        let colors = params.colors;
+        let focus_handle = self.focus_handle.clone();
+        let ui = self.ui.clone();
+        let bridge = self.bridge.clone();
+        let app_entity = self.app_entity.clone();
+        terminal_canvas_element(
+            run_id,
+            font_size,
+            colors,
+            focus_handle,
+            ui,
+            bridge,
+            app_entity,
+        )
+    }
+}
+
+fn terminal_canvas_element(
+    run_id: i64,
+    font_size: f32,
+    colors: TermColors,
+    focus_handle: FocusHandle,
+    ui: Rc<RefCell<TerminalUi>>,
+    bridge: Bridge,
+    app_entity: WeakEntity<AppState>,
+) -> impl IntoElement {
+    canvas(
         move |_bounds, _window, _cx| {},
         move |bounds, _, window, cx| {
-            // Register IME input handler when focused.
-            window.handle_input(
-                &focus_handle,
-                ElementInputHandler::new(bounds, entity.clone()),
-                cx,
-            );
+            if let Some(entity) = app_entity.upgrade() {
+                window.handle_input(
+                    &focus_handle,
+                    ElementInputHandler::new(bounds, entity),
+                    cx,
+                );
+            }
 
             // Paint terminal background.
             window.paint_quad(fill(bounds, colors.bg));
@@ -1288,6 +1409,14 @@ pub fn terminal_element(
                     window.refresh();
                 }
 
+                let mut shape_cache = std::mem::take(&mut session.shape_cache);
+                let TerminalScratch {
+                    mut rects,
+                    mut block_rects,
+                    mut decorations,
+                    mut batched_runs,
+                } = std::mem::take(&mut session.scratch);
+
                 let term = &session.term;
                 let grid = term.grid();
                 let display_offset = grid.display_offset() as i32;
@@ -1310,10 +1439,16 @@ pub fn terminal_element(
                 let origin_x = bounds.origin.x.as_f32() + pad;
                 let origin_y = bounds.origin.y.as_f32() + pad;
 
-                let mut rects: Vec<LayoutRect> = Vec::new();
-                let mut block_rects: Vec<BlockElementRect> = Vec::new();
-                let mut decorations: Vec<DecorationQuad> = Vec::new();
-                let mut batched_runs: Vec<BatchedTextRun> = Vec::new();
+                rects.clear();
+                block_rects.clear();
+                decorations.clear();
+                batched_runs.clear();
+                shape_cache.truncate(rows_n);
+                shape_cache.resize_with(rows_n, RowShapedCache::default);
+                let geom_seed = ((font_size.to_bits() as u64) << 32)
+                    ^ (cell_w.to_bits() as u64)
+                    ^ ((cols_n as u64) << 16)
+                    ^ (rows_n as u64);
                 let mut row_cells: Vec<(usize, char, Option<&[char]>, Flags, Rgba, bool, bool)> =
                     Vec::with_capacity(cols_n);
 
@@ -1322,6 +1457,7 @@ pub fn terminal_element(
                     let row = &grid[line];
                     row_cells.clear();
                     let mut current_rect: Option<LayoutRect> = None;
+                    let mut row_hash = 0xcbf2_9ce4_8422_2325u64 ^ geom_seed;
 
                     for c in 0..cols_n {
                         let cell: &Cell = &row[Column(c)];
@@ -1413,13 +1549,56 @@ pub fn terminal_element(
 
                         let bold = flags.intersects(Flags::BOLD | Flags::BOLD_ITALIC);
                         let italic = flags.intersects(Flags::ITALIC | Flags::BOLD_ITALIC);
+                        hash_mix(&mut row_hash, ch as u64);
+                        hash_mix(&mut row_hash, flags.bits() as u64);
+                        hash_mix(
+                            &mut row_hash,
+                            ((fg.r.to_bits() as u64) << 32) | fg.g.to_bits() as u64,
+                        );
+                        hash_mix(
+                            &mut row_hash,
+                            ((fg.b.to_bits() as u64) << 32) | fg.a.to_bits() as u64,
+                        );
+                        hash_mix(
+                            &mut row_hash,
+                            bold as u64 | ((italic as u64) << 1),
+                        );
+                        if let Some(zw) = cell.zerowidth() {
+                            hash_mix(&mut row_hash, zw.len() as u64);
+                            for &zc in zw {
+                                hash_mix(&mut row_hash, zc as u64);
+                            }
+                        }
                         row_cells.push((c, ch, cell.zerowidth(), flags, fg, bold, italic));
                     }
 
                     if let Some(rect) = current_rect.take() {
                         rects.push(rect);
                     }
-                    batch_row_cells(r as i32, &row_cells, &mut batched_runs);
+                    let row_cache = &mut shape_cache[r];
+                    if row_cache.fingerprint != Some(row_hash) {
+                        batched_runs.clear();
+                        batch_row_cells(r as i32, &row_cells, &mut batched_runs);
+                        let mut runs = Vec::with_capacity(batched_runs.len());
+                        for batch in &batched_runs {
+                            let run = batch.to_text_run();
+                            let force_w = if batch.wide { None } else { Some(px(cell_w)) };
+                            let shaped = window.text_system().shape_line(
+                                SharedString::from(batch.text.clone()),
+                                px(font_size),
+                                std::slice::from_ref(&run),
+                                force_w,
+                            );
+                            runs.push(CachedShapedRun {
+                                start_col: batch.start_col,
+                                shaped,
+                            });
+                        }
+                        *row_cache = RowShapedCache {
+                            fingerprint: Some(row_hash),
+                            runs,
+                        };
+                    }
                 }
 
                 // 1. Paint non-default background rectangles.
@@ -1455,28 +1634,22 @@ pub fn terminal_element(
                     ));
                 }
 
-                // 3. Paint column-aligned batched text runs (using force_width for single-width runs).
-                for batch in &batched_runs {
-                    let run = batch.to_text_run();
-                    let force_w = if batch.wide { None } else { Some(px(cell_w)) };
-                    let shaped = window.text_system().shape_line(
-                        SharedString::from(batch.text.clone()),
-                        px(font_size),
-                        std::slice::from_ref(&run),
-                        force_w,
-                    );
-                    let pos = point(
-                        px(origin_x + batch.start_col as f32 * cell_w),
-                        px(origin_y + batch.row as f32 * line_h),
-                    );
-                    let _ = shaped.paint(
-                        pos,
-                        px(line_h),
-                        TextAlign::Left,
-                        None,
-                        window,
-                        cx,
-                    );
+                // 3. Paint cached, column-aligned batched text runs.
+                for (r, row_cache) in shape_cache.iter().enumerate() {
+                    for cached in &row_cache.runs {
+                        let pos = point(
+                            px(origin_x + cached.start_col as f32 * cell_w),
+                            px(origin_y + r as f32 * line_h),
+                        );
+                        let _ = cached.shaped.paint(
+                            pos,
+                            px(line_h),
+                            TextAlign::Left,
+                            None,
+                            window,
+                            cx,
+                        );
+                    }
                 }
 
                 // 4. Paint underlines and strikeouts (plus Cmd-hover hyperlink highlight).
@@ -1640,10 +1813,43 @@ pub fn terminal_element(
                         BorderStyle::Solid,
                     ));
                 }
+
+                session.shape_cache = shape_cache;
+                session.scratch = TerminalScratch {
+                    rects,
+                    block_rects,
+                    decorations,
+                    batched_runs,
+                };
             }
         },
     )
-    .size_full();
+    .size_full()
+}
+
+pub fn terminal_element(
+    app: &mut AppState,
+    run_id: i64,
+    _window: &mut Window,
+    cx: &mut Context<AppState>,
+) -> gpui::AnyElement {
+    let is_light = app.theme == theme::ThemeKind::Light;
+    let font_size = if (11.0..=22.0).contains(&app.prefs.terminal_font_size) {
+        app.prefs.terminal_font_size
+    } else {
+        14.0
+    };
+    let link_active = app
+        .terminal_ui
+        .borrow()
+        .session_for_run(run_id)
+        .map(|s| s.hovered_link_active)
+        .unwrap_or(false);
+    app.terminal_canvas_params
+        .borrow_mut()
+        .update(run_id, font_size, is_light);
+    let canvas_view = app.terminal_canvas_view.clone();
+    let _ = app.terminal_canvas_view.update(cx, |_, cx| cx.notify());
 
     div()
         .id("terminal-mount")
@@ -1657,7 +1863,7 @@ pub fn terminal_element(
         .size_full()
         .relative()
         .overflow_hidden()
-        .child(canvas_el)
+        .child(canvas_view)
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|this, ev: &MouseDownEvent, window, cx| {
@@ -1889,22 +2095,38 @@ impl AppState {
             }
             cx.notify();
         } else {
-            let next_link = self
-                .terminal_point_from_event(x, y, run_id)
-                .and_then(|point| {
-                    let ui = self.terminal_ui.borrow();
-                    ui.session_for_run(run_id)
-                        .and_then(|s| s.hyperlink_at_point(point))
-                });
-            let next_active = ev.modifiers.platform && next_link.is_some();
+            // Link hit-testing only runs while Cmd is held and the hovered grid
+            // cell changes, so ordinary mouse movement stays allocation-free.
             let mut changed = false;
-            {
+            if ev.modifiers.platform {
+                if let Some(point) = self.terminal_point_from_event(x, y, run_id) {
+                    let cell = (point.line.0, point.column.0);
+                    let mut ui = self.terminal_ui.borrow_mut();
+                    if let Some(session) = ui.session_for_run_mut(run_id) {
+                        if session.hover_probe != Some(cell) {
+                            let next_link = session.hyperlink_at_point(point);
+                            let next_active = next_link.is_some();
+                            session.hover_probe = Some(cell);
+                            if session.hovered_link != next_link
+                                || session.hovered_link_active != next_active
+                            {
+                                session.hovered_link = next_link;
+                                session.hovered_link_active = next_active;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            } else {
                 let mut ui = self.terminal_ui.borrow_mut();
                 if let Some(session) = ui.session_for_run_mut(run_id) {
-                    if session.hovered_link != next_link || session.hovered_link_active != next_active
+                    if session.hovered_link.is_some()
+                        || session.hovered_link_active
+                        || session.hover_probe.is_some()
                     {
-                        session.hovered_link = next_link;
-                        session.hovered_link_active = next_active;
+                        session.hovered_link = None;
+                        session.hovered_link_active = false;
+                        session.hover_probe = None;
                         changed = true;
                     }
                 }
@@ -2553,6 +2775,13 @@ mod tests {
         // Trailing ")." is excluded
         assert!(find_url_at_col(row, 42).is_none());
         assert!(find_url_at_col(row, 0).is_none());
+
+        let wide = "日志 (http://example.com/a). 完";
+        let hit = find_url_at_col(wide, 8).expect("wide-char prefix should not break char indices");
+        assert_eq!(hit.0, "http://example.com/a");
+        assert_eq!(hit.1, 4);
+        assert_eq!(hit.2, 23);
+        assert!(find_url_at_col(wide, 26).is_none());
     }
 
     #[test]

@@ -667,16 +667,17 @@ pub fn parse_color(raw: &str) -> [u8; 4] {
     }
     if let Some(rest) = s.strip_prefix("rgba(").or_else(|| s.strip_prefix("rgb(")) {
         let body = rest.trim_end_matches(')');
-        let nums: Vec<&str> = body.split(',').map(|p| p.trim()).collect();
-        if nums.len() >= 3 {
-            let r = nums[0].parse::<f32>().unwrap_or(0.0).clamp(0.0, 255.0) as u8;
-            let g = nums[1].parse::<f32>().unwrap_or(0.0).clamp(0.0, 255.0) as u8;
-            let b = nums[2].parse::<f32>().unwrap_or(0.0).clamp(0.0, 255.0) as u8;
-            let a = if nums.len() >= 4 {
-                (nums[3].parse::<f32>().unwrap_or(1.0).clamp(0.0, 1.0) * 255.0).round() as u8
-            } else {
-                255
-            };
+        let mut parts = body.split(',').map(str::trim);
+        if let (Some(r), Some(g), Some(b)) = (parts.next(), parts.next(), parts.next()) {
+            let r = r.parse::<f32>().unwrap_or(0.0).clamp(0.0, 255.0) as u8;
+            let g = g.parse::<f32>().unwrap_or(0.0).clamp(0.0, 255.0) as u8;
+            let b = b.parse::<f32>().unwrap_or(0.0).clamp(0.0, 255.0) as u8;
+            let a = parts
+                .next()
+                .map(|v| {
+                    (v.parse::<f32>().unwrap_or(1.0).clamp(0.0, 1.0) * 255.0).round() as u8
+                })
+                .unwrap_or(255);
             return [r, g, b, a];
         }
     }

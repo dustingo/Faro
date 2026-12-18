@@ -280,6 +280,7 @@ impl AppState {
                             {
                                 this.node_pulse.remove(&from_id);
                             }
+                            this.touch_data();
                             cx.notify();
                         }
                     }
@@ -301,6 +302,7 @@ impl AppState {
                 delay(cx, 3500, move |this, cx| {
                     if this.active_relays.get(&key).map(|r| r.ts) == Some(now) {
                         this.active_relays.remove(&key);
+                        this.touch_data();
                         cx.notify();
                     }
                 });
@@ -352,11 +354,16 @@ impl AppState {
                 let key = edge_key.clone();
                 let to_id = ev.to_bot_id.clone();
                 delay(cx, 4200, move |this, cx| {
+                    let mut changed = false;
                     if this.active_relays.get(&key).map(|r| r.ts) == Some(now) {
                         this.active_relays.remove(&key);
+                        changed = true;
                     }
                     if this.node_pulse.get(&to_id).map(|p| p.ts) == Some(now) {
                         self_node_pulse_remove(this, &to_id);
+                    }
+                    if changed {
+                        this.touch_data();
                     }
                     cx.notify();
                 });
@@ -562,6 +569,7 @@ impl AppState {
             t_en(self.language, "已删除", "Deleted")
         ));
         self.latest_runs.remove(bot_id);
+        self.touch_data();
         self.sync_studio(cx);
         cx.notify();
     }

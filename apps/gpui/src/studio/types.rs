@@ -109,7 +109,7 @@ pub struct BeaconPylon {
     pub id: String,
     pub channel: String,
     pub label: String,
-    pub color: String,
+    pub color: [u8; 4],
     pub x: f32,
     pub y: f32,
     pub pulse: f32,
@@ -144,7 +144,7 @@ pub struct PaperPlane {
     pub to: WorldPoint,
     pub progress: f32,
     pub speed: f32,
-    pub color: String,
+    pub color: [u8; 4],
     pub arrival: PlaneArrival,
 }
 

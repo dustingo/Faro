@@ -1,9 +1,87 @@
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, LazyLock, Mutex};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::models::{LocalModel, FollowUpModel};
+use crate::models::{FollowUpModel, LocalModel};
+
+struct PendingPrefWrite {
+    generation: u64,
+    path: PathBuf,
+    json: String,
+}
+
+static PREF_GENERATION: AtomicU64 = AtomicU64::new(1);
+static LAST_WRITTEN: LazyLock<Mutex<HashMap<PathBuf, u64>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static PREF_WRITE_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+fn write_prefs_json(path: &Path, json: &str) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, json).is_ok() {
+        let _ = std::fs::rename(tmp, path);
+    }
+}
+
+fn flush_pending_prefs(pending: &mut HashMap<PathBuf, PendingPrefWrite>) {
+    for (path, write) in pending.drain() {
+        let _write_guard = PREF_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let should_write = LAST_WRITTEN
+            .lock()
+            .map(|mut written| {
+                let last = written.get(&path).copied().unwrap_or(0);
+                if write.generation <= last {
+                    false
+                } else {
+                    written.insert(path.clone(), write.generation);
+                    true
+                }
+            })
+            .unwrap_or(true);
+        if should_write {
+            write_prefs_json(&path, &write.json);
+        }
+    }
+}
+
+static PREF_WRITER: LazyLock<mpsc::Sender<PendingPrefWrite>> = LazyLock::new(|| {
+    let (tx, rx) = mpsc::channel::<PendingPrefWrite>();
+    let _ = std::thread::Builder::new()
+        .name("faro-prefs-save".into())
+        .spawn(move || {
+            let mut pending: HashMap<PathBuf, PendingPrefWrite> = HashMap::new();
+            loop {
+                if pending.is_empty() {
+                    match rx.recv() {
+                        Ok(write) => {
+                            pending.insert(write.path.clone(), write);
+                        }
+                        Err(_) => return,
+                    }
+                }
+                loop {
+                    match rx.recv_timeout(Duration::from_millis(160)) {
+                        Ok(write) => {
+                            pending.insert(write.path.clone(), write);
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => break,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            flush_pending_prefs(&mut pending);
+                            return;
+                        }
+                    }
+                }
+                flush_pending_prefs(&mut pending);
+            }
+        });
+    tx
+});
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
@@ -60,14 +138,27 @@ impl GuiPrefs {
 
     pub fn save(&self, data_dir: &Path) {
         let path = data_dir.join("gui_prefs.json");
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
         if let Ok(json) = serde_json::to_string_pretty(self) {
-            let tmp = data_dir.join("gui_prefs.json.tmp");
-            if std::fs::write(&tmp, json).is_ok() {
-                let _ = std::fs::rename(tmp, path);
+            let generation = PREF_GENERATION.fetch_add(1, Ordering::Relaxed);
+            let _write_guard = PREF_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            write_prefs_json(&path, &json);
+            if let Ok(mut written) = LAST_WRITTEN.lock() {
+                written.insert(path, generation);
             }
+        }
+    }
+
+    /// Debounced background write, used from the UI thread so disk I/O never
+    /// blocks rendering. `save` remains the synchronous flush path on exit.
+    pub fn save_async(&self, data_dir: &Path) {
+        let path = data_dir.join("gui_prefs.json");
+        if let Ok(json) = serde_json::to_string_pretty(self) {
+            let generation = PREF_GENERATION.fetch_add(1, Ordering::Relaxed);
+            let _ = PREF_WRITER.send(PendingPrefWrite {
+                generation,
+                path,
+                json,
+            });
         }
     }
 

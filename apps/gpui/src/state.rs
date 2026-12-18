@@ -173,6 +173,7 @@ pub struct StudioUiState {
     pub last_frame: Option<Instant>,
     pub last_stroll_check: Instant,
     pub canvas: Rc<RefCell<crate::studio::canvas_view::StudioCanvasCache>>,
+    pub snapshot: Rc<RefCell<crate::studio::canvas_view::StudioSnapshot>>,
 }
 
 impl StudioUiState {
@@ -185,6 +186,11 @@ impl StudioUiState {
             last_frame: None,
             last_stroll_check: Instant::now(),
             canvas: Rc::new(RefCell::new(crate::studio::canvas_view::StudioCanvasCache::new())),
+            snapshot: Rc::new(RefCell::new(
+                crate::studio::canvas_view::StudioSnapshot::empty(
+                    crate::studio::types::StudioTheme::Dark,
+                ),
+            )),
         }
     }
 }
@@ -263,6 +269,21 @@ pub fn advance_launch_bootstrap_err(phase: &mut LaunchPhase, err: String) {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct EventEffects {
+    pub notify: bool,
+    pub sync_tray: bool,
+}
+
+impl Default for EventEffects {
+    fn default() -> Self {
+        Self {
+            notify: true,
+            sync_tray: true,
+        }
+    }
+}
+
 pub struct AppState {
     pub bridge: Bridge,
     pub paths: crate::models::RuntimePaths,
@@ -289,6 +310,13 @@ pub struct AppState {
     pub reports_dir: String,
     pub latest_runs: HashMap<String, BotRunRecord>,
     pub entries: Vec<RunEntry>,
+    pub data_rev: u64,
+    pub attention_cache: Option<(u64, UiLanguage, Rc<Vec<AttentionItem>>)>,
+    pub rail_cache: Option<(u64, UiLanguage, Rc<crate::views::rail::RailDerived>)>,
+    pub inbox_cache: Option<Rc<crate::views::inbox::InboxDerived>>,
+    pub overview_cache: Option<crate::views::overview::OverviewCache>,
+    pub studio_partition_cache:
+        Option<(u64, Rc<crate::studio::floors::StudioFloorPartition<BotRecord>>)>,
     pub selected_snapshot: Option<BotRunRecord>,
     pub expanded_finding_id: Option<String>,
     pub running_bots: HashSet<String>,
@@ -315,10 +343,13 @@ pub struct AppState {
     pub terminal_dock: Option<TerminalDockState>,
     pub terminal_ui: Rc<RefCell<crate::terminal::TerminalUi>>,
     pub terminal_focus: FocusHandle,
+    pub terminal_canvas_view: Entity<crate::terminal::TerminalCanvasView>,
+    pub terminal_canvas_params: Rc<RefCell<crate::terminal::TerminalCanvasParams>>,
     pub context_menu: Option<ContextMenuState>,
     pub confirm_dialog: Option<ConfirmDialogState>,
     pub toast: Option<(String, Instant)>,
     pub studio: StudioUiState,
+    pub studio_view: Entity<crate::views::studio_view::StudioCanvasView>,
     pub model_picker: Option<ModelPickerState>,
     pub palette: Option<PaletteState>,
     pub compare: Option<CompareState>,
@@ -343,6 +374,7 @@ pub struct AppState {
     pub tray: Option<crate::tray::TrayHandle>,
     pub last_tray_signature: String,
     pub terminal_last_notify: Instant,
+    pub terminal_flush_pending: bool,
     pub inspector_error: String,
     pub inspector_advanced_open: bool,
     pub task_drafts: HashMap<String, CreateDraft>,
@@ -423,6 +455,28 @@ impl AppState {
         } else {
             CenterMode::Inbox
         };
+        let studio = StudioUiState::new();
+        let studio_view = cx.new(|_| {
+            crate::views::studio_view::StudioCanvasView::new(
+                studio.snapshot.clone(),
+                studio.canvas.clone(),
+            )
+        });
+        let terminal_focus = cx.focus_handle();
+        let terminal_ui = Rc::new(RefCell::new(crate::terminal::TerminalUi::new()));
+        let terminal_canvas_params =
+            Rc::new(RefCell::new(crate::terminal::TerminalCanvasParams::new()));
+        let terminal_bridge = bridge.clone();
+        let app_weak = cx.weak_entity();
+        let terminal_canvas_view = cx.new(|_| {
+            crate::terminal::TerminalCanvasView::new(
+                terminal_canvas_params.clone(),
+                terminal_focus.clone(),
+                terminal_ui.clone(),
+                terminal_bridge,
+                app_weak,
+            )
+        });
         let state = Self {
             bridge,
             paths,
@@ -452,6 +506,12 @@ impl AppState {
             reports_dir: String::new(),
             latest_runs: HashMap::new(),
             entries: Vec::new(),
+            data_rev: 1,
+            attention_cache: None,
+            rail_cache: None,
+            inbox_cache: None,
+            overview_cache: None,
+            studio_partition_cache: None,
             selected_snapshot: None,
             expanded_finding_id: None,
             running_bots: HashSet::new(),
@@ -476,12 +536,15 @@ impl AppState {
             create_draft: None,
             edit_draft: None,
             terminal_dock: None,
-            terminal_ui: Rc::new(RefCell::new(crate::terminal::TerminalUi::new())),
-            terminal_focus: cx.focus_handle(),
+            terminal_ui,
+            terminal_focus,
+            terminal_canvas_view,
+            terminal_canvas_params,
             context_menu: None,
             confirm_dialog: None,
             toast: None,
-            studio: StudioUiState::new(),
+            studio,
+            studio_view,
             model_picker: None,
             palette: None,
             compare: None,
@@ -506,6 +569,7 @@ impl AppState {
             tray: None,
             last_tray_signature: String::new(),
             terminal_last_notify: Instant::now(),
+            terminal_flush_pending: false,
             inspector_error: String::new(),
             inspector_advanced_open: false,
             task_drafts: HashMap::new(),
@@ -537,16 +601,37 @@ impl AppState {
         };
         crate::ui::sync_component_theme(crate::theme::palette(state.theme), state.theme, cx);
 
-        // Background event loop
-        cx.spawn(async move |this, cx| {
-            while let Ok(ev) = rx.recv().await {
-                let ok = this.update(cx, |this, cx| {
-                    this.handle_event(ev, cx);
-                    cx.notify();
-                });
-                if ok.is_err() {
-                    break;
+        // Background event loop: drain bursts in one update and let each event
+        // decide whether the window needs a repaint and the tray needs a refresh.
+        cx.spawn(async move |this, cx| loop {
+            let Ok(first) = rx.recv().await else {
+                break;
+            };
+            let mut batch = Vec::with_capacity(8);
+            batch.push(first);
+            while batch.len() < 64 {
+                match rx.try_recv() {
+                    Ok(ev) => batch.push(ev),
+                    Err(_) => break,
                 }
+            }
+            let ok = this.update(cx, |this, cx| {
+                let mut notify = false;
+                let mut sync_tray = false;
+                for ev in batch {
+                    let effects = this.handle_event(ev, cx);
+                    notify |= effects.notify;
+                    sync_tray |= effects.sync_tray;
+                }
+                if sync_tray {
+                    this.sync_tray(cx);
+                }
+                if notify {
+                    cx.notify();
+                }
+            });
+            if ok.is_err() {
+                break;
             }
         })
         .detach();
@@ -683,11 +768,14 @@ impl AppState {
         self.bridge.detect_agent_clis();
     }
 
-    pub fn handle_event(&mut self, ev: BridgeEvent, cx: &mut Context<Self>) {
+    pub fn handle_event(&mut self, ev: BridgeEvent, cx: &mut Context<Self>) -> EventEffects {
+        let mut effects = EventEffects::default();
         match ev {
             BridgeEvent::Bootstrapped(result) => match result {
                 Ok(boot) => {
                     self.apply_bootstrap(boot, cx);
+                    // apply_bootstrap already refreshed the tray.
+                    effects.sync_tray = false;
                     if advance_launch_bootstrap_ok(&mut self.launch_phase) {
                         self.schedule_launch_reveal_finish(cx);
                     }
@@ -701,11 +789,15 @@ impl AppState {
             BridgeEvent::Entries(result) => match result {
                 Ok(entries) => {
                     self.entries = entries;
+                    self.touch_data();
                     self.after_entries_changed(cx);
+                    // after_entries_changed already synced the tray.
+                    effects.sync_tray = false;
                 }
                 Err(err) => self.toast(err),
             },
             BridgeEvent::SearchResults { query, result } => {
+                effects.sync_tray = false;
                 if let Some(palette) = self.palette.as_mut() {
                     if palette.last_query == query {
                         if let Ok(mut rows) = result {
@@ -719,6 +811,7 @@ impl AppState {
             BridgeEvent::BotCreated(result) => match result {
                 Ok(payload) => {
                     self.bots = payload.bots;
+                    self.touch_data();
                     self.bridge.refresh_entries();
                     self.handle_bot_created(payload.bot, cx);
                 }
@@ -740,6 +833,7 @@ impl AppState {
             BridgeEvent::BotUpdated(result) => match result {
                 Ok(payload) => {
                     self.bots = payload.bots;
+                    self.touch_data();
                     self.bridge.refresh_entries();
                     self.handle_bot_updated(payload.bot, cx);
                 }
@@ -751,6 +845,7 @@ impl AppState {
                 Ok(payload) => {
                     self.bots = payload.bots;
                     self.schedules = payload.schedules;
+                    self.touch_data();
                     if let CenterMode::Bot { bot_id } = self.center.clone() {
                         if !self.bots.iter().any(|b| b.id == bot_id) {
                             self.center = match self.bots.first() {
@@ -768,9 +863,21 @@ impl AppState {
             },
             BridgeEvent::BotRunFinished { bot_id, result } => {
                 self.handle_bot_run_finished(&bot_id, result, cx);
+                self.touch_data();
             }
-            BridgeEvent::Progress(ev) => self.handle_progress_event(ev, cx),
-            BridgeEvent::Chain(ev) => self.handle_chain_event(ev, cx),
+            BridgeEvent::Progress(ev) => {
+                let bot_id = ev.bot_id.clone();
+                let was_running = self.running_bots.contains(&bot_id);
+                self.handle_progress_event(ev, cx);
+                effects.sync_tray = was_running != self.running_bots.contains(&bot_id);
+                if effects.sync_tray {
+                    self.touch_data();
+                }
+            }
+            BridgeEvent::Chain(ev) => {
+                self.handle_chain_event(ev, cx);
+                self.touch_data();
+            }
             BridgeEvent::SchedulerTick {
                 event: _,
                 schedule_id: _,
@@ -806,6 +913,7 @@ impl AppState {
                 }
             }
             BridgeEvent::AgentClis(result) => {
+                effects.sync_tray = false;
                 self.probing_agent_clis = false;
                 match result {
                     Ok(clis) => {
@@ -819,6 +927,7 @@ impl AppState {
                 }
             }
             BridgeEvent::RunsRead { request_id, result } => {
+                effects.sync_tray = false;
                 self.handle_runs_read(request_id, result, cx);
             }
             BridgeEvent::RunRead {
@@ -826,6 +935,7 @@ impl AppState {
                 run_id,
                 result,
             } => {
+                effects.sync_tray = false;
                 if self.hydrating_runs.get(&bot_id) == Some(&run_id) {
                     self.hydrating_runs.remove(&bot_id);
                 }
@@ -833,9 +943,7 @@ impl AppState {
                     Ok(run) => {
                         if merge_latest_run(&mut self.latest_runs, &bot_id, run) {
                             self.record_hydrated_bot(&bot_id);
-                            if self.center == (CenterMode::Bot { bot_id: bot_id.clone() }) {
-                                cx.notify();
-                            }
+                            self.touch_data();
                         }
                     }
                     Err(_) => {
@@ -853,6 +961,7 @@ impl AppState {
                 run_id,
                 result,
             } => {
+                effects.sync_tray = false;
                 if let Err(err) = result {
                     self.toast(err);
                 } else {
@@ -870,6 +979,7 @@ impl AppState {
                     } else {
                         self.latest_runs.remove(&bot_id);
                     }
+                    self.touch_data();
                     if self.selected_snapshot.as_ref().map(|r| r.bot_id.as_str()) == Some(bot_id.as_str()) {
                         self.selected_snapshot = None;
                         self.expanded_finding_id = None;
@@ -886,6 +996,7 @@ impl AppState {
                 Ok(payload) => {
                     self.bots = payload.bots;
                     self.latest_runs.remove(&bot_id);
+                    self.touch_data();
                     if self.selected_snapshot.as_ref().map(|r| r.bot_id.as_str()) == Some(bot_id.as_str()) {
                         self.selected_snapshot = None;
                         self.expanded_finding_id = None;
@@ -905,6 +1016,7 @@ impl AppState {
             BridgeEvent::SchedulesUpdated(result) => match result {
                 Ok(schedules) => {
                     self.schedules = schedules;
+                    self.touch_data();
                     let ctx = self.pending_schedule_action.take();
                     match ctx {
                         Some(ScheduleActionContext::Upsert { name, no_weekdays }) => {
@@ -959,6 +1071,7 @@ impl AppState {
                     for run in &payload.runs {
                         self.latest_runs.insert(run.bot_id.clone(), run.clone());
                     }
+                    self.touch_data();
                     self.bridge.refresh_entries();
                     let status = schedules_for_status
                         .iter()
@@ -1003,11 +1116,14 @@ impl AppState {
                 )),
             },
             BridgeEvent::MemoryLoaded { bot_id, result } => {
+                effects.sync_tray = false;
                 if let Ok(mem) = result {
                     self.bot_memory_cache.insert(bot_id, mem);
                 }
             }
-            BridgeEvent::MemoryCleared { bot_id, result } => match result {
+            BridgeEvent::MemoryCleared { bot_id, result } => {
+                effects.sync_tray = false;
+                match result {
                 Ok(_) => {
                     self.bot_memory_cache.insert(bot_id, None);
                     self.toast(crate::i18n::t_en(
@@ -1017,11 +1133,14 @@ impl AppState {
                     ));
                 }
                 Err(err) => self.toast(err),
-            },
+                }
+            }
             BridgeEvent::ConsultResult { request_id, result } => {
+                effects.sync_tray = false;
                 self.handle_consult_result(request_id, result);
             }
             BridgeEvent::TerminalSpawned { run_id, result } => {
+                effects.sync_tray = false;
                 self.handle_terminal_spawned(run_id, result);
             }
             BridgeEvent::PtyBytes { session_id, bytes } => {
@@ -1029,27 +1148,60 @@ impl AppState {
                 for reply in replies {
                     self.bridge.pty_write(session_id.clone(), reply);
                 }
+                let mut app_notify = false;
                 if let Some(hint) = hint {
                     if let Some(dock) = self.terminal_dock.as_mut() {
-                        if dock.session_id.as_deref() == Some(session_id.as_str()) {
+                        if dock.session_id.as_deref() == Some(session_id.as_str())
+                            && dock.error != hint
+                        {
                             dock.error = hint;
+                            app_notify = true;
                         }
                     }
                 }
                 if let Some(dock) = self.terminal_dock.as_mut() {
                     if dock.session_id.as_deref() == Some(session_id.as_str()) && !dock.has_output {
                         dock.has_output = true;
+                        app_notify = true;
                     }
                 }
                 self.bridge.pty_parsed(&session_id);
                 self.wake_activity_ticker();
+                effects.sync_tray = false;
                 let now = Instant::now();
-                if now.duration_since(self.terminal_last_notify) >= Duration::from_millis(16) {
+                let elapsed = now.duration_since(self.terminal_last_notify);
+                if elapsed >= Duration::from_millis(16) {
                     self.terminal_last_notify = now;
-                    cx.notify();
+                    if app_notify {
+                        effects.notify = true;
+                    } else {
+                        effects.notify = false;
+                        let view = self.terminal_canvas_view.clone();
+                        let _ = view.update(cx, |_, cx| cx.notify());
+                    }
+                } else {
+                    // Trailing-edge repaint so the last chunk within the 16ms
+                    // window is still painted even if no more bytes arrive.
+                    effects.notify = app_notify;
+                    if !self.terminal_flush_pending {
+                        self.terminal_flush_pending = true;
+                        let delay = Duration::from_millis(16).saturating_sub(elapsed);
+                        let executor = cx.background_executor().clone();
+                        cx.spawn(async move |this, cx| {
+                            executor.timer(delay).await;
+                            let _ = this.update(cx, |this, cx| {
+                                this.terminal_flush_pending = false;
+                                this.terminal_last_notify = Instant::now();
+                                let view = this.terminal_canvas_view.clone();
+                                let _ = view.update(cx, |_, cx| cx.notify());
+                            });
+                        })
+                        .detach();
+                    }
                 }
             }
             BridgeEvent::PtyExit { session_id } => {
+                effects.sync_tray = false;
                 self.terminal_ui.borrow_mut().mark_exited(&session_id);
                 let mut exited_run = None;
                 if let Some(dock) = self.terminal_dock.as_mut() {
@@ -1062,11 +1214,13 @@ impl AppState {
                 if let Some(run_id) = exited_run {
                     self.schedule_terminal_cleanup(run_id, cx);
                 }
-                cx.notify();
             }
-            BridgeEvent::Toast(message) => self.toast(message),
+            BridgeEvent::Toast(message) => {
+                effects.sync_tray = false;
+                self.toast(message);
+            }
         }
-        self.sync_tray(cx);
+        effects
     }
 
     pub fn apply_bootstrap(&mut self, boot: BootstrapPayload, cx: &mut Context<Self>) {
@@ -1080,6 +1234,7 @@ impl AppState {
         self.scheduler = Some(boot.scheduler);
         self.reports_dir = boot.reports_dir;
         self.sync_running_bots(&boot.running_bot_ids);
+        self.touch_data();
         if let CenterMode::Bot { bot_id } = self.center.clone() {
             if !self.bots.iter().any(|b| b.id == bot_id) {
                 if let Some(first) = self.bots.first() {
@@ -1123,6 +1278,7 @@ impl AppState {
         let ts = started_at.unwrap_or_else(now_ms);
         self.running_bots.insert(bot_id.to_string());
         self.running_started_at.entry(bot_id.to_string()).or_insert(ts);
+        self.touch_data();
         self.wake_activity_ticker();
     }
 
@@ -1130,6 +1286,7 @@ impl AppState {
         self.running_bots.remove(bot_id);
         self.stopping_bots.remove(bot_id);
         self.running_started_at.remove(bot_id);
+        self.touch_data();
     }
 
     pub fn sync_running_bots(&mut self, ids: &[String]) {
@@ -1143,6 +1300,7 @@ impl AppState {
                 .or_insert(now + idx as i64);
         }
         self.running_bots = next;
+        self.touch_data();
         if !self.running_bots.is_empty() {
             self.wake_activity_ticker();
         }
@@ -1206,7 +1364,7 @@ impl AppState {
     }
 
     pub fn save_prefs(&self) {
-        self.prefs.save(&self.paths.data_dir);
+        self.prefs.save_async(&self.paths.data_dir);
     }
 
     pub fn set_theme(&mut self, theme: crate::theme::ThemeKind) {
@@ -1220,6 +1378,7 @@ impl AppState {
         self.language = lang;
         self.prefs.language = Some(lang.as_str().to_string());
         self.save_prefs();
+        self.touch_data();
     }
 
     pub fn handle_drag_mouse_move(
@@ -1301,6 +1460,9 @@ impl AppState {
         } else {
             // Drop the world and image caches so disabling actually releases memory.
             self.studio = StudioUiState::new();
+            let snapshot = self.studio.snapshot.clone();
+            let cache = self.studio.canvas.clone();
+            self.studio_view.update(cx, |view, _| view.rebind(snapshot, cache));
             if matches!(self.center, CenterMode::Studio) {
                 self.center = CenterMode::Inbox;
             }
@@ -1318,14 +1480,7 @@ impl AppState {
         if self.schedules.is_empty() && self.bots.is_empty() && self.loading {
             return;
         }
-        let partition = crate::studio::partition_studio_floors(
-            &self.bots,
-            &self.running_bots,
-            &self.running_started_at,
-            &self.active_relays_like(),
-            None,
-            8,
-        );
+        let partition = self.studio_partition();
         if partition.floors.is_empty() {
             self.prefs.studio_floor_index = 0;
         } else if self.prefs.studio_floor_index >= partition.floors.len() {
@@ -1352,13 +1507,8 @@ impl AppState {
             .filter(|r| !r.read)
             .map(|r| r.bot_id.clone())
             .collect();
-        let attention = crate::models::collect_attention_items(
-            self.language,
-            &self.bots,
-            &self.latest_runs,
-            &self.entries,
-        );
-        let attention_ids: HashSet<String> = attention.into_iter().map(|a| a.bot_id).collect();
+        let attention = self.attention_items();
+        let attention_ids: HashSet<String> = attention.iter().map(|a| a.bot_id.clone()).collect();
         let saved_desks: HashMap<String, (f32, f32)> = self
             .prefs
             .desk_positions
@@ -1401,7 +1551,7 @@ impl AppState {
             .collect()
     }
 
-    pub fn tick_studio(&mut self, _cx: &mut Context<Self>) -> Option<u64> {
+    pub fn tick_studio(&mut self, cx: &mut Context<Self>) -> Option<u64> {
         if !self.prefs.studio_enabled {
             self.studio.last_frame = None;
             return None;
@@ -1439,7 +1589,7 @@ impl AppState {
                 });
             let wait = if self.studio.world.has_urgent_motion() {
                 if moving {
-                    8
+                    16
                 } else {
                     50
                 }
@@ -1448,15 +1598,77 @@ impl AppState {
             } else {
                 250
             };
-            // only notify when something visibly changed
+            // only notify when something visibly changed; repaint only the
+            // isolated studio canvas view instead of the whole window tree.
             if wait <= 50 || self.studio.world.has_idle_living_anim() {
-                _cx.notify();
+                let pal = *crate::theme::palette(self.theme);
+                let theme = if self.theme == crate::theme::ThemeKind::Light {
+                    crate::studio::types::StudioTheme::Light
+                } else {
+                    crate::studio::types::StudioTheme::Dark
+                };
+                let next = crate::studio::canvas_view::StudioSnapshot {
+                    desks: self.studio.world.desks.clone(),
+                    actors: self.studio.world.actors.clone(),
+                    pylons: self.studio.world.pylons.clone(),
+                    packets: self.studio.world.packets.clone(),
+                    planes: self.studio.world.planes.clone(),
+                    time_sec: self.studio.world.time_sec,
+                    theme,
+                    selected_bot_id: self.studio.focused_bot_id.clone(),
+                    unread: self.studio.unread.clone(),
+                    palette: pal,
+                };
+                *self.studio.snapshot.borrow_mut() = next;
+                let view = self.studio_view.clone();
+                let _ = view.update(cx, |_, cx| cx.notify());
             }
             Some(wait)
         } else {
             self.studio.last_frame = None;
             None
         }
+    }
+
+    pub fn touch_data(&mut self) {
+        self.data_rev = self.data_rev.wrapping_add(1);
+    }
+
+    pub fn attention_items(&mut self) -> Rc<Vec<AttentionItem>> {
+        if let Some((rev, lang, items)) = &self.attention_cache {
+            if *rev == self.data_rev && *lang == self.language {
+                return items.clone();
+            }
+        }
+        let items = Rc::new(collect_attention_items(
+            self.language,
+            &self.bots,
+            &self.latest_runs,
+            &self.entries,
+        ));
+        self.attention_cache = Some((self.data_rev, self.language, items.clone()));
+        items
+    }
+
+    pub fn studio_partition(
+        &mut self,
+    ) -> Rc<crate::studio::floors::StudioFloorPartition<BotRecord>> {
+        if let Some((rev, partition)) = &self.studio_partition_cache {
+            if *rev == self.data_rev {
+                return partition.clone();
+            }
+        }
+        let relays = self.active_relays_like();
+        let partition = Rc::new(crate::studio::partition_studio_floors(
+            &self.bots,
+            &self.running_bots,
+            &self.running_started_at,
+            &relays,
+            Some(&mut self.group_run_started_at),
+            8,
+        ));
+        self.studio_partition_cache = Some((self.data_rev, partition.clone()));
+        partition
     }
 
     pub fn sync_tray(&mut self, _cx: &mut Context<Self>) {

@@ -53,9 +53,51 @@ pub fn icon_svg(path: &str) -> Option<Vec<u8>> {
     Some(svg.into_bytes())
 }
 
+fn icon_file_path(name: &str) -> &'static str {
+    match name {
+        "maximize" => "icons/maximize.svg",
+        "minus" => "icons/minus.svg",
+        "arrowUp" => "icons/arrowUp.svg",
+        "inbox" => "icons/inbox.svg",
+        "radar" => "icons/radar.svg",
+        "barChart" => "icons/barChart.svg",
+        "alertTriangle" => "icons/alertTriangle.svg",
+        "shield" => "icons/shield.svg",
+        "rss" => "icons/rss.svg",
+        "activity" => "icons/activity.svg",
+        "import" => "icons/import.svg",
+        "spark" => "icons/spark.svg",
+        "plus" => "icons/plus.svg",
+        "play" => "icons/play.svg",
+        "square" => "icons/square.svg",
+        "clock" => "icons/clock.svg",
+        "globe" => "icons/globe.svg",
+        "folder" => "icons/folder.svg",
+        "copy" => "icons/copy.svg",
+        "sun" => "icons/sun.svg",
+        "moon" => "icons/moon.svg",
+        "check" => "icons/check.svg",
+        "x" => "icons/x.svg",
+        "trash" => "icons/trash.svg",
+        "external" => "icons/external.svg",
+        "chevronDown" => "icons/chevronDown.svg",
+        "chevronRight" => "icons/chevronRight.svg",
+        "chevronLeft" => "icons/chevronLeft.svg",
+        "search" => "icons/search.svg",
+        "bell" => "icons/bell.svg",
+        "panelRight" => "icons/panelRight.svg",
+        "fileText" => "icons/fileText.svg",
+        "sliders" => "icons/sliders.svg",
+        "history" => "icons/history.svg",
+        "plug" => "icons/plug.svg",
+        "refresh" => "icons/refresh.svg",
+        _ => "icons/spark.svg",
+    }
+}
+
 pub fn icon(name: &'static str, size: f32, color: gpui::Rgba) -> Svg {
     svg()
-        .path(SharedString::from(format!("icons/{name}.svg")))
+        .path(SharedString::from(icon_file_path(name)))
         .size(px(size))
         .text_color(color)
 }
