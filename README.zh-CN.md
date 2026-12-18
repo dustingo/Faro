@@ -67,14 +67,12 @@ Faro 不需要你再申请一套中转 API Key。它直接调用你终端里已�
 
 ## 快速开始
 
-桌面端专为 Apple Silicon Mac 打造，从源码运行需要 Xcode 命令行工具、Rust 1.85+ 与 Node.js 24。
+桌面端基于 Rust（GPUI）原生构建，专为 Apple Silicon Mac 打造，从源码运行需要 Xcode 命令行工具与 Rust 1.85+。
 
 ### 启动桌面端
 
 ```bash
-npm --prefix apps/gui ci
-npm --prefix apps/gui run build
-cargo run --locked -p faro-gui
+cargo run --locked -p faro_gpui
 ```
 
 ### 仅使用 CLI 与后台常驻

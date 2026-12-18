@@ -67,14 +67,12 @@ For deeper scheduling, storage, and security design notes, see the [Architecture
 
 ## Quick start
 
-The desktop app targets Apple Silicon Macs. Building from source requires Xcode Command Line Tools, Rust 1.85+, and Node.js 24.
+The desktop app is built natively in Rust (GPUI) and targets Apple Silicon Macs. Building from source requires Xcode Command Line Tools and Rust 1.85+.
 
 ### Desktop app
 
 ```bash
-npm --prefix apps/gui ci
-npm --prefix apps/gui run build
-cargo run --locked -p faro-gui
+cargo run --locked -p faro_gpui
 ```
 
 ### CLI & headless daemon

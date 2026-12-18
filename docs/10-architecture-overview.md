@@ -57,11 +57,11 @@ Rust 以受限模式启动后台 AI 任务。各 CLI 的工具权限、配置加
 
 后端按 Bot ID 和运行 ID 共同读取选中的记录。CLI 和原会话匹配时尝试恢复会话。新会话在临时目录启动，目录包含 `run.md`、完整的 `run.json` 和提供上下文的说明文件。关闭会话时 Faro 清理其临时文件。运行记录被删除或裁剪后，桌面端关闭对应的会话。
 
-结果底部的输入框由 [result-controls.ts](../apps/gui/src/result-controls.ts) 绑定当前 Bot 和运行 ID。首个问题作为独立参数传给交互 CLI，切换模型或重启终端不会自动重发。CLI 参数可能出现在本机进程列表中，请避免在问题中输入密钥。探索使用所选 CLI 的交互终端。CLI 可访问会话工作目录，按其账号配置发送内容，并遵循自身的交互权限设置。当前实现见 [Tauri 命令注册与处理](../apps/gui/src-tauri/src/lib.rs)。
+结果底部的输入框由 [follow_up.rs](../apps/gpui/src/views/follow_up.rs) 绑定当前 Bot 和运行 ID。首个问题作为独立参数传给交互 CLI，切换模型或重启终端不会自动重发。CLI 参数可能出现在本机进程列表中，请避免在问题中输入密钥。探索使用所选 CLI 的原生 PTY 交互终端（[terminal.rs](../apps/gpui/src/terminal.rs)）。CLI 可访问会话工作目录，按其账号配置发送内容，并遵循自身的交互权限设置。当前命令桥接与调度见 [bridge.rs](../apps/gpui/src/bridge.rs)。
 
 ## 调度、存储和兼容
 
-首次启动只初始化存储，不生成示例 Bot 或计划。旧配置的全局运行时只用于兼容读取，普通 AI 任务的模型使用 [model-picker.ts](../apps/gui/src/model-picker.ts) 选择并随 Bot 保存。最近使用的组合仅在本机记录 CLI 与模型 ID。
+首次启动只初始化存储，不生成示例 Bot 或计划。旧配置的全局运行时只用于兼容读取，普通 AI 任务的模型使用 [model_picker.rs](../apps/gpui/src/views/model_picker.rs) 选择并随 Bot 保存。最近使用的组合仅在本机记录 CLI 与模型 ID。
 
 - [scheduler.rs](../crates/core/src/scheduler.rs) 按北京时间计算触发时间。桌面端和守护进程使用数据库旁的系统文件锁协调运行。SQLite 按触发时段记录每个目标 Bot 的执行尝试，繁忙目标在有效触发窗口内重试。进程中断后，未开始的目标可以继续，可能已产生副作用的任务标为中断。桌面端关闭窗口后继续后台调度，命令行部署可运行 `faro daemon`。
 - [db.rs](../crates/core/src/db.rs) 使用 SQLite 保存 Bot、定时计划、观察、判定结果、跨次记忆与运行记录（含上游触发溯源字段）。运行记录按每个 Bot 的保留设置清理，相关输出随运行记录保存。
@@ -72,10 +72,10 @@ Rust 以受限模式启动后台 AI 任务。各 CLI 的工具权限、配置加
 ## 结果索引和扩展调度
 
 - `bot_runs` 的已读、收藏与摘要通过增量迁移加入。桌面端获取轻量记录索引后在本地筛选分页，打开时按 Bot ID 和运行 ID 读取正文。搜索用 SQLite 扫描存储的文本和 JSON 字段。自动清理豁免收藏。当前未限制历史时，索引占用和全文扫描成本会随记录数增长。
-- [对比](../apps/gui/src/comparison.ts)在前端执行，超长文本保留公共首尾并按块展示中间差异。向模型发送的每条记录最多包含前 6000 个文本单元和 50 个指标。[连接测试和差异分析](../apps/gui/src-tauri/src/lib.rs)复用受限文本 CLI，工作目录独立，不继承自定义脚本环境。
+- [对比](../apps/gpui/src/views/compare.rs)与 [comparison.rs](../apps/gpui/src/comparison.rs) 在桌面端执行，超长文本保留公共首尾并按块展示中间差异。向模型发送的每条记录最多包含前 6000 个文本单元和 50 个指标。[连接测试和差异分析](../apps/gpui/src/bridge.rs)复用受限文本 CLI，工作目录独立，不继承自定义脚本环境。
 - [扩展调度](../crates/core/src/recurrence.rs)把间隔、月度、一次性与数字五段 Cron 转成分钟级触发时段。空规则保持旧的星期计划和日期去重。Cron 支持通配符、列表、范围与步长，日与星期同时指定时取并集。
 - [执行环境](../crates/core/src/execution.rs)只重试原生 AI 或单脚本来源。运行锁覆盖等待时间，判断、通知及下游触发在最终结果上执行一次。中断和停止信号会终止重试。
-- [桌面交互](../apps/gui/src/desktop.ts)负责命令、托盘和提醒。已读和收藏保存在 SQLite，通知偏好、工位保存在本机 WebView 中，未保存编辑只驻留内存。
+- [桌面交互](../apps/gpui/src/tray.rs)与 [偏好设置](../apps/gpui/src/prefs.rs)负责命令、托盘和系统提醒。已读和收藏保存在 SQLite，通知偏好、分栏比例、工位等保存在本地 `gui_prefs.json` 中，未保存编辑只驻留内存。
 
 ## 配置保护与版本
 
@@ -84,15 +84,11 @@ Rust 以受限模式启动后台 AI 任务。各 CLI 的工具权限、配置加
 ## 构建与检查
 
 ```bash
-npm --prefix apps/gui ci
-node scripts/sync-version.mjs
 bash scripts/guardrails.sh
-npm --prefix apps/gui run build
-npm --prefix apps/gui test
 cargo test --locked --workspace
 bash scripts/package-dmg.sh --build --app dist/beta/Faro.app
 ```
 
-`Cargo.toml` 是版本来源。修改版本后执行 `node scripts/sync-version.mjs --write` 并同步 Cargo.lock。公开发布模式需要 `PUBLIC_RELEASE=1`、`CODESIGN_IDENTITY` 和 `NOTARY_PROFILE`，构建将向 Apple 提交公证。仅在具备发布授权及账户时启用。普通构建不会提交。
+`Cargo.toml` 是版本来源。修改 `[workspace.package]` 版本后执行 `cargo check --workspace` 同步 `Cargo.lock`。公开发布模式需要 `PUBLIC_RELEASE=1`、`CODESIGN_IDENTITY` 和 `NOTARY_PROFILE`，构建将向 Apple 提交公证。仅在具备发布授权及账户时启用。普通构建不会提交。
 
 常规检查见[持续集成工作流](../.github/workflows/acceptance.yml)。[真实模型检查](../scripts/accept-models.py)与[定时调用检查](../scripts/accept-schedules.py)需要显式传入 `--live`，会发出模型请求并可能产生费用。可通过 `FARO_EXCLUDE_CLIS` 设置目录探测时跳过的 CLI ID，多个 ID 用逗号分隔。

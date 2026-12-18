@@ -5,7 +5,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
 echo "==> Checking Python runtime removal..."
-if grep -rn "agent_bridge\.py" crates/core/src apps/gui/src-tauri/src; then
+if grep -rn "agent_bridge\.py" crates/core/src apps/gpui/src; then
   echo "FAIL: leftover agent_bridge.py reference found" >&2
   exit 1
 fi
@@ -22,29 +22,27 @@ if printf '%s\n' "$agent_cli_src" | grep -nE -- \
   exit 1
 fi
 
-echo "==> Checking core -> tauri architecture boundary..."
-if grep -rnE '^\s*(use|extern crate)\s+tauri' crates/core/src; then
-  echo "FAIL: crates/core/src must not depend on tauri" >&2
+echo "==> Checking core -> desktop UI architecture boundary..."
+if grep -rnE '^\s*(use|extern crate)\s+(tauri|gpui)' crates/core/src; then
+  echo "FAIL: crates/core/src must not depend on desktop UI crates" >&2
   exit 1
 fi
 
-echo "==> Checking GUI module line budgets..."
-main_lines=$(wc -l < apps/gui/src/main.ts | tr -d ' ')
-if [ "$main_lines" -gt 600 ]; then
-  echo "FAIL: apps/gui/src/main.ts ($main_lines lines) exceeded 600-line ceiling" >&2
+echo "==> Checking GPUI desktop assets & Tauri removal..."
+if [ -d "apps/gui" ]; then
+  echo "FAIL: legacy apps/gui directory still exists" >&2
   exit 1
 fi
 
-for f in apps/gui/src/*.ts; do
-  base="$(basename "$f")"
-  if [ "$base" = "api.ts" ]; then
-    continue
-  fi
-  n=$(wc -l < "$f" | tr -d ' ')
-  if [ "$n" -gt 650 ]; then
-    echo "FAIL: $f ($n lines) exceeded 650-line module limit" >&2
+for asset in \
+  "apps/gpui/assets/icons/icon.icns" \
+  "apps/gpui/assets/icons/128x128@2x.png" \
+  "apps/gpui/assets/studio/office-dark.webp" \
+  "apps/gpui/assets/studio/office-light.webp"; do
+  if [ ! -f "$asset" ]; then
+    echo "FAIL: missing GPUI asset: $asset" >&2
     exit 1
   fi
 done
 
-echo "PASS: all guardrails satisfied (main.ts=${main_lines} lines)."
+echo "PASS: all guardrails satisfied."

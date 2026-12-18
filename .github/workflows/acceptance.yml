@@ -13,15 +13,8 @@ jobs:
       FARO_EXCLUDE_CLIS: agy
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          cache: npm
-          cache-dependency-path: apps/gui/package-lock.json
       - uses: dtolnay/rust-toolchain@stable
-      - run: npm --prefix apps/gui ci
-      - run: node scripts/sync-version.mjs && bash scripts/guardrails.sh
-      - run: npm --prefix apps/gui test && npm --prefix apps/gui run build
+      - run: bash scripts/guardrails.sh
       - run: cargo test --workspace --locked
       - run: bash scripts/package-dmg.sh --build
       - uses: actions/upload-artifact@v4

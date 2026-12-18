@@ -9,10 +9,10 @@ usage() {
   cat <<'EOF'
 Usage: ./scripts/package-app.sh [options]
 
-Build frontend + Rust release binaries and assemble a macOS .app bundle.
+Build native GPUI desktop + CLI Rust release binaries and assemble a macOS .app bundle.
 
 Options:
-  --gpui               Build the native GPUI app (faro_gpui) instead of the Tauri app
+  --gpui               (Deprecated no-op; GPUI is now the default desktop app)
   --output-dir <dir>   Output directory (default: <repo>/dist)
   --target <triple>    Rust target triple (e.g. aarch64-apple-darwin, x86_64-apple-darwin)
   --skip-checks        Skip scripts/guardrails.sh
@@ -35,12 +35,10 @@ TARGET=""
 SKIP_CHECKS=0
 NO_CLI=0
 NO_SIGN=0
-GPUI=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --gpui)
-      GPUI=1
       shift
       ;;
     --output-dir)
@@ -80,11 +78,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-if [ "$GPUI" -eq 1 ]; then
-  REQUIRED_TOOLS="cargo rustc plutil"
-else
-  REQUIRED_TOOLS="node npm cargo rustc plutil"
-fi
+REQUIRED_TOOLS="cargo rustc plutil"
 for cmd in $REQUIRED_TOOLS; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
     echo "ERROR: Required tool '$cmd' not found in PATH." >&2
@@ -96,28 +90,9 @@ if [ "$NO_SIGN" -eq 0 ] && ! command -v codesign >/dev/null 2>&1; then
   exit 1
 fi
 
-TAURI_CONF="$ROOT_DIR/apps/gui/src-tauri/tauri.conf.json"
-ICON_ICNS="$ROOT_DIR/apps/gui/src-tauri/icons/icon.icns"
-
-if [ "$GPUI" -eq 1 ]; then
-  if [ -f "$TAURI_CONF" ] && command -v node >/dev/null 2>&1; then
-    APP_NAME="$(node -e 'const c = require(process.argv[1]); process.stdout.write(String(c.productName || "Faro"));' "$TAURI_CONF")"
-    BUNDLE_ID="$(node -e 'const c = require(process.argv[1]); process.stdout.write(String(c.identifier || "io.faro.desktop"));' "$TAURI_CONF")"
-    TAURI_VERSION="$(node -e 'const c = require(process.argv[1]); process.stdout.write(String(c.version || ""));' "$TAURI_CONF")"
-  else
-    APP_NAME="Faro"
-    BUNDLE_ID="io.faro.desktop"
-    TAURI_VERSION=""
-  fi
-else
-  if [ ! -f "$TAURI_CONF" ]; then
-    echo "ERROR: Missing $TAURI_CONF" >&2
-    exit 1
-  fi
-  APP_NAME="$(node -e 'const c = require(process.argv[1]); process.stdout.write(String(c.productName || "Faro"));' "$TAURI_CONF")"
-  BUNDLE_ID="$(node -e 'const c = require(process.argv[1]); process.stdout.write(String(c.identifier || "io.faro.desktop"));' "$TAURI_CONF")"
-  TAURI_VERSION="$(node -e 'const c = require(process.argv[1]); process.stdout.write(String(c.version || ""));' "$TAURI_CONF")"
-fi
+APP_NAME="Faro"
+BUNDLE_ID="io.faro.desktop"
+ICON_ICNS="$ROOT_DIR/apps/gpui/assets/icons/icon.icns"
 if [ ! -f "$ICON_ICNS" ]; then
   echo "ERROR: Missing $ICON_ICNS" >&2
   exit 1
@@ -142,26 +117,9 @@ if [ -z "$VERSION" ]; then
   exit 1
 fi
 
-if [ -n "$TAURI_VERSION" ] && [ "$VERSION" != "$TAURI_VERSION" ]; then
-  echo "Inconsistent Cargo and Tauri versions" >&2; exit 1
-fi
-
-if [ "$GPUI" -eq 0 ] || command -v node >/dev/null 2>&1; then
-  node scripts/sync-version.mjs
-fi
 if [ "$SKIP_CHECKS" -eq 0 ]; then
   echo "==> Running guardrails..."
   bash "$ROOT_DIR/scripts/guardrails.sh"
-fi
-
-if [ "$GPUI" -eq 1 ]; then
-  echo "==> Skipping GUI frontend build (--gpui)"
-else
-  echo "==> Building GUI frontend..."
-  if [ ! -d "$ROOT_DIR/apps/gui/node_modules" ]; then
-    npm --prefix "$ROOT_DIR/apps/gui" ci
-  fi
-  npm --prefix "$ROOT_DIR/apps/gui" run build
 fi
 
 if [ -n "$TARGET" ]; then
@@ -181,15 +139,9 @@ else
   LS_MIN_OS="10.15"
 fi
 
-if [ "$GPUI" -eq 1 ]; then
-  echo "==> Building faro_gpui (release, target=${TARGET_TRIPLE})..."
-  cargo build --locked --release -p faro_gpui ${CARGO_TARGET_ARGS[@]+"${CARGO_TARGET_ARGS[@]}"}
-  GUI_BIN="$BIN_DIR/faro_gpui"
-else
-  echo "==> Building faro-gui (release, target=${TARGET_TRIPLE})..."
-  cargo build --locked --release -p faro-gui ${CARGO_TARGET_ARGS[@]+"${CARGO_TARGET_ARGS[@]}"}
-  GUI_BIN="$BIN_DIR/faro-gui"
-fi
+echo "==> Building faro_gpui (release, target=${TARGET_TRIPLE})..."
+cargo build --locked --release -p faro_gpui ${CARGO_TARGET_ARGS[@]+"${CARGO_TARGET_ARGS[@]}"}
+GUI_BIN="$BIN_DIR/faro_gpui"
 
 if [ "$NO_CLI" -eq 0 ]; then
   echo "==> Building faro-cli (release, target=${TARGET_TRIPLE})..."

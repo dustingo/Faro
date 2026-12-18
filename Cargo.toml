@@ -3,7 +3,6 @@ resolver = "2"
 members = [
   "crates/core",
   "crates/cli",
-  "apps/gui/src-tauri",
   "apps/gpui",
 ]
 
@@ -24,8 +23,6 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
-tauri = { version = "2", features = ["tray-icon"] }
-tauri-build = { version = "2", features = [] }
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "signal", "process", "io-util"] }
 tuitui-bot = "=1.0.28"
