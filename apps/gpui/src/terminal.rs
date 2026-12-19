@@ -981,6 +981,38 @@ fn hash_mix(hash: &mut u64, value: u64) {
     *hash = hash.wrapping_mul(0x100_0000_01b3);
 }
 
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn mix_cell_hash(
+    hash: &mut u64,
+    col: usize,
+    ch: char,
+    flags: Flags,
+    fg: Rgba,
+    bold: bool,
+    italic: bool,
+    zerowidth: Option<&[char]>,
+) {
+    hash_mix(hash, col as u64);
+    hash_mix(hash, ch as u64);
+    hash_mix(hash, flags.bits() as u64);
+    hash_mix(
+        hash,
+        ((fg.r.to_bits() as u64) << 32) | fg.g.to_bits() as u64,
+    );
+    hash_mix(
+        hash,
+        ((fg.b.to_bits() as u64) << 32) | fg.a.to_bits() as u64,
+    );
+    hash_mix(hash, bold as u64 | ((italic as u64) << 1));
+    if let Some(zw) = zerowidth {
+        hash_mix(hash, zw.len() as u64);
+        for &zc in zw {
+            hash_mix(hash, zc as u64);
+        }
+    }
+}
+
 pub fn batch_row_cells(
     row_idx: i32,
     cells: &[(usize, char, Option<&[char]>, Flags, Rgba, bool, bool)],
@@ -1282,6 +1314,7 @@ pub fn encode_scroll_report(
 pub struct TerminalCanvasParams {
     run_id: i64,
     font_size: f32,
+    is_light: bool,
     colors: TermColors,
 }
 
@@ -1290,14 +1323,22 @@ impl TerminalCanvasParams {
         Self {
             run_id: 0,
             font_size: 14.0,
+            is_light: false,
             colors: term_colors(false),
         }
     }
 
-    pub fn update(&mut self, run_id: i64, font_size: f32, is_light: bool) {
-        self.run_id = run_id;
-        self.font_size = font_size;
-        self.colors = term_colors(is_light);
+    pub fn update(&mut self, run_id: i64, font_size: f32, is_light: bool) -> bool {
+        let changed = self.run_id != run_id
+            || self.font_size.to_bits() != font_size.to_bits()
+            || self.is_light != is_light;
+        if changed {
+            self.run_id = run_id;
+            self.font_size = font_size;
+            self.is_light = is_light;
+            self.colors = term_colors(is_light);
+        }
+        changed
     }
 }
 
@@ -1392,6 +1433,7 @@ fn terminal_canvas_element(
             let rows = ((avail_h / line_h).floor() as u16).max(4);
 
             let mut ui_mut = ui.borrow_mut();
+            ui_mut.dirty = false;
             ui_mut.last_bounds = Some(bounds);
             ui_mut.cell_w = cell_w;
             ui_mut.line_h = line_h;
@@ -1549,26 +1591,16 @@ fn terminal_canvas_element(
 
                         let bold = flags.intersects(Flags::BOLD | Flags::BOLD_ITALIC);
                         let italic = flags.intersects(Flags::ITALIC | Flags::BOLD_ITALIC);
-                        hash_mix(&mut row_hash, ch as u64);
-                        hash_mix(&mut row_hash, flags.bits() as u64);
-                        hash_mix(
+                        mix_cell_hash(
                             &mut row_hash,
-                            ((fg.r.to_bits() as u64) << 32) | fg.g.to_bits() as u64,
+                            c,
+                            ch,
+                            flags,
+                            fg,
+                            bold,
+                            italic,
+                            cell.zerowidth(),
                         );
-                        hash_mix(
-                            &mut row_hash,
-                            ((fg.b.to_bits() as u64) << 32) | fg.a.to_bits() as u64,
-                        );
-                        hash_mix(
-                            &mut row_hash,
-                            bold as u64 | ((italic as u64) << 1),
-                        );
-                        if let Some(zw) = cell.zerowidth() {
-                            hash_mix(&mut row_hash, zw.len() as u64);
-                            for &zc in zw {
-                                hash_mix(&mut row_hash, zc as u64);
-                            }
-                        }
                         row_cells.push((c, ch, cell.zerowidth(), flags, fg, bold, italic));
                     }
 
@@ -1845,11 +1877,14 @@ pub fn terminal_element(
         .session_for_run(run_id)
         .map(|s| s.hovered_link_active)
         .unwrap_or(false);
-    app.terminal_canvas_params
+    let params_changed = app
+        .terminal_canvas_params
         .borrow_mut()
         .update(run_id, font_size, is_light);
     let canvas_view = app.terminal_canvas_view.clone();
-    let _ = app.terminal_canvas_view.update(cx, |_, cx| cx.notify());
+    if params_changed {
+        let _ = app.terminal_canvas_view.update(cx, |_, cx| cx.notify());
+    }
 
     div()
         .id("terminal-mount")
@@ -1928,7 +1963,7 @@ pub fn terminal_element(
             this.snap_terminal_to_bottom();
             this.write_pty(b"\x1b");
             this.terminal_ui.borrow_mut().mark_dirty();
-            cx.notify();
+            this.notify_terminal_canvas(cx);
         }))
         .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
             this.handle_terminal_key_down(ev, window, cx);
@@ -2045,7 +2080,7 @@ impl AppState {
                     }
                 }
             }
-            cx.notify();
+            self.notify_terminal_canvas(cx);
         }
     }
 
@@ -2093,7 +2128,7 @@ impl AppState {
                     }
                 }
             }
-            cx.notify();
+            self.notify_terminal_canvas(cx);
         } else {
             // Link hit-testing only runs while Cmd is held and the hovered grid
             // cell changes, so ordinary mouse movement stays allocation-free.
@@ -2132,6 +2167,7 @@ impl AppState {
                 }
             }
             if changed {
+                self.notify_terminal_canvas(cx);
                 cx.notify();
             }
         }
@@ -2252,7 +2288,7 @@ impl AppState {
             }
             ScrollAction::LocalUpdated => {
                 cx.stop_propagation();
-                cx.notify();
+                self.notify_terminal_canvas(cx);
             }
             ScrollAction::None => {}
         }
@@ -2358,7 +2394,7 @@ impl AppState {
                     }
                 }
                 cx.stop_propagation();
-                cx.notify();
+                self.notify_terminal_canvas(cx);
                 return;
             }
         }
@@ -2395,7 +2431,7 @@ impl AppState {
             }
             self.write_pty(b"\x0c");
             cx.stop_propagation();
-            cx.notify();
+            self.notify_terminal_canvas(cx);
             return;
         }
 
@@ -2476,7 +2512,7 @@ impl AppState {
             self.write_pty(data.as_bytes());
             cx.stop_propagation();
             self.terminal_ui.borrow_mut().mark_dirty();
-            cx.notify();
+            self.notify_terminal_canvas(cx);
         }
     }
 
@@ -2553,7 +2589,7 @@ impl EntityInputHandler for AppState {
             }
         }
         window.notify_text_input_changed(&self.terminal_focus);
-        cx.notify();
+        self.notify_terminal_canvas(cx);
     }
 
     fn replace_text_in_range(
@@ -2575,7 +2611,7 @@ impl EntityInputHandler for AppState {
         }
         self.terminal_ui.borrow_mut().mark_dirty();
         window.notify_text_input_changed(&self.terminal_focus);
-        cx.notify();
+        self.notify_terminal_canvas(cx);
     }
 
     fn replace_and_mark_text_in_range(
@@ -2593,7 +2629,7 @@ impl EntityInputHandler for AppState {
             }
         }
         window.notify_text_input_changed(&self.terminal_focus);
-        cx.notify();
+        self.notify_terminal_canvas(cx);
     }
 
     fn bounds_for_range(
@@ -2813,5 +2849,26 @@ mod tests {
             shell_escape_path(std::path::Path::new("/tmp/my folder/it's.py")),
             "'/tmp/my folder/it'\\''s.py'"
         );
+    }
+
+    #[test]
+    fn row_cell_hash_distinguishes_shifted_columns() {
+        let fg = gpui::rgb(0xffffff);
+        let mut h1 = 0xcbf2_9ce4_8422_2325u64;
+        mix_cell_hash(&mut h1, 1, 'A', Flags::empty(), fg, false, false, None);
+        let mut h2 = 0xcbf2_9ce4_8422_2325u64;
+        mix_cell_hash(&mut h2, 2, 'A', Flags::empty(), fg, false, false, None);
+        assert_ne!(h1, h2);
+    }
+
+    #[test]
+    fn terminal_canvas_params_reports_only_real_changes() {
+        let mut params = TerminalCanvasParams::new();
+        assert!(params.update(7, 14.0, false));
+        assert!(!params.update(7, 14.0, false));
+        assert!(params.update(8, 14.0, false));
+        assert!(params.update(8, 15.0, false));
+        assert!(params.update(8, 15.0, true));
+        assert!(!params.update(8, 15.0, true));
     }
 }

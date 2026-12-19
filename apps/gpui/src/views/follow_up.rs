@@ -289,6 +289,7 @@ impl AppState {
         });
         self.pending_focus_terminal = true;
         self.wake_activity_ticker();
+        self.notify_terminal_canvas(cx);
         cx.notify();
     }
 
@@ -343,6 +344,7 @@ impl AppState {
         });
         self.pending_focus_terminal = true;
         self.wake_activity_ticker();
+        self.notify_terminal_canvas(cx);
         cx.notify();
     }
 

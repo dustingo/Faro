@@ -140,6 +140,8 @@ CREATE VIRTUAL TABLE IF NOT EXISTS bot_runs_fts USING fts5(
   error,
   finished_at,
   digest_search,
+  content='bot_runs',
+  content_rowid='id',
   tokenize='trigram'
 );
 
@@ -206,7 +208,8 @@ struct DbFileIdentity {
     created_len: u64,
 }
 
-static INITIALIZED_DBS: OnceLock<Mutex<HashSet<DbFileIdentity>>> = OnceLock::new();
+static CONNECTION_CACHE: OnceLock<Mutex<HashMap<DbFileIdentity, Arc<Mutex<Connection>>>>> =
+    OnceLock::new();
 
 fn db_file_identity(path: &Path) -> Option<DbFileIdentity> {
     let canonical = std::fs::canonicalize(path).ok()?;
@@ -232,17 +235,19 @@ fn db_file_identity(path: &Path) -> Option<DbFileIdentity> {
 const FTS_TRIGGERS_SQL: &str = r#"
 CREATE TRIGGER IF NOT EXISTS bot_runs_ai AFTER INSERT ON bot_runs BEGIN
   INSERT INTO bot_runs_fts(rowid, excerpt, error, finished_at, digest_search)
-  VALUES (new.id, new.excerpt, coalesce(new.error, ''), new.finished_at, new.digest_search);
+  VALUES (new.id, new.excerpt, new.error, new.finished_at, new.digest_search);
 END;
 
 CREATE TRIGGER IF NOT EXISTS bot_runs_ad AFTER DELETE ON bot_runs BEGIN
-  DELETE FROM bot_runs_fts WHERE rowid = old.id;
+  INSERT INTO bot_runs_fts(bot_runs_fts, rowid, excerpt, error, finished_at, digest_search)
+  VALUES ('delete', old.id, old.excerpt, old.error, old.finished_at, old.digest_search);
 END;
 
 CREATE TRIGGER IF NOT EXISTS bot_runs_au AFTER UPDATE OF excerpt, error, finished_at, digest_search ON bot_runs BEGIN
-  DELETE FROM bot_runs_fts WHERE rowid = old.id;
+  INSERT INTO bot_runs_fts(bot_runs_fts, rowid, excerpt, error, finished_at, digest_search)
+  VALUES ('delete', old.id, old.excerpt, old.error, old.finished_at, old.digest_search);
   INSERT INTO bot_runs_fts(rowid, excerpt, error, finished_at, digest_search)
-  VALUES (new.id, new.excerpt, coalesce(new.error, ''), new.finished_at, new.digest_search);
+  VALUES (new.id, new.excerpt, new.error, new.finished_at, new.digest_search);
 END;
 "#;
 
@@ -290,9 +295,12 @@ impl Database {
     pub fn open(db_path: impl AsRef<Path>) -> Result<Self> {
         let path = db_path.as_ref().to_path_buf();
         if let Some(ident) = db_file_identity(&path) {
-            if let Ok(guard) = INITIALIZED_DBS.get_or_init(Default::default).lock() {
-                if guard.contains(&ident) {
-                    return Self::with_conn(path);
+            if let Ok(guard) = CONNECTION_CACHE.get_or_init(Default::default).lock() {
+                if let Some(conn) = guard.get(&ident) {
+                    return Ok(Self {
+                        db_path: path,
+                        conn: Arc::clone(conn),
+                    });
                 }
             }
         }
@@ -316,8 +324,12 @@ impl Database {
             }
         }
         if let Some(ident) = db_file_identity(&db.db_path) {
-            if let Ok(mut guard) = INITIALIZED_DBS.get_or_init(Default::default).lock() {
-                guard.insert(ident);
+            if let Ok(mut guard) = CONNECTION_CACHE.get_or_init(Default::default).lock() {
+                guard.retain(|k, _| k.path != ident.path || k == &ident);
+                if guard.len() > 8 {
+                    guard.retain(|k, _| db_file_identity(&k.path).as_ref() == Some(k));
+                }
+                guard.insert(ident, Arc::clone(&db.conn));
             }
         }
         Ok(db)
@@ -419,13 +431,37 @@ impl Database {
                 )?;
             }
         }
-        if added_search {
-            tx.execute("DELETE FROM bot_runs_fts", [])?;
-            tx.execute(
-                "INSERT INTO bot_runs_fts(rowid, excerpt, error, finished_at, digest_search)
-                 SELECT id, excerpt, coalesce(error, ''), finished_at, digest_search FROM bot_runs",
+        let mut rebuild_fts = added_search;
+        let fts_sql: Option<String> = tx
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'bot_runs_fts'",
                 [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let needs_external_content = fts_sql
+            .as_deref()
+            .is_some_and(|sql| !sql.to_ascii_lowercase().contains("content='bot_runs'"));
+        if needs_external_content {
+            tx.execute_batch(
+                "DROP TRIGGER IF EXISTS bot_runs_ai;
+                 DROP TRIGGER IF EXISTS bot_runs_ad;
+                 DROP TRIGGER IF EXISTS bot_runs_au;
+                 DROP TABLE IF EXISTS bot_runs_fts;
+                 CREATE VIRTUAL TABLE bot_runs_fts USING fts5(
+                   excerpt,
+                   error,
+                   finished_at,
+                   digest_search,
+                   content='bot_runs',
+                   content_rowid='id',
+                   tokenize='trigram'
+                 );",
             )?;
+            rebuild_fts = true;
+        }
+        if rebuild_fts {
+            tx.execute("INSERT INTO bot_runs_fts(bot_runs_fts) VALUES('rebuild')", [])?;
         }
         tx.execute_batch(FTS_TRIGGERS_SQL)?;
         crate::privacy::migrate(&tx)?;
@@ -862,6 +898,7 @@ impl Database {
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             collect_pi_sessions_for_query(rows)
         };
+        tx.execute("DELETE FROM bot_runs WHERE bot_id = ?", params![bot_id])?;
         let changed = tx.execute("DELETE FROM bots WHERE id = ?", params![bot_id])?;
         if changed > 0 {
             let mut stmt = tx.prepare_cached("SELECT id, bot_ids_json FROM schedules")?;
@@ -2278,13 +2315,15 @@ mod tests {
         let db1 = Database::open(&path)?;
         db1.maintenance_checkpoint()?;
 
-        // Second open on the same file reuses cached initialization cleanly.
+        // Second open on the same file reuses the cached shared connection.
         let db2 = Database::open(&path)?;
+        assert!(Arc::ptr_eq(&db1.conn, &db2.conn));
         assert!(db2.list_bots()?.is_empty());
 
-        // Deleting and recreating the DB at the same path re-initializes schema.
+        // Deleting and recreating the DB at the same path opens a fresh connection and re-initializes schema.
         std::fs::remove_file(&path)?;
         let db3 = Database::open(&path)?;
+        assert!(!Arc::ptr_eq(&db1.conn, &db3.conn));
         assert!(db3.list_bots()?.is_empty());
         Ok(())
     }
@@ -2529,6 +2568,129 @@ mod tests {
         let hits = db.run_index("legacy summary")?;
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].bot_id, "b1");
+        Ok(())
+    }
+
+    #[test]
+    fn fts_uses_external_content_migrates_old_table_and_cleans_on_delete_bot() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("fts_migrate.db");
+        {
+            // Simulate a DB created by commit 314e15e with standalone (non-external-content) bot_runs_fts.
+            let conn = Connection::open(&path)?;
+            conn.execute_batch(
+                "CREATE TABLE bots (
+                   id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '',
+                   bot_type TEXT NOT NULL DEFAULT 'agent_task', enabled INTEGER NOT NULL DEFAULT 1,
+                   config_json TEXT NOT NULL DEFAULT '{}', spec_json TEXT,
+                   created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+                   last_run_at TEXT, last_status TEXT, last_focus_count INTEGER NOT NULL DEFAULT 0,
+                   last_secondary_count INTEGER NOT NULL DEFAULT 0, last_error TEXT
+                 );
+                 CREATE TABLE bot_runs (
+                   id INTEGER PRIMARY KEY AUTOINCREMENT,
+                   bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+                   schedule_id TEXT, trigger_type TEXT NOT NULL, started_at TEXT NOT NULL,
+                   finished_at TEXT NOT NULL, status TEXT NOT NULL, digest_date TEXT NOT NULL,
+                   window_start TEXT NOT NULL, window_end TEXT NOT NULL,
+                   focus_count INTEGER NOT NULL DEFAULT 0, secondary_count INTEGER NOT NULL DEFAULT 0,
+                   all_sources_failed INTEGER NOT NULL DEFAULT 0, digest_json TEXT NOT NULL,
+                   slim_json TEXT NOT NULL DEFAULT '', digest_search TEXT NOT NULL DEFAULT '',
+                   deliveries_json TEXT NOT NULL DEFAULT '[]', error TEXT,
+                   is_read INTEGER NOT NULL DEFAULT 0, starred INTEGER NOT NULL DEFAULT 0,
+                   excerpt TEXT NOT NULL DEFAULT '',
+                   parent_run_id INTEGER, parent_bot_id TEXT, root_run_id INTEGER,
+                   chain_depth INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE VIRTUAL TABLE bot_runs_fts USING fts5(
+                   excerpt, error, finished_at, digest_search, tokenize='trigram'
+                 );
+                 INSERT INTO bots(id,name,created_at,updated_at) VALUES('b1','Bot One','a','b');
+                 INSERT INTO bot_runs(bot_id,trigger_type,started_at,finished_at,status,digest_date,window_start,window_end,digest_json,digest_search,excerpt)
+                   VALUES('b1','manual','s','f','ok','d','s','f','{}','unique_migrated_token','unique_migrated_token');
+                 INSERT INTO bot_runs_fts(rowid, excerpt, error, finished_at, digest_search)
+                   VALUES(1,'unique_migrated_token','','f','unique_migrated_token');",
+            )?;
+        }
+        let db = Database::open(&path)?;
+        let fts_sql: String = db.connect()?.query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'bot_runs_fts'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert!(fts_sql.to_ascii_lowercase().contains("content='bot_runs'"));
+        assert_eq!(db.run_index("unique_migrated_token")?.len(), 1);
+
+        // Save one run with error=None and one with error=Some(...), then delete bot.
+        let out_ok = BotRunOutput {
+            kind: "observation".into(),
+            title: "ok".into(),
+            summary: "alpha_ok_token".into(),
+            item_count: 0,
+            markdown: "alpha_ok_token".into(),
+            payload: Value::Null,
+        };
+        let out_err = BotRunOutput {
+            kind: "observation".into(),
+            title: "err".into(),
+            summary: "beta_err_token".into(),
+            item_count: 0,
+            markdown: "beta_err_token".into(),
+            payload: Value::Null,
+        };
+        db.save_bot_run(
+            "b1",
+            None,
+            "manual",
+            "s",
+            "f",
+            "ok",
+            "d",
+            "",
+            "",
+            0,
+            0,
+            false,
+            &out_ok,
+            &[],
+            None,
+        )?;
+        db.save_bot_run(
+            "b1",
+            None,
+            "manual",
+            "s",
+            "f",
+            "failed",
+            "d",
+            "",
+            "",
+            0,
+            0,
+            false,
+            &out_err,
+            &[],
+            Some("gamma_failure_msg"),
+        )?;
+        assert_eq!(db.run_index("alpha_ok_token")?.len(), 1);
+        assert_eq!(db.run_index("gamma_failure_msg")?.len(), 1);
+        db.connect()?.execute(
+            "INSERT INTO bot_runs_fts(bot_runs_fts) VALUES('integrity-check')",
+            [],
+        )?;
+
+        assert!(db.delete_bot("b1", "2026-12-19T00:00:00+08:00")?);
+        let fts_remaining: i64 = db
+            .connect()?
+            .query_row("SELECT COUNT(*) FROM bot_runs_fts", [], |r| r.get(0))?;
+        assert_eq!(fts_remaining, 0);
+        assert!(db.run_index("unique_migrated_token")?.is_empty());
+        assert!(db.run_index("alpha_ok_token")?.is_empty());
+        assert!(db.run_index("gamma_failure_msg")?.is_empty());
+        db.connect()?.execute(
+            "INSERT INTO bot_runs_fts(bot_runs_fts) VALUES('integrity-check')",
+            [],
+        )?;
         Ok(())
     }
 }

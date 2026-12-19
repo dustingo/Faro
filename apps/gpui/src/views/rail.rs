@@ -276,8 +276,8 @@ pub fn render_rail(
         for bot in &groups.running_roots {
             children.push(render_rail_node(
                 app,
-                &data,
-                &bot_map,
+                data,
+                bot_map,
                 bot,
                 0,
                 true,
@@ -303,8 +303,8 @@ pub fn render_rail(
         for bot in &groups.idle_roots {
             children.push(render_rail_node(
                 app,
-                &data,
-                &bot_map,
+                data,
+                bot_map,
                 bot,
                 0,
                 true,
@@ -320,8 +320,8 @@ pub fn render_rail(
             if !visited.contains(&bot.id) {
                 children.push(render_rail_node(
                     app,
-                    &data,
-                    &bot_map,
+                    data,
+                    bot_map,
                     bot,
                     0,
                     true,

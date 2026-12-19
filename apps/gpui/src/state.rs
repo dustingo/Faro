@@ -633,10 +633,14 @@ impl AppState {
                         .timer(Duration::from_millis(1000))
                         .await;
                     let ok = this.update(cx, |this, cx| {
-                        let dirty = this.terminal_dock.is_some()
+                        let has_running = !this.running_bots.is_empty();
+                        let term_dirty = this.terminal_dock.is_some()
                             && this.terminal_ui.borrow_mut().take_dirty();
-                        if !this.running_bots.is_empty() || dirty {
+                        if has_running {
                             cx.notify();
+                        }
+                        if term_dirty {
+                            this.notify_terminal_canvas(cx);
                         }
                     });
                     if ok.is_err() {
@@ -1139,6 +1143,7 @@ impl AppState {
                 if let Some(run_id) = exited_run {
                     self.schedule_terminal_cleanup(run_id, cx);
                 }
+                self.notify_terminal_canvas(cx);
             }
             BridgeEvent::Toast(message) => {
                 effects.sync_tray = false;
@@ -1232,6 +1237,11 @@ impl AppState {
 
     pub fn wake_activity_ticker(&self) {
         let _ = self.activity_wake_tx.try_send(());
+    }
+
+    pub fn notify_terminal_canvas(&self, cx: &mut Context<Self>) {
+        let view = self.terminal_canvas_view.clone();
+        let _ = view.update(cx, |_, cx| cx.notify());
     }
 
     pub fn wake_toast_timer(&self) {
