@@ -5,6 +5,7 @@ use async_channel::Sender;
 use faro_core::models::*;
 use faro_core::{
     config::{beijing_now, format_beijing_sec, AppSettings, RuntimePaths},
+    db::{OverviewStats, OVERVIEW_TREND_DAYS},
     current_scheduler_state, ensure_initialized, list_schedules_with_next,
     run_schedule_now_with_callbacks, run_scheduler_loop_with_callbacks, trigger_downstream_chains,
     validate_chain_trigger, BotMemoryRecord, BotRunOptions, ChainCallback, Database,
@@ -25,6 +26,7 @@ pub struct BootstrapPayload {
     pub settings: AppSettings,
     pub latest_runs: HashMap<String, BotRunRecord>,
     pub status: StatusSummary,
+    pub overview_stats: OverviewStats,
     pub scheduler: SchedulerState,
     pub running_bot_ids: Vec<String>,
     pub reports_dir: String,
@@ -99,7 +101,7 @@ pub struct PtySpawnRequest {
 #[derive(Debug, Clone)]
 pub enum BridgeEvent {
     Bootstrapped(Result<BootstrapPayload, String>),
-    Entries(Result<Vec<RunEntry>, String>),
+    Entries(Result<(Vec<RunEntry>, OverviewStats), String>),
     SearchResults { query: String, result: Result<Vec<RunEntry>, String> },
     BotCreated(Result<BotMutatedPayload, String>),
     BotUpdated(Result<BotMutatedPayload, String>),
@@ -238,7 +240,7 @@ impl Bridge {
                 let _ = faro_core::agent_cli::cleanup_orphaned_pi_sessions(
                     &db,
                     &paths.data_dir,
-                    std::time::Duration::from_secs(300),
+                    faro_core::agent_cli::ORPHAN_PI_SESSION_MIN_AGE,
                 );
                 let bots = workspace_bots(&db)?;
                 let schedules = list_schedules_with_next(&db).map_err(|e| e.to_string())?;
@@ -247,6 +249,10 @@ impl Bridge {
                     .get_latest_bot_runs_slim_map()
                     .map_err(|e| e.to_string())?;
                 let status = db.status_summary().map_err(|e| e.to_string())?;
+                let today = chrono::Local::now().date_naive();
+                let overview_stats = db
+                    .overview_stats(today, OVERVIEW_TREND_DAYS)
+                    .map_err(|e| e.to_string())?;
                 let sched_state = current_scheduler_state(&db, scheduler.is_running())
                     .map_err(|e| e.to_string())?;
                 Ok(BootstrapPayload {
@@ -255,6 +261,7 @@ impl Bridge {
                     settings,
                     latest_runs,
                     status,
+                    overview_stats,
                     scheduler: sched_state,
                     running_bot_ids: scheduler.running_bot_ids(),
                     reports_dir: paths.reports_dir.display().to_string(),
@@ -269,10 +276,15 @@ impl Bridge {
             |paths| {
                 let db = Database::open(&paths.db_path).map_err(|e| e.to_string())?;
                 let rows = db.run_index("").map_err(|e| e.to_string())?;
-                Ok(rows
+                let entries = rows
                     .into_iter()
                     .map(RunEntry::from_index_record)
-                    .collect())
+                    .collect();
+                let today = chrono::Local::now().date_naive();
+                let overview_stats = db
+                    .overview_stats(today, OVERVIEW_TREND_DAYS)
+                    .map_err(|e| e.to_string())?;
+                Ok((entries, overview_stats))
             },
             BridgeEvent::Entries,
         );
@@ -823,7 +835,7 @@ impl Bridge {
         });
     }
 
-    pub fn pty_write(&self, session_id: String, data: String) {
+    pub fn pty_write(&self, session_id: String, data: Vec<u8>) {
         let _ = self.pty.write(&session_id, &data);
     }
 

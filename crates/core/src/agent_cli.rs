@@ -804,6 +804,10 @@ pub fn remove_pi_session_file(path: &Path) {
     }
 }
 
+/// Minimum age before an unreferenced `pi` session file may be garbage-collected.
+/// Kept well above the 1800s max `agent_timeout` so in-flight runs cannot be evicted.
+pub const ORPHAN_PI_SESSION_MIN_AGE: Duration = Duration::from_secs(3600);
+
 /// Removes orphaned `pi-session-*.jsonl` files in `<data_dir>/sessions/pi/` and legacy
 /// `<data_dir>/runs/<bot>/<date>/` directories that are no longer referenced by any `bot_runs` row
 /// and have aged at least `min_age`.

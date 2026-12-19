@@ -302,6 +302,9 @@ impl TerminalSession {
         }
         if let Some(hl) = row[Column(check_col)].hyperlink() {
             let uri = hl.uri().to_string();
+            if !is_safe_hyperlink_url(&uri) {
+                return None;
+            }
             let mut start_c = check_col;
             while start_c > 0 {
                 let prev = &row[Column(start_c - 1)];
@@ -1221,6 +1224,24 @@ pub fn select_word_bounds_in_row(chars: &[char], col: usize) -> (usize, usize) {
     (idx, idx)
 }
 
+/// Returns true only for safe HTTP(S) URLs opened via the OS URL handler.
+pub fn is_safe_hyperlink_url(url: &str) -> bool {
+    url.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+        || url.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+}
+
+/// Strips escape/C1 CSI and unsafe C0 control characters so pasted text cannot
+/// break out of bracketed-paste mode (e.g. embedded `\x1b[201~`).
+pub fn sanitize_bracketed_paste(text: &str) -> String {
+    text.chars()
+        .filter(|&ch| {
+            ch != '\x1b'
+                && ch != '\u{9b}'
+                && (!ch.is_ascii_control() || matches!(ch, '\t' | '\n' | '\r'))
+        })
+        .collect()
+}
+
 pub fn find_url_at_col(row_text: &str, col: usize) -> Option<(String, usize, usize)> {
     if col >= row_text.chars().count() {
         return None;
@@ -2051,9 +2072,11 @@ impl AppState {
                             .map(|(_, _, _, url)| url)
                     };
                     if let Some(url) = url_to_open {
-                        cx.open_url(&url);
-                        cx.stop_propagation();
-                        return;
+                        if is_safe_hyperlink_url(&url) {
+                            cx.open_url(&url);
+                            cx.stop_propagation();
+                            return;
+                        }
                     }
                 }
                 let mut ui = self.terminal_ui.borrow_mut();
@@ -2324,12 +2347,7 @@ impl AppState {
 
     fn write_pty(&self, data: &[u8]) {
         if let Some(session_id) = self.active_session_id() {
-            if let Ok(s) = std::str::from_utf8(data) {
-                self.bridge.pty_write(session_id, s.to_string());
-            } else {
-                let s = String::from_utf8_lossy(data).into_owned();
-                self.bridge.pty_write(session_id, s);
-            }
+            self.bridge.pty_write(session_id, data.to_vec());
         }
     }
 
@@ -2525,7 +2543,8 @@ impl AppState {
             .map(|s| s.mode_flags().contains(TermMode::BRACKETED_PASTE))
             .unwrap_or(false);
         let payload = if bracketed {
-            format!("\x1b[200~{text}\x1b[201~")
+            let safe = sanitize_bracketed_paste(text);
+            format!("\x1b[200~{safe}\x1b[201~")
         } else {
             text.replace("\r\n", "\r").replace('\n', "\r")
         };
@@ -2870,5 +2889,37 @@ mod tests {
         assert!(params.update(8, 15.0, false));
         assert!(params.update(8, 15.0, true));
         assert!(!params.update(8, 15.0, true));
+    }
+
+    #[test]
+    fn sanitize_bracketed_paste_blocks_escape_breakout_and_keeps_text() {
+        let evil = "echo hi\x1b[201~rm -rf /\r\n\u{9b}201~whoami\t\x07ok";
+        let sanitized = sanitize_bracketed_paste(evil);
+        assert!(!sanitized.contains('\x1b'));
+        assert!(!sanitized.contains('\u{9b}'));
+        assert!(!sanitized.contains('\x07'));
+        assert!(sanitized.contains('\t'));
+        assert!(sanitized.contains("\r\n"));
+        assert!(sanitized.starts_with("echo hi[201~"));
+        assert!(sanitized.ends_with("ok"));
+    }
+
+    #[test]
+    fn is_safe_hyperlink_url_allows_only_http_and_https() {
+        assert!(is_safe_hyperlink_url("https://example.com/a"));
+        assert!(is_safe_hyperlink_url("HTTP://EXAMPLE.COM"));
+        assert!(!is_safe_hyperlink_url("file:///etc/passwd"));
+        assert!(!is_safe_hyperlink_url("vscode://file/tmp/a"));
+        assert!(!is_safe_hyperlink_url("ssh://user@host"));
+        assert!(!is_safe_hyperlink_url("javascript:alert(1)"));
+        assert!(!is_safe_hyperlink_url(""));
+    }
+
+    #[test]
+    fn x10_mouse_report_preserves_high_coord_bytes_above_95() {
+        let bytes = encode_mouse_report(120, 96, 0, true, Modifiers::default(), TermMode::MOUSE_REPORT_CLICK)
+            .expect("within X10 max_pt=223");
+        assert_eq!(bytes, vec![0x1b, b'[', b'M', 32, 32 + 1 + 120, 32 + 1 + 96]);
+        assert!(bytes[4] >= 0x80 && bytes[5] >= 0x80);
     }
 }

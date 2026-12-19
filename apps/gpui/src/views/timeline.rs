@@ -264,7 +264,8 @@ pub fn render_bot_content(
                     .iter()
                     .position(|e| Some(e.id) == current.as_ref().map(|r| r.id))
                     .unwrap_or(0);
-                this.history_page = idx / 15;
+                this.history_scroll
+                    .scroll_to_item(idx, gpui::ScrollStrategy::Top);
                 this.history_selected_bot = Some(bot.id.clone());
                 this.history_modal_open = true;
                 cx.notify();

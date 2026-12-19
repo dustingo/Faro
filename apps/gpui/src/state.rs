@@ -280,6 +280,7 @@ pub struct AppState {
     pub reports_dir: String,
     pub latest_runs: HashMap<String, BotRunRecord>,
     pub entries: Vec<RunEntry>,
+    pub overview_stats: Option<faro_core::db::OverviewStats>,
     pub data_rev: u64,
     pub attention_cache: Option<(u64, UiLanguage, Rc<Vec<AttentionItem>>)>,
     pub rail_cache: Option<(u64, UiLanguage, Rc<crate::views::rail::RailDerived>)>,
@@ -324,8 +325,6 @@ pub struct AppState {
     pub hydrated_run_bots: Vec<String>,
     pub hydrating_runs: HashMap<String, i64>,
     pub inbox_filter: usize,
-    pub inbox_page: usize,
-    pub history_page: usize,
     pub inbox_scroll: VirtualListScrollHandle,
     pub history_scroll: VirtualListScrollHandle,
     pub inbox_selected_index: Option<usize>,
@@ -456,6 +455,7 @@ impl AppState {
             reports_dir: String::new(),
             latest_runs: HashMap::new(),
             entries: Vec::new(),
+            overview_stats: None,
             data_rev: 1,
             attention_cache: None,
             rail_cache: None,
@@ -500,8 +500,6 @@ impl AppState {
             hydrated_run_bots: Vec::new(),
             hydrating_runs: HashMap::new(),
             inbox_filter: 0,
-            inbox_page: 0,
-            history_page: 0,
             inbox_scroll: VirtualListScrollHandle::new(),
             history_scroll: VirtualListScrollHandle::new(),
             inbox_selected_index: None,
@@ -716,8 +714,9 @@ impl AppState {
                 }
             },
             BridgeEvent::Entries(result) => match result {
-                Ok(entries) => {
+                Ok((entries, overview_stats)) => {
                     self.entries = entries;
+                    self.overview_stats = Some(overview_stats);
                     self.touch_data();
                     self.after_entries_changed(cx);
                     // after_entries_changed already synced the tray.
@@ -1075,7 +1074,7 @@ impl AppState {
             BridgeEvent::PtyBytes { session_id, bytes } => {
                 let (hint, replies) = self.terminal_ui.borrow_mut().feed(&session_id, &bytes);
                 for reply in replies {
-                    self.bridge.pty_write(session_id.clone(), reply);
+                    self.bridge.pty_write(session_id.clone(), reply.into_bytes());
                 }
                 let mut app_notify = false;
                 if let Some(hint) = hint {
@@ -1161,6 +1160,7 @@ impl AppState {
         let bot_ids: Vec<String> = self.bots.iter().map(|b| b.id.clone()).collect();
         self.latest_runs = merge_bootstrap_runs(&self.latest_runs, boot.latest_runs, &bot_ids);
         self.status = Some(boot.status);
+        self.overview_stats = Some(boot.overview_stats);
         self.scheduler = Some(boot.scheduler);
         self.reports_dir = boot.reports_dir;
         self.sync_running_bots(&boot.running_bot_ids);

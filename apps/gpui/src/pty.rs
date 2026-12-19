@@ -190,7 +190,7 @@ impl PtyManager {
         }
     }
 
-    pub fn write(&self, session_id: &str, data: &str) -> anyhow::Result<()> {
+    pub fn write(&self, session_id: &str, data: &[u8]) -> anyhow::Result<()> {
         let tx = self
             .sessions
             .lock()
@@ -200,7 +200,7 @@ impl PtyManager {
         let Some(tx) = tx else {
             return Ok(());
         };
-        let _ = tx.send(data.as_bytes().to_vec());
+        let _ = tx.send(data.to_vec());
         Ok(())
     }
 

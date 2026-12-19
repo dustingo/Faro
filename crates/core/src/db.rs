@@ -252,6 +252,51 @@ END;
 "#;
 
 pub const RUN_INDEX_LIMIT: i64 = 1000;
+pub const OVERVIEW_TREND_DAYS: usize = 14;
+pub const OVERVIEW_BOT_PULSE_RUNS: usize = 12;
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StatusCounts {
+    pub ok: usize,
+    pub partial: usize,
+    pub failed: usize,
+    pub other: usize,
+}
+
+impl StatusCounts {
+    pub fn total(&self) -> usize {
+        self.ok + self.partial + self.failed + self.other
+    }
+
+    pub fn add_status(&mut self, status: &str, count: usize) {
+        match status {
+            "ok" => self.ok += count,
+            "partial" => self.partial += count,
+            "failed" => self.failed += count,
+            _ => self.other += count,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BotOverviewStats {
+    pub total_runs: usize,
+    pub ok_runs: usize,
+    pub recent_statuses: Vec<String>,
+    pub latest_id: Option<i64>,
+    pub latest_finished_at: Option<String>,
+    pub latest_status: Option<String>,
+    pub latest_focus_count: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OverviewStats {
+    pub today: String,
+    pub totals: StatusCounts,
+    pub unread: usize,
+    pub daily: Vec<(String, StatusCounts)>,
+    pub by_bot: HashMap<String, BotOverviewStats>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RunIndexRecord {
@@ -1163,6 +1208,140 @@ impl Database {
             }
         }
         Ok(out)
+    }
+
+    /// Computes exact Overview aggregates across all `bot_runs` rows so the
+    /// dashboard is never truncated by `RUN_INDEX_LIMIT`.
+    pub fn overview_stats(&self, today: chrono::NaiveDate, days: usize) -> Result<OverviewStats> {
+        let days = days.max(1);
+        let start = today - chrono::Duration::days((days - 1) as i64);
+        let start_str = start.format("%Y-%m-%d").to_string();
+        let today_str = today.format("%Y-%m-%d").to_string();
+
+        let conn = self.connect()?;
+
+        let mut totals = StatusCounts::default();
+        let mut unread = 0usize;
+        {
+            let mut stmt = conn.prepare_cached(
+                "SELECT status, COUNT(*), COALESCE(SUM(CASE WHEN is_read = 0 THEN 1 ELSE 0 END), 0)
+                 FROM bot_runs
+                 GROUP BY status",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?.max(0) as usize,
+                    r.get::<_, i64>(2)?.max(0) as usize,
+                ))
+            })?;
+            for row in rows {
+                let (status, count, unread_count) = row?;
+                totals.add_status(&status, count);
+                unread += unread_count;
+            }
+        }
+
+        let mut daily: Vec<(String, StatusCounts)> = (0..days)
+            .map(|idx| {
+                let d = start + chrono::Duration::days(idx as i64);
+                (d.format("%Y-%m-%d").to_string(), StatusCounts::default())
+            })
+            .collect();
+        let day_index: HashMap<String, usize> = daily
+            .iter()
+            .enumerate()
+            .map(|(idx, (day, _))| (day.clone(), idx))
+            .collect();
+        {
+            let mut stmt = conn.prepare_cached(
+                "SELECT substr(finished_at, 1, 10) AS day, status, COUNT(*)
+                 FROM bot_runs
+                 WHERE substr(finished_at, 1, 10) >= ?1 AND substr(finished_at, 1, 10) <= ?2
+                 GROUP BY day, status",
+            )?;
+            let rows = stmt.query_map(params![start_str, today_str], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?.max(0) as usize,
+                ))
+            })?;
+            for row in rows {
+                let (day, status, count) = row?;
+                if let Some(&idx) = day_index.get(&day) {
+                    daily[idx].1.add_status(&status, count);
+                }
+            }
+        }
+
+        let mut by_bot: HashMap<String, BotOverviewStats> = HashMap::new();
+        {
+            let mut stmt = conn.prepare_cached(
+                "SELECT bot_id, COUNT(*), COALESCE(SUM(CASE WHEN status = 'ok' THEN 1 ELSE 0 END), 0)
+                 FROM bot_runs
+                 GROUP BY bot_id",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?.max(0) as usize,
+                    r.get::<_, i64>(2)?.max(0) as usize,
+                ))
+            })?;
+            for row in rows {
+                let (bot_id, total_runs, ok_runs) = row?;
+                by_bot.insert(
+                    bot_id,
+                    BotOverviewStats {
+                        total_runs,
+                        ok_runs,
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+        {
+            let mut stmt = conn.prepare_cached(
+                "SELECT bot_id, id, finished_at, status, focus_count, rn
+                 FROM (
+                   SELECT bot_id, id, finished_at, status, focus_count,
+                          ROW_NUMBER() OVER (PARTITION BY bot_id ORDER BY id DESC) AS rn
+                   FROM bot_runs
+                 )
+                 WHERE rn <= ?1
+                 ORDER BY bot_id, rn DESC",
+            )?;
+            let rows = stmt.query_map(params![OVERVIEW_BOT_PULSE_RUNS as i64], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, i64>(5)?,
+                ))
+            })?;
+            for row in rows {
+                let (bot_id, id, finished_at, status, focus_count, rn) = row?;
+                let entry = by_bot.entry(bot_id).or_default();
+                entry.recent_statuses.push(status.clone());
+                if rn == 1 {
+                    entry.latest_id = Some(id);
+                    entry.latest_finished_at = Some(finished_at);
+                    entry.latest_status = Some(status);
+                    entry.latest_focus_count = focus_count;
+                }
+            }
+        }
+
+        Ok(OverviewStats {
+            today: today_str,
+            totals,
+            unread,
+            daily,
+            by_bot,
+        })
     }
 
     pub fn mark_run(
@@ -2691,6 +2870,76 @@ mod tests {
             "INSERT INTO bot_runs_fts(bot_runs_fts) VALUES('integrity-check')",
             [],
         )?;
+        Ok(())
+    }
+
+    #[test]
+    fn overview_stats_aggregates_all_runs_beyond_run_index_limit() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let db = Database::open(tmp.path().join("overview.db"))?;
+        let now = "2026-12-20T00:00:00+08:00";
+        for bot_id in ["quiet_bot", "noisy_bot"] {
+            db.upsert_bot(
+                bot_id,
+                bot_id,
+                "",
+                "cli_task",
+                true,
+                &BotConfig::default(),
+                now,
+            )?;
+        }
+
+        let insert_runs = |bot_id: &str, count: usize, finished_at: &str, status: &str, is_read: i32| -> Result<()> {
+            let mut conn = db.connect()?;
+            let tx = conn.transaction()?;
+            let mut stmt = tx.prepare(
+                "INSERT INTO bot_runs(
+                   bot_id, trigger_type, started_at, finished_at, status,
+                   digest_date, window_start, window_end, focus_count, digest_json, is_read
+                 ) VALUES (?, 'schedule', ?, ?, ?, '2026-12-20', ?, ?, 2, '{}', ?)",
+            )?;
+            for _ in 0..count {
+                stmt.execute(params![bot_id, finished_at, finished_at, status, finished_at, finished_at, is_read])?;
+            }
+            drop(stmt);
+            tx.commit()?;
+            Ok(())
+        };
+
+        // Older run for quiet_bot gets pushed outside the global top-1000 run_index slice.
+        insert_runs("quiet_bot", 1, "2026-12-10T09:00:00+08:00", "partial", 0)?;
+        // 1050 runs for noisy_bot exceed RUN_INDEX_LIMIT = 1000.
+        insert_runs("noisy_bot", 1050, "2026-12-20T10:00:00+08:00", "ok", 1)?;
+
+        let index = db.run_index("")?;
+        assert_eq!(index.len(), RUN_INDEX_LIMIT as usize);
+        assert!(index.iter().all(|r| r.bot_id == "noisy_bot"));
+
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 20).unwrap();
+        let stats = db.overview_stats(today, OVERVIEW_TREND_DAYS)?;
+        assert_eq!(stats.totals.total(), 1051);
+        assert_eq!(stats.totals.ok, 1050);
+        assert_eq!(stats.totals.partial, 1);
+        assert_eq!(stats.unread, 1);
+
+        let d10 = stats.daily.iter().find(|(d, _)| d == "2026-12-10").unwrap();
+        assert_eq!(d10.1.partial, 1);
+        let d20 = stats.daily.last().unwrap();
+        assert_eq!(d20.0, "2026-12-20");
+        assert_eq!(d20.1.ok, 1050);
+
+        let quiet = &stats.by_bot["quiet_bot"];
+        assert_eq!(quiet.total_runs, 1);
+        assert_eq!(quiet.ok_runs, 0);
+        assert_eq!(quiet.recent_statuses, vec!["partial"]);
+        assert_eq!(quiet.latest_focus_count, 2);
+
+        let noisy = &stats.by_bot["noisy_bot"];
+        assert_eq!(noisy.total_runs, 1050);
+        assert_eq!(noisy.ok_runs, 1050);
+        assert_eq!(noisy.recent_statuses.len(), OVERVIEW_BOT_PULSE_RUNS);
+        assert!(noisy.latest_id.is_some());
         Ok(())
     }
 }

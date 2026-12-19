@@ -201,8 +201,9 @@ pub fn render_inbox(
                 .child(t_en(lang, zh, en))
                 .on_click(cx.listener(move |this, _ev, _window, cx| {
                     this.inbox_filter = idx;
-                    this.inbox_page = 0;
                     this.inbox_selected_index = None;
+                    this.inbox_scroll
+                        .scroll_to_item(0, gpui::ScrollStrategy::Top);
                     cx.notify();
                 })),
         );

@@ -266,7 +266,7 @@ async fn main() -> Result<()> {
     if let Err(error) = faro_core::agent_cli::cleanup_orphaned_pi_sessions(
         &db,
         &paths.data_dir,
-        std::time::Duration::from_secs(300),
+        faro_core::agent_cli::ORPHAN_PI_SESSION_MIN_AGE,
     ) {
         eprintln!("Faro 无法清理过期 pi 会话文件：{error}");
     }

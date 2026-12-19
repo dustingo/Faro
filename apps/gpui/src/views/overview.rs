@@ -163,14 +163,48 @@ fn overview_derived(app: &mut AppState) -> Rc<OverviewDerived> {
         }
     }
     let attention = app.attention_items();
-    let days = daily_activity(&app.entries, today, TREND_DAYS);
-    let totals = DayStats::from_entries(&app.entries);
+    let (days, totals, unread, pulses) = if let Some(stats) = &app.overview_stats {
+        let start = today - Duration::days((TREND_DAYS - 1) as i64);
+        let daily_map: std::collections::HashMap<&str, &faro_core::db::StatusCounts> = stats
+            .daily
+            .iter()
+            .map(|(day, counts)| (day.as_str(), counts))
+            .collect();
+        let days: Vec<(NaiveDate, DayStats)> = (0..TREND_DAYS)
+            .map(|idx| {
+                let d = start + Duration::days(idx as i64);
+                let key = d.format("%Y-%m-%d").to_string();
+                let counts = daily_map.get(key.as_str()).copied().copied().unwrap_or_default();
+                (
+                    d,
+                    DayStats {
+                        ok: counts.ok,
+                        partial: counts.partial,
+                        failed: counts.failed,
+                        other: counts.other,
+                    },
+                )
+            })
+            .collect();
+        let totals = DayStats {
+            ok: stats.totals.ok,
+            partial: stats.totals.partial,
+            failed: stats.totals.failed,
+            other: stats.totals.other,
+        };
+        let pulses = build_bot_pulses_from_stats(&app.bots, &stats.by_bot, &app.running_bots);
+        (days, totals, stats.unread, pulses)
+    } else {
+        let days = daily_activity(&app.entries, today, TREND_DAYS);
+        let totals = DayStats::from_entries(&app.entries);
+        let unread = app.entries.iter().filter(|entry| !entry.read).count();
+        let pulses = build_bot_pulses(&app.bots, &app.entries, &app.running_bots);
+        (days, totals, unread, pulses)
+    };
     let recent_14: usize = days.iter().map(|(_, day)| day.total()).sum();
-    let unread = app.entries.iter().filter(|entry| !entry.read).count();
     let enabled_bots = app.bots.iter().filter(|bot| bot.enabled).count();
     let running_count = app.running_bots.len();
     let active_schedules = app.schedules.iter().filter(|schedule| schedule.enabled).count();
-    let pulses = build_bot_pulses(&app.bots, &app.entries, &app.running_bots);
     let derived = Rc::new(OverviewDerived {
         attention_len: attention.len(),
         days,
@@ -197,6 +231,49 @@ struct BotPulseAcc<'a> {
     ok_runs: usize,
     recent_statuses: Vec<&'a str>,
     latest: Option<&'a RunEntry>,
+}
+
+fn build_bot_pulses_from_stats(
+    bots: &[BotRecord],
+    by_bot: &std::collections::HashMap<String, faro_core::db::BotOverviewStats>,
+    running_bots: &std::collections::HashSet<String>,
+) -> Vec<BotPulse> {
+    let mut pulses: Vec<BotPulse> = bots
+        .iter()
+        .map(|bot| {
+            let acc = by_bot.get(&bot.id);
+            let total_runs = acc.map(|a| a.total_runs).unwrap_or(0);
+            let success_rate = acc.and_then(|a| {
+                if a.total_runs == 0 {
+                    None
+                } else {
+                    Some(((a.ok_runs as f32 / a.total_runs as f32) * 100.0).round() as u32)
+                }
+            });
+            let statuses = acc.map(|a| a.recent_statuses.clone()).unwrap_or_default();
+            BotPulse {
+                bot: bot.clone(),
+                running: running_bots.contains(&bot.id),
+                statuses,
+                total_runs,
+                success_rate,
+                latest_id: acc.and_then(|a| a.latest_id),
+                latest_time: acc
+                    .and_then(|a| a.latest_finished_at.as_deref())
+                    .map(short_time),
+                latest_status: acc.and_then(|a| a.latest_status.clone()),
+                latest_focus: acc.map(|a| a.latest_focus_count).unwrap_or(0),
+            }
+        })
+        .collect();
+    pulses.sort_by(|a, b| {
+        b.running
+            .cmp(&a.running)
+            .then_with(|| b.bot.enabled.cmp(&a.bot.enabled))
+            .then_with(|| b.latest_id.cmp(&a.latest_id))
+            .then_with(|| a.bot.name.cmp(&b.bot.name))
+    });
+    pulses
 }
 
 fn build_bot_pulses(
