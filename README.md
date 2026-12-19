@@ -26,17 +26,11 @@ There is no reason to wake a frontier model every five minutes just to check if 
 
 Every run becomes a calm, scannable report card: a status badge, success/partial/failed pill, trigger and focus tags, a two-line summary, and one-click starring. The list stays virtualized, so even a long history renders only the visible cards.
 
-The new **Overview** (`⌘4`) turns that history into a dashboard with no idle animation: total runs, success rate, attention count, active Bots, a 14-day stacked run trend, status distribution, and per-Bot pulse cards showing the last 12 runs at a glance. Everything is drawn with static native GPUI primitives using the app palette.
+The **Overview** (`⌘4`) turns that history into a dashboard with no idle animation: total runs, success rate, attention count, active Bots, a 14-day stacked run trend, status distribution, and per-Bot pulse cards showing the last 12 runs at a glance. Everything is drawn with static native GPUI primitives using the app palette.
 
 ![Faro Inbox report cards](docs/images/inbox.png)
 
-### 3. The pixel Watchroom is optional (off by default)
-
-The animated Watchroom is still here for people who love it, but it no longer runs by default. Enable **Settings → General → Watchroom animation** to bring the pixel office and its continuous animation back. When it is off, the entry is hidden and its caches are released, keeping idle memory and CPU low.
-
-![Faro Watchroom](docs/images/watchroom.png)
-
-### 4. Side-by-side follow-ups and historical diffs
+### 3. Side-by-side follow-ups and historical diffs
 
 When an alert arrives, type a question right below the report to open a split terminal: the saved report stays pinned on the left while a live local AI CLI session opens on the right. Drag the divider, jump to full-screen Focus mode, or fold the session away while switching to another Bot and come right back where you left off.
 
@@ -44,9 +38,9 @@ When an alert arrives, type a question right below the report to open a split te
 
 ![Faro Brief and Follow-up](docs/images/brief.png)
 
-### 5. Native Rust (GPUI) desktop built for speed and focus
+### 4. Native Rust (GPUI) desktop built for speed and focus
 
-Built natively with GPUI on macOS—no WebView or Electron process tree. The Inbox and Overview are drawn with static native GPUI primitives; measured in a 7-Bot workspace at 1800×1040, steady memory is about **87 MB** in the Inbox and **114 MB** on the Overview, with **~0% idle CPU** when the optional Watchroom is off. Also included: an integrated macOS titlebar and native menus, Unified/Split diffs with metric trend charts, virtualized inbox and history lists, drag-and-drop file paths and scripts straight onto the terminal or window, and keyboard-first navigation (`⌘K`, `⌘1`/`⌘2`/`⌘3`/`⌘4`, `⌥↑`/`⌥↓`, `j`/`k`).
+Built natively with GPUI on macOS—no WebView or Electron process tree, and no background pixel-office animation loop. The Inbox and Overview use cached, static native GPUI primitives, while the embedded terminal caches shaped rows and batches PTY updates; measured in a 7-Bot workspace at 1800×1040, steady memory is about **87 MB** in the Inbox and **114 MB** on the Overview, with **~0% idle CPU**. Also included: an integrated macOS titlebar and native menus, SQLite WAL with connection reuse and FTS5 trigram search, Unified/Split diffs with metric trend charts, virtualized inbox and history lists, drag-and-drop file paths and scripts straight onto the terminal or window, and keyboard-first navigation (`⌘K`, `⌘2`/`⌘3`/`⌘4`, `⌥↑`/`⌥↓`, `j`/`k`).
 
 ---
 

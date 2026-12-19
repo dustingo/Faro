@@ -118,14 +118,13 @@ const UI_TEXT = {
     navInstall: "安装",
     navScreens: "界面一览",
     heroTitle: "让本地脚本和 AI 组队值守",
-    heroSub: "平时跑轻量脚本巡检，发现异常再自动拉起 AI 排查；数据概览看清 14 天运行脉搏，收件箱报告清晰易读，可选像素值班室按需开启，纯原生 Rust 桌面端静默值守。",
+    heroSub: "平时跑轻量脚本巡检，发现异常再自动拉起 AI 排查；数据概览看清 14 天运行脉搏，收件箱报告清晰易读，纯原生 Rust 桌面端静默值守。",
     heroCta: "前往 GitHub",
     appInbox: "收件箱",
     appOverview: "数据概览",
-    appWatchroom: "值班室",
     appSettings: "设置",
     appChainTree: "含联动编排",
-    demoHint: "试试点选左侧「数据概览」与「收件箱」，在设置里开启可选的像素值班室，或点击 Bot 节点体验联动、追问与历史对比。",
+    demoHint: "试试点选左侧「数据概览」与「收件箱」，或点击 Bot 节点体验联动、追问与历史对比。",
     flowTitle: "把巡检、数据概览、追问和历史对比串起来",
     flowSub: "切换下面三个场景，看看 Faro 怎么把单次脚本变成会协作的值守小队。",
     flowTabChain: "多 Bot 联动编排",
@@ -161,7 +160,6 @@ const UI_TEXT = {
     filterAlert: "异常",
     filterStarred: "收藏",
     simulateEscalation: "回放链式联动",
-    watchroomHint: "点击小动物直接进入对应 Bot 详情，黄色虚线表示「磁盘巡检 -> 故障分析 -> 值班汇总」正在联动交接。",
     followupPlaceholder: "对这次结果继续提问…",
     compareTitle: "对比两次运行",
     analyzeDiffBtn: "用 AI 分析差异",
@@ -171,10 +169,10 @@ const UI_TEXT = {
     metricCurrent: "对比",
     metricDelta: "差值",
     screensTitle: "界面一览",
-    screensSub: "新版数据概览、报告卡片、可选像素值班室与差异对比——全部由原生 GPUI 绘制。",
+    screensSub: "数据概览、报告卡片、运行简报与追问以及差异对比——全部由原生 GPUI 绘制。",
     shotOverview: "数据概览：运行趋势、状态分布与 Bot 脉搏",
     shotInbox: "收件箱：状态徽章、标签与两行摘要的报告卡",
-    shotWatchroom: "像素值班室：改为设置开关，默认关闭、按需开启",
+    shotBrief: "运行简报与追问：清爽排版报告，底部直连本机 CLI",
     shotCompare: "运行对比：Unified / Split 差异与指标趋势",
     ovTitle: "运行脉搏",
     ovSub: "最近 14 天运行趋势、状态分布与 Bot 健康度",
@@ -189,8 +187,6 @@ const UI_TEXT = {
     ovSuccessRate: "成功率",
     ovAttention: "待关注",
     ovActiveBots: "在岗 Bot",
-    studioOnToast: "已开启值班室，可在左侧进入",
-    studioOffToast: "已关闭值班室并释放缓存",
   },
   en: {
     navDemo: "Demo",
@@ -199,14 +195,13 @@ const UI_TEXT = {
     navInstall: "Install",
     navScreens: "Screens",
     heroTitle: "Your local crew of Bots, always on watch.",
-    heroSub: "Run lightweight scripts on a schedule, wake local AI CLIs when something breaks, watch a 14-day pulse in Overview, read calm report cards, opt into the pixel Watchroom when you want it, and follow up side by side in a native Rust desktop app.",
+    heroSub: "Run lightweight scripts on a schedule, wake local AI CLIs when something breaks, watch a 14-day pulse in Overview, read calm report cards, and follow up side by side in a native Rust desktop app.",
     heroCta: "View on GitHub",
     appInbox: "Inbox",
     appOverview: "Overview",
-    appWatchroom: "Watchroom",
     appSettings: "Settings",
     appChainTree: "Chained tree",
-    demoHint: "Try Overview and Inbox on the left, enable the optional pixel Watchroom in Settings, or click a Bot node to explore chaining, follow-ups, and run diffs.",
+    demoHint: "Try Overview and Inbox on the left, or click a Bot node to explore chaining, follow-ups, and run diffs.",
     flowTitle: "Connect checks, overview, follow-ups, and historical diffs",
     flowSub: "Switch between these three workflows to see how single scripts grow into a native local crew.",
     flowTabChain: "Chained Bot orchestration",
@@ -242,7 +237,6 @@ const UI_TEXT = {
     filterAlert: "Issues",
     filterStarred: "Starred",
     simulateEscalation: "Replay chain",
-    watchroomHint: "Click any animal to inspect its Bot. Dashed gold paths show the live Disk Watch -> Incident Analyst -> Ops Digest chain.",
     followupPlaceholder: "Ask about this result…",
     compareTitle: "Compare runs",
     analyzeDiffBtn: "Analyze diff with AI",
@@ -252,10 +246,10 @@ const UI_TEXT = {
     metricCurrent: "Current",
     metricDelta: "Delta",
     screensTitle: "Screens",
-    screensSub: "Overview, report cards, the optional pixel Watchroom, and run diffs—all rendered natively with GPUI.",
+    screensSub: "Overview, report cards, brief & follow-ups, and run diffs—all rendered natively with GPUI.",
     shotOverview: "Overview: run trend, status mix, and Bot pulse",
     shotInbox: "Inbox: report cards with status badges, tags, and a two-line summary",
-    shotWatchroom: "Pixel Watchroom: now a Settings switch, off by default",
+    shotBrief: "Brief & follow-up: clean report view with a local CLI prompt below",
     shotCompare: "Run comparison: Unified / Split diff and metric trends",
     ovTitle: "Run pulse",
     ovSub: "14-day trends, status mix, and Bot health",
@@ -270,8 +264,6 @@ const UI_TEXT = {
     ovSuccessRate: "Success rate",
     ovAttention: "Needs attention",
     ovActiveBots: "Active Bots",
-    studioOnToast: "Watchroom enabled — open it from the sidebar.",
-    studioOffToast: "Watchroom disabled and caches released.",
   },
 };
 
@@ -375,15 +367,15 @@ const FLOW_SCENARIOS = {
         tone: "emerald",
       },
       {
-        title: "2. 原生 Rust (GPUI) 与可选值班室",
-        desc: "不依赖 WebView / Electron；关闭值班室时 1800×1040 实测稳态约 87MB、待机 CPU 接近 0。像素值班室改为设置开关，默认关闭、按需开启。",
-        code: "idle (watchroom off): ~87 MB\ntrend charts: static GPUI\nwatchroom: Settings switch, off by default",
+        title: "2. 纯原生 Rust (GPUI)，无待机动画",
+        desc: "不依赖 WebView / Electron，也没有后台动画循环；收件箱与数据概览采用缓存化静态绘制，SQLite WAL 复用连接并内置 FTS5 trigram 检索。7 Bot 1800×1040 实测稳态约 87 MB、待机 CPU 接近 0。",
+        code: "idle: ~87 MB · ~0% CPU\nterminal: cached row shaping\nsqlite: WAL + FTS5 trigram",
         tone: "emerald",
       },
       {
         title: "3. 对比、拖放与全键盘导航",
-        desc: "同 Bot 任意两次运行并排或行内比对输出差异，自动绘制历史指标趋势线；拖入文件或脚本即可继续追问或新建 Bot；快捷键 ⌘K、⌘1/2/3/4、⌥↑/⌥↓ 与 j/k。",
-        code: "diff: Unified / Split + metric trends\ndrop: file -> PTY / new script Bot\nkeys: ⌘K · ⌘1/2/3/4 · ⌥↑↓ · j/k",
+        desc: "同 Bot 任意两次运行并排或行内比对输出差异，自动绘制历史指标趋势线；拖入文件或脚本即可继续追问或新建 Bot；快捷键 ⌘K、⌘2/3/4、⌥↑/⌥↓ 与 j/k。",
+        code: "diff: Unified / Split + metric trends\ndrop: file -> PTY / new script Bot\nkeys: ⌘K · ⌘2/3/4 · ⌥↑↓ · j/k",
         tone: "emerald",
       },
     ],
@@ -395,15 +387,15 @@ const FLOW_SCENARIOS = {
         tone: "emerald",
       },
       {
-        title: "2. Native Rust (GPUI) with an optional Watchroom",
-        desc: "No WebView or Electron process tree. With Watchroom off, a 7-Bot workspace measured about 87 MB steady at 1800×1040 and ~0% idle CPU. The pixel Watchroom is now a Settings switch, off by default.",
-        code: "idle (watchroom off): ~87 MB\ntrend charts: static GPUI\nwatchroom: Settings switch, off by default",
+        title: "2. Native Rust (GPUI), zero idle animation",
+        desc: "No WebView or Electron process tree, and no background animation loop. Inbox and Overview use cached static primitives, paired with reused SQLite WAL connections and FTS5 trigram search. Measured at ~87 MB steady and ~0% idle CPU in a 7-Bot 1800×1040 workspace.",
+        code: "idle: ~87 MB · ~0% CPU\nterminal: cached row shaping\nsqlite: WAL + FTS5 trigram",
         tone: "emerald",
       },
       {
         title: "3. Diffs, drag-and-drop, and keyboard-first flow",
-        desc: "Compare any two runs inline or side by side with historical metric trends; drop files or scripts to follow up or create a Bot; move fast with ⌘K, ⌘1/2/3/4, ⌥↑/⌥↓, and j/k.",
-        code: "diff: Unified / Split + metric trends\ndrop: file -> PTY / new script Bot\nkeys: ⌘K · ⌘1/2/3/4 · ⌥↑↓ · j/k",
+        desc: "Compare any two runs inline or side by side with historical metric trends; drop files or scripts to follow up or create a Bot; move fast with ⌘K, ⌘2/3/4, ⌥↑/⌥↓, and j/k.",
+        code: "diff: Unified / Split + metric trends\ndrop: file -> PTY / new script Bot\nkeys: ⌘K · ⌘2/3/4 · ⌥↑↓ · j/k",
         tone: "emerald",
       },
     ],
@@ -761,8 +753,7 @@ FARO_METRIC disk_pct=89`,
 const state = {
   lang: "zh",
   appTheme: "dark",
-  view: "overview", // bot | inbox | overview | watchroom
-  studioEnabled: false,
+  view: "overview", // bot | inbox | overview
   selectedBotId: "incident-analyst",
   selectedRunIndex: 0,
   inboxFilter: "all",
@@ -770,7 +761,6 @@ const state = {
   installTab: "desktop",
   isRunningChain: false,
   chainPhase: "idle", // idle | step1 | relay1 | step2 | relay2 | step3 | done
-  relayActive: true,
   dockLayout: "", // "" | "split" | "focus" | "fold"
   dockQuestion: "",
   dockModel: "Claude Code / Sonnet",
@@ -866,11 +856,6 @@ function renderRail() {
   document.getElementById("rail-unread-count").textContent = String(unread);
   document.getElementById("nav-inbox").classList.toggle("is-active", state.view === "inbox");
   document.getElementById("nav-overview")?.classList.toggle("is-active", state.view === "overview");
-  const watchroomBtn = document.getElementById("nav-watchroom");
-  if (watchroomBtn) {
-    watchroomBtn.hidden = !state.studioEnabled;
-    watchroomBtn.classList.toggle("is-active", state.view === "watchroom");
-  }
 
   const roots = state.bots.filter((b) => !b.upstreamId);
   const listEl = document.getElementById("rail-bot-list");
@@ -911,29 +896,6 @@ function renderToolbar() {
         <span class="toolbar-sub">${state.lang === "zh" ? "⌘4 · 近 14 天运行脉搏" : "⌘4 · 14-day run pulse"}</span>
       </div>
       <div class="toolbar-actions"></div>`;
-    return;
-  }
-
-  if (state.view === "watchroom") {
-    bar.innerHTML = `
-      <div class="toolbar-left">
-        <h2 class="toolbar-title">${tr("appWatchroom")}</h2>
-        <span class="toolbar-sub num">${state.lang === "zh" ? "6 在岗" : "6 on duty"}</span>
-      </div>
-      <div class="toolbar-actions">
-        <button type="button" class="app-btn app-btn-primary" id="btn-sim-relay">${tr("simulateEscalation")}</button>
-      </div>`;
-    document.getElementById("btn-sim-relay")?.addEventListener("click", () => {
-      state.relayActive = !state.relayActive;
-      renderApp();
-      if (state.relayActive) {
-        showToast(
-          state.lang === "zh"
-            ? "已回放 3 级链式协同：磁盘巡检 -> 故障分析 -> 值班汇总"
-            : "Replayed 3-Bot chain: Disk Watch -> Incident Analyst -> Ops Digest",
-        );
-      }
-    });
     return;
   }
 
@@ -1450,9 +1412,7 @@ function renderOverviewBody() {
       "muted",
       tr("ovActiveBots"),
       `${state.bots.length}/${state.bots.length}`,
-      isZh
-        ? `值班室${state.studioEnabled ? "已开启" : "默认关闭"}`
-        : `Watchroom ${state.studioEnabled ? "on" : "off by default"}`,
+      isZh ? "运行中 0 · 定时计划" : "0 running · scheduled",
     ],
   ]
     .map(
@@ -1510,57 +1470,6 @@ function renderOverviewBody() {
       state.selectedBotId = btn.dataset.overviewBot;
       state.selectedRunIndex = 0;
       state.dockLayout = "";
-      renderApp();
-    });
-  });
-}
-
-function renderWatchroomBody() {
-  if (!state.studioEnabled) {
-    state.view = "overview";
-    return renderOverviewBody();
-  }
-  const imgSrc = state.appTheme === "light" ? "assets/office-light.webp" : "assets/office-dark.webp";
-  const actorsHtml = state.bots
-    .map((bot) => {
-      const latest = bot.runs[0];
-      const cls = latest.status === "alert" ? "is-alert" : state.relayActive && ["incident-analyst", "ops-digest"].includes(bot.id) ? "is-running" : "";
-      return `
-        <button
-          type="button"
-          class="desk-actor ${cls}"
-          style="left: ${bot.seat.x}%; top: ${bot.seat.y}%"
-          data-watch-bot="${bot.id}"
-        >
-          <span class="desk-avatar">${renderAvatarSvg(bot.avatar)}</span>
-          <span class="desk-label">${escapeHtml(bot.name[state.lang])}</span>
-        </button>`;
-    })
-    .join("");
-
-  const body = document.getElementById("app-body");
-  body.innerHTML = `
-    <div class="watchroom-wrap">
-      <div class="watchroom-stage">
-        <img class="watchroom-bg" src="${imgSrc}" alt="Faro Watchroom pixel office" />
-        ${
-          state.relayActive
-            ? `<svg class="watchroom-relay-svg" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
-                <path class="relay-arc" d="M 40 56 Q 50 47 60 56" vector-effect="non-scaling-stroke" />
-                <path class="relay-arc" d="M 60 56 Q 68.5 47 77 56" vector-effect="non-scaling-stroke" />
-              </svg>`
-            : ""
-        }
-        ${actorsHtml}
-      </div>
-      <span class="watchroom-caption">${tr("watchroomHint")}</span>
-    </div>`;
-
-  body.querySelectorAll("[data-watch-bot]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      state.view = "bot";
-      state.selectedBotId = btn.dataset.watchBot;
-      state.selectedRunIndex = 0;
       renderApp();
     });
   });
@@ -1834,7 +1743,6 @@ function simulateRunNow() {
   setTimeout(() => {
     state.isRunningChain = false;
     state.chainPhase = "done";
-    state.relayActive = true;
     showToast(state.lang === "zh" ? "✓ 3 级链式协同完成，结果已推送飞书" : "✓ 3-Bot chain completed and delivered to Feishu");
     renderApp();
   }, 2800);
@@ -1907,13 +1815,6 @@ function openSettingsOverlay() {
         </div>
         <div class="pref-row">
           <div>
-            <div>${state.lang === "zh" ? "值班室动画" : "Watchroom animation"}</div>
-            <div class="toolbar-sub">${state.lang === "zh" ? "开启后显示像素办公室并持续播放动画（会额外占用一些 CPU 与显存）；关闭后隐藏入口并释放相关资源。立即生效。" : "Shows the pixel office and plays continuous animation (extra CPU and GPU memory). Hidden and released when off. Applies immediately."}</div>
-          </div>
-          <button type="button" class="demo-switch ${state.studioEnabled ? "is-on" : ""}" id="btn-settings-watchroom" role="switch" aria-checked="${state.studioEnabled}" aria-label="Watchroom animation"><span></span></button>
-        </div>
-        <div class="pref-row">
-          <div>
             <div>${state.lang === "zh" ? "定时计划" : "Schedules"}</div>
             <div class="toolbar-sub">${state.lang === "zh" ? "管理各 Bot 的定时计划与运行时间" : "Manage Bot schedules and run times"}</div>
           </div>
@@ -1933,13 +1834,6 @@ function openSettingsOverlay() {
   document.getElementById("btn-settings-lang")?.addEventListener("click", () => {
     state.lang = state.lang === "zh" ? "en" : "zh";
     renderAll();
-    openSettingsOverlay();
-  });
-  document.getElementById("btn-settings-watchroom")?.addEventListener("click", () => {
-    state.studioEnabled = !state.studioEnabled;
-    if (!state.studioEnabled && state.view === "watchroom") state.view = "overview";
-    renderApp();
-    showToast(tr(state.studioEnabled ? "studioOnToast" : "studioOffToast"));
     openSettingsOverlay();
   });
   document.getElementById("btn-settings-plans")?.addEventListener("click", () => {
@@ -2015,10 +1909,8 @@ function renderApp() {
   document.getElementById("faro-app-window").dataset.appTheme = state.appTheme;
   renderRail();
   renderToolbar();
-  if (state.view === "watchroom" && !state.studioEnabled) state.view = "overview";
   if (state.view === "inbox") renderInboxBody();
   else if (state.view === "overview") renderOverviewBody();
-  else if (state.view === "watchroom") renderWatchroomBody();
   else renderBotBody();
   renderFollowupWorkspace();
 }
@@ -2083,13 +1975,6 @@ function initEvents() {
 
   document.getElementById("nav-overview")?.addEventListener("click", () => {
     state.view = "overview";
-    state.dockLayout = "";
-    renderApp();
-  });
-
-  document.getElementById("nav-watchroom")?.addEventListener("click", () => {
-    if (!state.studioEnabled) return;
-    state.view = "watchroom";
     state.dockLayout = "";
     renderApp();
   });

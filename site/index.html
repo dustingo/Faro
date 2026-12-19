@@ -6,7 +6,7 @@
     <title>Faro · 让本地脚本和 AI 组队值守</title>
     <meta
       name="description"
-      content="Faro 是面向 macOS 的纯原生 Rust (GPUI) 本地 Bot 协同工作台：定时执行脚本与本机 AI CLI、多 Bot 联动编排、数据概览、精致收件箱、可选像素值班室、左右分屏追问与历史趋势对比。"
+      content="Faro 是面向 macOS 的纯原生 Rust (GPUI) 本地 Bot 协同工作台：定时执行脚本与本机 AI CLI、多 Bot 联动编排、数据概览、精致收件箱、左右分屏追问与历史趋势对比。"
     />
     <link rel="icon" type="image/svg+xml" href="assets/app-icon.svg" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -53,7 +53,7 @@
         <div class="hero-copy">
           <h1 data-i18n="heroTitle">让本地脚本和 AI 组队值守</h1>
           <p class="hero-sub" data-i18n="heroSub">
-            平时跑轻量脚本巡检，发现异常再自动拉起 AI 排查；数据概览看清 14 天运行脉搏，收件箱报告清晰易读，可选像素值班室按需开启，纯原生 Rust 桌面端静默值守。
+            平时跑轻量脚本巡检，发现异常再自动拉起 AI 排查；数据概览看清 14 天运行脉搏，收件箱报告清晰易读，纯原生 Rust 桌面端静默值守。
           </p>
           <div class="hero-cta-row">
             <a
@@ -126,16 +126,6 @@
                     <span data-i18n="appOverview">数据概览</span>
                   </span>
                 </button>
-                <button type="button" class="rail-nav-btn" id="nav-watchroom" hidden>
-                  <span class="rail-nav-left">
-                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                      <circle cx="12" cy="12" r="9" />
-                      <path d="M12 12 17.5 6.5" />
-                      <circle cx="12" cy="12" r="4.2" />
-                    </svg>
-                    <span data-i18n="appWatchroom">值班室</span>
-                  </span>
-                </button>
               </div>
 
               <div class="rail-section-head">
@@ -171,7 +161,7 @@
             <div class="app-toast" id="app-toast" role="status" aria-live="polite" hidden></div>
           </div>
           <p class="demo-caption" data-i18n="demoHint">
-            试试点选左侧「数据概览」与「收件箱」，在设置里开启可选的像素值班室，或点击 Bot 节点体验联动、追问与历史对比。
+            试试点选左侧「数据概览」与「收件箱」，或点击 Bot 节点体验联动、追问与历史对比。
           </p>
         </section>
       </section>
@@ -203,7 +193,7 @@
         <div class="section-head">
           <h2 data-i18n="screensTitle">界面一览</h2>
           <p class="section-sub" data-i18n="screensSub">
-            新版数据概览、报告卡片、可选像素值班室与差异对比——全部由原生 GPUI 绘制。
+            数据概览、报告卡片、运行简报与追问以及差异对比——全部由原生 GPUI 绘制。
           </p>
         </div>
         <div class="shot-grid">
@@ -216,8 +206,8 @@
             <figcaption data-i18n="shotInbox">收件箱：状态徽章、标签与两行摘要的报告卡</figcaption>
           </figure>
           <figure class="shot-card">
-            <img src="assets/screenshot-watchroom.png" alt="Faro Watchroom pixel office" loading="lazy" />
-            <figcaption data-i18n="shotWatchroom">像素值班室：改为设置开关，默认关闭、按需开启</figcaption>
+            <img src="assets/screenshot-brief.png" alt="Faro brief report and follow-up composer" loading="lazy" />
+            <figcaption data-i18n="shotBrief">运行简报与追问：清爽排版报告，底部直连本机 CLI</figcaption>
           </figure>
           <figure class="shot-card">
             <img src="assets/screenshot-compare.png" alt="Faro run diff comparison" loading="lazy" />
