@@ -85,8 +85,11 @@ while [ $# -gt 0 ]; do
 done
 
 USE_DISKUTIL_IMAGE=0
-if command -v diskutil >/dev/null 2>&1 && diskutil image create from --help >/dev/null 2>&1; then
-  USE_DISKUTIL_IMAGE=1
+if command -v diskutil >/dev/null 2>&1; then
+  DISKUTIL_HELP="$(diskutil image create from --help 2>/dev/null || true)"
+  if printf '%s' "$DISKUTIL_HELP" | grep -q -- '--volumeName'; then
+    USE_DISKUTIL_IMAGE=1
+  fi
 fi
 
 for cmd in /usr/libexec/PlistBuddy ditto lipo shasum; do

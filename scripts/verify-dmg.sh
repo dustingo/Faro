@@ -4,8 +4,13 @@ if [ "$#" -ne 2 ]; then echo "Usage: bash scripts/verify-dmg.sh /path/Faro.app /
 app="$1"
 dmg="$2"
 USE_DISKUTIL_IMAGE=0
-if command -v diskutil >/dev/null 2>&1 && diskutil image attach --help >/dev/null 2>&1; then
-  USE_DISKUTIL_IMAGE=1
+if command -v diskutil >/dev/null 2>&1; then
+  DISKUTIL_ATTACH_HELP="$(diskutil image attach --help 2>/dev/null || true)"
+  if printf '%s' "$DISKUTIL_ATTACH_HELP" | grep -q -- '--readOnly' \
+    && printf '%s' "$DISKUTIL_ATTACH_HELP" | grep -q -- '--nobrowse' \
+    && printf '%s' "$DISKUTIL_ATTACH_HELP" | grep -q -- '--mountPoint'; then
+    USE_DISKUTIL_IMAGE=1
+  fi
 fi
 
 mountpoint="$(mktemp -d "${TMPDIR:-/tmp}/faro-verify.XXXXXX")"
