@@ -116,6 +116,7 @@ impl Execution {
     /// Resolves runtime environment variables in memory right before process spawn:
     /// - `${HOST_VAR}` reads from the host environment without storing secrets in SQLite.
     /// - `op://vault/item/field` resolves dynamically via the local 1Password CLI.
+    ///
     /// Never writes `.env` files to disk; resolved secret values are tracked for output redaction.
     pub async fn resolve_environment(&self) -> Result<ResolvedEnvironment> {
         self.resolve_environment_with(&BTreeMap::new()).await

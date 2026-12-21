@@ -10,6 +10,7 @@ mod comparison;
 mod i18n;
 #[allow(dead_code)]
 mod icons;
+mod launch_agent;
 #[allow(dead_code)]
 mod markdown;
 #[allow(dead_code)]

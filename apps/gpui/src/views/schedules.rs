@@ -448,8 +448,14 @@ pub fn render_schedule_modal(
         },
         cx,
     );
+    let tz_label = faro_core::config::local_tz_label();
+    let repeat_label = if lang == UiLanguage::En {
+        format!("Repeat · {tz_label}")
+    } else {
+        format!("重复方式 · 本地时间 ({tz_label})")
+    };
     body = body.child(ui::field_wrap(
-        t_en(lang, "重复方式 · 北京时间", "Repeat · UTC+8"),
+        repeat_label,
         &pal,
         kind_select,
     ));
@@ -583,8 +589,13 @@ pub fn render_schedule_modal(
             window,
             cx,
         );
+        let time_label = if lang == UiLanguage::En {
+            format!("Time (Local, {tz_label})")
+        } else {
+            format!("时间（本地时间 {tz_label}）")
+        };
         body = body.child(ui::field_wrap(
-            t_en(lang, "时间（北京时间 UTC+8）", "Time (China Standard Time, UTC+8)"),
+            time_label,
             &pal,
             time_input,
         ));

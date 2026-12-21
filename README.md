@@ -6,7 +6,7 @@
 
 Run lightweight scripts on a schedule, wake local AI CLIs when something breaks, follow up side by side, and watch your run pulse in a native Rust desktop app.
 
-[Interactive Demo](https://dustingo.github.io/Faro/) · [简体中文](README.zh-CN.md) · [Product Design](docs/product-direction.md)
+[Download macOS Beta](https://github.com/dustingo/Faro/releases) · [Interactive Demo](https://dustingo.github.io/Faro/) · [简体中文](README.zh-CN.md) · [Product Design](docs/product-direction.md)
 
 <br/>
 
@@ -52,12 +52,15 @@ Common tools you can pair right away include **Claude Code**, **Codex**, **Gemin
 
 Each Bot chooses its own runner or model independently. Keep checks on local shell scripts, route root-cause investigation to Claude Code, summarize daily digests with Codex, or set shared proxy and environment profiles once in Settings. During a follow-up, you can swap to any other local CLI or model at any moment.
 
+> [!NOTE]
+> Scheduled and headless AI runs invoke local CLIs with their native unattended-execution flags (for example `--dangerously-skip-permissions` or `--approval-mode yolo`) so background jobs do not block on interactive prompts. Only schedule prompts and working directories you trust.
+
 ---
 
 ## Quiet by default, private by design
 
-- **Stays on your machine, zero telemetry**: No cloud relay and no analytics tracking. Every run report, setting, and follow-up session stays strictly on your own device.
-- **Always watching in the background**: Runs on your schedule. Closing the main window leaves Faro active in the macOS menu bar, or run `faro daemon` on a headless host.
+- **Stays on your machine, zero telemetry**: No cloud relay and no analytics tracking. Every run report, setting, and follow-up session stays strictly on your own device (update checks in Settings run only when clicked).
+- **Always watching in the background**: Runs in your system's local timezone on your schedule. Closing the main window leaves Faro active in the macOS menu bar, toggle **Launch at login** in Settings to start automatically, or run `faro daemon` on a headless host.
 - **Structured cards and quiet-by-default routing**: Send native interactive cards to Feishu, DingTalk ActionCards, and Tuitui, colored Markdown to WeCom, structured payloads to generic webhooks, and local Markdown logs. Each Bot can run in alert-only mode (severity threshold + content-fingerprint deduplication) or every-run daily digest mode (delivering healthy checks and AI reports, with optional daily deduplication and unchanged-delta silencing).
 - **Secrets stay out of plain files**: Credentials are injected into memory only when a Bot starts and redacted automatically from logs and exports.
 
@@ -67,9 +70,15 @@ For deeper scheduling, storage, and security design notes, see the [Architecture
 
 ## Quick start
 
-The desktop app is built natively in Rust (GPUI) and targets Apple Silicon Macs. Building from source requires Xcode Command Line Tools and Rust 1.85+.
+The desktop app is built natively in Rust (GPUI) and targets Apple Silicon Macs.
 
-### Desktop app
+### Download Beta DMG (Apple Silicon macOS)
+
+Grab the latest `.dmg` and `.dmg.sha256` from [GitHub Releases](https://github.com/dustingo/Faro/releases), verify the checksum (`shasum -a 256 -c *.dmg.sha256`), and drag **Faro.app** into **Applications**.
+
+### Build desktop app from source
+
+Requires Xcode Command Line Tools and Rust 1.85+:
 
 ```bash
 cargo run --locked -p faro_gpui

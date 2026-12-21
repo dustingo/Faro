@@ -6,7 +6,7 @@
 
 平时跑轻量脚本巡检，发现异常再自动拉起 AI 排查；数据概览看清最近 14 天运行脉搏，收件箱报告清晰易读，纯原生 Rust 桌面端静默值守。
 
-[在线互动演示](https://dustingo.github.io/Faro/) · [English](README.md) · [设计文档](docs/product-direction.md)
+[下载 macOS Beta](https://github.com/dustingo/Faro/releases) · [在线互动演示](https://dustingo.github.io/Faro/) · [English](README.md) · [设计文档](docs/product-direction.md)
 
 <br/>
 
@@ -52,12 +52,15 @@ Faro 不需要你再申请一套中转 API Key。它直接调用你终端里已�
 
 每个 Bot 可以独立指定自己的执行方式或模型。比如上游巡检跑本地脚本，根因排查交给 Claude Code，日报汇总交给 Codex；需要统一代理或环境变量时，在全局设置里配一次就能一起用。对着历史报告追问时，也可以随时换另一个本地 CLI 继续聊。
 
+> [!NOTE]
+> 后台定时或无头 AI 任务会传入本机 CLI 的原生自动执行参数（如 `--dangerously-skip-permissions`、`--approval-mode yolo`），以免任务卡在交互审批提示上。请仅对可信的提示词和工作目录开启自动调度。
+
 ---
 
 ## 安静值守，隐私完全留在本地
 
-- **数据不出本机，零遥测**：没有云端中转，不收集使用数据。所有巡检结果、任务配置和对话历史都只保存在你自己的设备里。
-- **静默值守，只在真有事时打扰**：按计划在后台运行，关掉主窗口后也会留在菜单栏继续值班，服务器或无桌面环境可以直接常驻运行 `faro daemon`。
+- **数据不出本机，零遥测**：没有云端中转，不收集使用数据。所有巡检结果、任务配置和对话历史都只保存在你自己的设备里（设置页的「检查更新」也仅在你手动点击时触发）。
+- **静默值守，只在真有事时打扰**：按本机系统时区在后台定时运行，关掉主窗口后留在菜单栏继续值班，支持在设置中开启「登录 macOS 时自动启动」，服务器或无桌面环境可直接常驻运行 `faro daemon`。
 - **卡片与排版消息，按需静默不刷屏**：支持飞书交互卡片、钉钉 ActionCard、推推交互卡片、企业微信彩色 Markdown、通用 Webhook 与本地报告；每个 Bot 可选「仅异常告警」（按级别门槛 + 指纹去重）或「每次运行投递（日报/巡检模式）」，正常巡检结果与 AI 分析报告也能完整送达，并支持按日去重与 Agent 无变化静默。
 - **密钥不留明文**：运行时才把需要的凭证注入临时环境，日志与导出记录自动打码，不把敏感信息明文写回配置里。
 
@@ -67,9 +70,15 @@ Faro 不需要你再申请一套中转 API Key。它直接调用你终端里已�
 
 ## 快速开始
 
-桌面端基于 Rust（GPUI）原生构建，专为 Apple Silicon Mac 打造，从源码运行需要 Xcode 命令行工具与 Rust 1.85+。
+桌面端基于 Rust（GPUI）原生构建，专为 Apple Silicon Mac 打造。
 
-### 启动桌面端
+### 下载 macOS Beta 安装包（Apple Silicon）
+
+前往 [GitHub Releases](https://github.com/dustingo/Faro/releases) 下载最新的 `.dmg` 与 `.dmg.sha256`，校验后（`shasum -a 256 -c *.dmg.sha256`）将 **Faro.app** 拖入「应用程序」即可使用。
+
+### 从源码启动桌面端
+
+从源码构建需要 Xcode 命令行工具与 Rust 1.85+：
 
 ```bash
 cargo run --locked -p faro_gpui

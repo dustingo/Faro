@@ -119,6 +119,7 @@ const UI_TEXT = {
     navScreens: "界面一览",
     heroTitle: "让本地脚本和 AI 组队值守",
     heroSub: "平时跑轻量脚本巡检，发现异常再自动拉起 AI 排查；数据概览看清 14 天运行脉搏，收件箱报告清晰易读，纯原生 Rust 桌面端静默值守。",
+    heroDownload: "下载 macOS Beta (Apple Silicon)",
     heroCta: "前往 GitHub",
     appInbox: "收件箱",
     appOverview: "数据概览",
@@ -142,8 +143,9 @@ const UI_TEXT = {
     archRightTitle: "数据不出本机，零遥测",
     archRightBody: "没有云端中转，不收集任何遥测。所有运行记录、配置和历史会话都安安静静留在你自己的设备里。",
     archRightBody2: "用到的密钥只在运行前注入内存，日志和导出内容自动打码，不把明文留在磁盘上。",
-    installTitle: "几条命令即可运行",
-    installSub: "桌面端基于 Rust（GPUI）原生构建，面向 Apple Silicon Mac，从源码启动只需 Xcode 命令行工具与 Rust 1.85+。",
+    installTitle: "下载 Beta 或几条命令从源码运行",
+    installSub: "桌面端基于 Rust（GPUI）原生构建，面向 Apple Silicon Mac。可直接从 GitHub Releases 下载 DMG，或使用 Xcode 命令行工具与 Rust 1.85+ 从源码启动。",
+    installTabDmg: "下载 macOS DMG",
     installTabDesktop: "桌面端源码启动",
     installTabCli: "命令行与守护进程",
     copyBtn: "复制命令",
@@ -196,6 +198,7 @@ const UI_TEXT = {
     navScreens: "Screens",
     heroTitle: "Your local crew of Bots, always on watch.",
     heroSub: "Run lightweight scripts on a schedule, wake local AI CLIs when something breaks, watch a 14-day pulse in Overview, read calm report cards, and follow up side by side in a native Rust desktop app.",
+    heroDownload: "Download macOS Beta (Apple Silicon)",
     heroCta: "View on GitHub",
     appInbox: "Inbox",
     appOverview: "Overview",
@@ -219,9 +222,10 @@ const UI_TEXT = {
     archRightTitle: "Stays on your machine, zero telemetry",
     archRightBody: "No cloud relay and no telemetry. Every run report, config, and session stays strictly on your own device.",
     archRightBody2: "Secrets are injected only when a Bot starts and redacted automatically from logs and exports.",
-    installTitle: "Run from source in one command",
-    installSub: "Desktop app is built natively in Rust (GPUI) for Apple Silicon Macs. Building from source requires Xcode Command Line Tools and Rust 1.85+.",
-    installTabDesktop: "Desktop app",
+    installTitle: "Download Beta DMG or build from source",
+    installSub: "Desktop app is built natively in Rust (GPUI) for Apple Silicon Macs. Grab the DMG from GitHub Releases, or build from source with Xcode Command Line Tools and Rust 1.85+.",
+    installTabDmg: "macOS DMG",
+    installTabDesktop: "Build from source",
     installTabCli: "CLI & daemon",
     copyBtn: "Copy",
     copiedBtn: "Copied",
@@ -403,6 +407,10 @@ const FLOW_SCENARIOS = {
 };
 
 const INSTALL_SNIPPETS = {
+  dmg: {
+    label: "macOS Apple Silicon · GitHub Releases (v0.3.0-beta.1)",
+    code: `# 1. Download Faro-0.3.0-beta.1-arm64.dmg & .sha256 from:\n#    https://github.com/dustingo/Faro/releases\n# 2. Verify SHA-256 checksum:\nshasum -a 256 -c Faro-0.3.0-beta.1-arm64.dmg.sha256\n# 3. Open the DMG and drag Faro.app to /Applications`,
+  },
   desktop: {
     label: "macOS Apple Silicon · faro_gpui",
     code: `cargo run --locked -p faro_gpui`,
@@ -758,7 +766,7 @@ const state = {
   selectedRunIndex: 0,
   inboxFilter: "all",
   flowScenario: "chain",
-  installTab: "desktop",
+  installTab: "dmg",
   isRunningChain: false,
   chainPhase: "idle", // idle | step1 | relay1 | step2 | relay2 | step3 | done
   dockLayout: "", // "" | "split" | "focus" | "fold"

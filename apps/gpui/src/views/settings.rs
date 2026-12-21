@@ -20,6 +20,16 @@ fn random_runtime_id() -> String {
     format!("runtime_{:08x}", (nanos ^ (nanos >> 16)) as u32)
 }
 
+pub(crate) fn normalize_settings_section(raw: &str) -> &'static str {
+    match raw {
+        "runtime" => "runtime",
+        "network" => "network",
+        "delivery" => "delivery",
+        "data" => "data",
+        _ => "general",
+    }
+}
+
 impl AppState {
     pub fn collect_settings_from_inputs(&self, cx: &gpui::App) -> Result<AppSettings, String> {
         let base = self
@@ -148,12 +158,13 @@ impl AppState {
         let max_h = 860.0_f32.min(vh - 32.0);
 
         // ---- sidebar ----
+        let active_section = normalize_settings_section(&self.settings_section);
         let sections = [
             ("general", "sliders", t(lang, "通用")),
             ("runtime", "plug", t_en(lang, "Agent CLI 与环境", "Agent CLI & environments")),
             ("network", "globe", t_en(lang, "网络与安全", "Network & security")),
             ("delivery", "bell", t_en(lang, "通知与投递", "Notifications & delivery")),
-            ("data", "history", t_en(lang, "数据与历史", "Data & history")),
+            ("data", "history", t_en(lang, "运行与历史", "Execution & history")),
         ];
         let mut sidebar = div()
             .flex()
@@ -171,7 +182,7 @@ impl AppState {
                     .child(t_en(lang, "设置", "Settings")),
             );
         for (key, icon_name, label) in sections {
-            let active = self.settings_section == key;
+            let active = active_section == key;
             sidebar = sidebar.child(
                 div()
                     .id(SharedString::from(format!("settings-nav-{key}")))
@@ -190,11 +201,63 @@ impl AppState {
                     .child(icons::icon(icon_name, 14., if active { pal.ink } else { pal.ink_secondary }))
                     .child(label)
                     .on_click(cx.listener(move |this, _ev, _window, cx| {
+                        if this.settings_dirty {
+                            if let Ok(collected) = this.collect_settings_from_inputs(cx) {
+                                this.settings_draft = Some(collected);
+                            }
+                        }
+                        this.dropdown = None;
                         this.settings_section = key.to_string();
+                        if key == "runtime" {
+                            this.ensure_agent_clis_loaded();
+                        }
                         cx.notify();
                     })),
             );
         }
+
+        let (section_title, section_subtitle) = match active_section {
+            "runtime" => (
+                t_en(lang, "Agent CLI 与共享环境", "Agent CLI & shared environments"),
+                t_en(
+                    lang,
+                    "探测本机 CLI 并配置共享代理或环境变量，各 Bot 可单独覆盖。",
+                    "Detect local CLIs and configure shared proxy or environment profiles.",
+                ),
+            ),
+            "network" => (
+                t_en(lang, "网络与安全", "Network & security"),
+                t_en(
+                    lang,
+                    "配置全局出口代理、请求超时与内网访问策略。",
+                    "Configure egress proxy, HTTP timeout, and private-network access.",
+                ),
+            ),
+            "delivery" => (
+                t_en(lang, "通知与投递", "Notifications & delivery"),
+                t_en(
+                    lang,
+                    "管理此设备的桌面系统通知与飞书、钉钉、企业微信、推推和 Webhook 投递目标。",
+                    "Manage desktop notifications and reusable Feishu, DingTalk, WeCom, Tuitui, and Webhook targets.",
+                ),
+            ),
+            "data" => (
+                t_en(lang, "运行与历史", "Execution & history"),
+                t_en(
+                    lang,
+                    "管理历史记录保留策略、电源防休眠与唤醒后漏跑补执行窗口。",
+                    "Manage run history retention, sleep prevention, and wake catch-up window.",
+                ),
+            ),
+            _ => (
+                t(lang, "通用"),
+                t_en(
+                    lang,
+                    "管理界面语言、定时计划入口、本地存储、开机自启与版本更新。",
+                    "Manage language, schedules, local storage, launch at login, and updates.",
+                ),
+            ),
+        };
 
         // ---- main column ----
         let main = div()
@@ -221,16 +284,9 @@ impl AppState {
                                     .text_size(px(19.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(pal.ink)
-                                    .child(t_en(lang, "全局设置", "Global settings")),
+                                    .child(section_title),
                             )
-                            .child(ui::hint_text(
-                                t_en(
-                                    lang,
-                                    "集中管理运行环境、网络和投递",
-                                    "Manage runtime environments, networking, and delivery",
-                                ),
-                                &pal,
-                            )),
+                            .child(ui::hint_text(section_subtitle, &pal)),
                     )
                     .child(
                         ui::icon_button("close-settings", "x", 16., &pal, Some(pal.ink_secondary))
@@ -246,41 +302,16 @@ impl AppState {
                     ),
             );
 
-        let mut scroll_content = div()
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .text_size(px(13.))
-                    .text_color(pal.ink_muted)
-                    .mb(px(16.))
-                    .child(t_en(
-                        lang,
-                        "在这里管理桌面提醒、网络与历史记录。模型和运行环境在各 Bot 中设置。",
-                        "Manage desktop alerts, networking, history retention, and delivery channels. Models and execution environments are configured per Bot.",
-                    )),
-            );
+        let mut scroll_content = div().flex().flex_col();
 
+        match active_section {
+            "runtime" => {
         // ===== runtime group =====
         let mut runtime_group = div()
             .flex()
             .flex_col()
             .gap(px(10.))
-            .pb(px(18.))
-            .mb(px(18.))
-            .border_b_1()
-            .border_color(pal.hairline)
-            .child(
-                div()
-                    .text_size(px(14.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(pal.ink)
-                    .child(t_en(
-                        lang,
-                        "Agent CLI 与共享环境",
-                        "Agent CLI & shared environment",
-                    )),
-            );
+            .pb(px(12.));
         // detected CLIs
         let mut clis_bar = div()
             .flex()
@@ -563,23 +594,14 @@ impl AppState {
             runtime_group = runtime_group.child(card);
         }
         scroll_content = scroll_content.child(runtime_group);
-
+            }
+            "general" => {
         // ===== general group =====
         let general_group = div()
             .flex()
             .flex_col()
             .gap(px(6.))
-            .pb(px(18.))
-            .mb(px(18.))
-            .border_b_1()
-            .border_color(pal.hairline)
-            .child(
-                div()
-                    .text_size(px(14.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(pal.ink)
-                    .child(t(lang, "通用")),
-            )
+            .pb(px(12.))
             .child(
                 div()
                     .flex()
@@ -688,74 +710,198 @@ impl AppState {
                             this.bridge.open_reports_folder();
                         })),
                     ),
-            );
-        scroll_content = scroll_content.child(general_group);
-
-        // ===== data group =====
-        let notice_val = self.prefs.notices.clone();
-        let notice_label = match notice_val.as_str() {
-            "errors" => t_en(lang, "仅失败或部分完成", "Failures and partial runs only"),
-            "all" => t_en(lang, "所有新结果", "All new results"),
-            _ => t_en(lang, "关闭", "Off"),
-        };
-        let lang_notice = lang;
-        let notice_select = self.select_control(
-            "desktop-notice",
-            notice_label,
-            move || {
-                [
-                    ("off", t_en(lang_notice, "关闭", "Off")),
-                    ("errors", t_en(lang_notice, "仅失败或部分完成", "Failures and partial runs only")),
-                    ("all", t_en(lang_notice, "所有新结果", "All new results")),
-                ]
-                .into_iter()
-                .map(|(value, label)| crate::state::DropdownOption {
-                    value: value.to_string(),
-                    label: label.to_string(),
-                    on_select: std::rc::Rc::new(move |this: &mut AppState, cx| {
-                        this.prefs.notices = value.to_string();
-                        this.settings_dirty = true;
+            )
+            .when(crate::launch_agent::is_supported(), |this| {
+                let launch_on = self.launch_at_login;
+                this.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.))
+                        .py(px(7.))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .child(
+                                    div()
+                                        .text_size(px(13.))
+                                        .text_color(pal.ink)
+                                        .child(t_en(lang, "登录 macOS 时自动启动", "Launch at login")),
+                                )
+                                .child(ui::hint_text(
+                                    t_en(
+                                        lang,
+                                        "通过用户级 LaunchAgent 在登录时自动启动 Faro，便于定时任务静默值守。",
+                                        "Starts Faro automatically via a user LaunchAgent so scheduled Bots stay active.",
+                                    ),
+                                    &pal,
+                                )),
+                        )
+                        .child(
+                            ui::switch_control("glob-launch-at-login", launch_on, &pal).on_click(
+                                cx.listener(move |this, _ev, _window, cx| {
+                                    let target = !launch_on;
+                                    match crate::launch_agent::set_enabled(target) {
+                                        Ok(state) => {
+                                            this.launch_at_login = state;
+                                            let msg = if state {
+                                                t_en(this.language, "已开启登录时自动启动", "Launch at login enabled")
+                                            } else {
+                                                t_en(this.language, "已关闭登录时自动启动", "Launch at login disabled")
+                                            };
+                                            this.toast(msg);
+                                        }
+                                        Err(err) => {
+                                            this.toast(err);
+                                        }
+                                    }
+                                    cx.notify();
+                                }),
+                            ),
+                        ),
+                )
+            })
+            .child({
+                let current_ver = env!("CARGO_PKG_VERSION");
+                let tz_label = faro_core::config::local_tz_label();
+                let checking = self.update_checking;
+                let update_res = self.update_result.clone();
+                let mut actions = div().flex().items_center().gap(px(8.));
+                if let Some(Ok(ref r)) = update_res {
+                    if r.update_available {
+                        let url = r.release_url.clone();
+                        actions = actions.child(
+                            ui::button(
+                                "btn-open-release-url",
+                                t_en(lang, "前往下载", "Download"),
+                                &pal,
+                                ui::BtnKind::Primary,
+                                false,
+                            )
+                            .on_click(cx.listener(move |_this, _ev, _window, cx| {
+                                cx.open_url(&url);
+                            })),
+                        );
+                    }
+                }
+                actions = actions.child(
+                    ui::button(
+                        "btn-check-updates",
+                        if checking {
+                            t_en(lang, "检查中…", "Checking…")
+                        } else {
+                            t_en(lang, "检查更新", "Check for updates")
+                        },
+                        &pal,
+                        ui::BtnKind::Normal,
+                        checking,
+                    )
+                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                        if this.update_checking {
+                            return;
+                        }
+                        this.update_checking = true;
+                        this.update_result = None;
+                        let (proxy, allow_private, proxy_filters) = this
+                            .settings
+                            .as_ref()
+                            .map(|s| {
+                                (
+                                    (!s.egress_proxy_url.trim().is_empty())
+                                        .then(|| s.egress_proxy_url.clone()),
+                                    s.allow_private_network,
+                                    s.proxy_filters_destinations,
+                                )
+                            })
+                            .unwrap_or((None, false, false));
+                        this.bridge.check_for_updates(
+                            env!("CARGO_PKG_VERSION").to_string(),
+                            proxy,
+                            allow_private,
+                            proxy_filters,
+                        );
                         cx.notify();
-                    }),
-                })
-                .collect()
-            },
-            cx,
-        );
+                    })),
+                );
+
+                let status_line: Option<(String, gpui::Rgba)> = match &update_res {
+                    Some(Ok(r)) if r.update_available => Some((
+                        if lang == crate::i18n::UiLanguage::En {
+                            format!("New version available: v{}", r.latest)
+                        } else {
+                            format!("发现新版本：v{}", r.latest)
+                        },
+                        pal.amber,
+                    )),
+                    Some(Ok(_)) => Some((
+                        t_en(lang, "当前已是最新版本", "You are on the latest version").to_string(),
+                        pal.ok,
+                    )),
+                    Some(Err(err)) => Some((
+                        if lang == crate::i18n::UiLanguage::En {
+                            format!("Update check failed: {err}")
+                        } else {
+                            format!("检查更新失败：{err}")
+                        },
+                        pal.crit,
+                    )),
+                    None => None,
+                };
+
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .py(px(7.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .min_w(px(0.))
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .text_color(pal.ink)
+                                    .child(t_en(lang, "版本与更新", "Version & Updates")),
+                            )
+                            .child(
+                                div()
+                                    .font_family(theme::mono_font())
+                                    .text_size(px(12.))
+                                    .text_color(pal.ink_muted)
+                                    .child(if lang == crate::i18n::UiLanguage::En {
+                                        format!("Faro v{current_ver} · Local timezone {tz_label} · Manual check only")
+                                    } else {
+                                        format!("Faro v{current_ver} · 本地时区 {tz_label} · 仅手动检查，无后台上报")
+                                    }),
+                            )
+                            .when_some(status_line, |this, (msg, color)| {
+                                this.child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(color)
+                                        .child(msg),
+                                )
+                            }),
+                    )
+                    .child(actions)
+            });
+        scroll_content = scroll_content.child(general_group);
+            }
+            "data" => {
+        // ===== data & execution group =====
         let keep_run = draft.keep_awake_while_running;
         let keep_watch = draft.keep_awake_on_ac_watch;
         let data_group = div()
             .flex()
             .flex_col()
             .gap(px(8.))
-            .pb(px(18.))
-            .mb(px(18.))
-            .border_b_1()
-            .border_color(pal.hairline)
-            .child(
-                div()
-                    .text_size(px(14.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(pal.ink)
-                    .child(t_en(lang, "运行与通知", "Execution & Notifications")),
-            )
-            .child(ui::field_wrap(
-                t_en(lang, "系统通知 · 此设备", "System notifications · this device"),
-                &pal,
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.))
-                    .child(notice_select)
-                    .child(ui::hint_text(
-                        t_en(
-                            lang,
-                            "只显示 Bot 名称和状态。收件箱中的旧记录不会触发提醒。",
-                            "Shows only Bot name and status. Older inbox entries will not alert.",
-                        ),
-                        &pal,
-                    )),
-            ))
+            .pb(px(12.))
             .child(ui::field_wrap(
                 t_en(
                     lang,
@@ -861,7 +1007,8 @@ impl AppState {
                 ),
             ));
         scroll_content = scroll_content.child(data_group);
-
+            }
+            "network" => {
         // ===== network group =====
         let proxy_filters = draft.proxy_filters_destinations;
         let allow_private = draft.allow_private_network;
@@ -869,17 +1016,7 @@ impl AppState {
             .flex()
             .flex_col()
             .gap(px(8.))
-            .pb(px(18.))
-            .mb(px(18.))
-            .border_b_1()
-            .border_color(pal.hairline)
-            .child(
-                div()
-                    .text_size(px(14.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(pal.ink)
-                    .child(t_en(lang, "网络", "Network")),
-            )
+            .pb(px(12.))
             .child(ui::field_wrap(
                 t_en(
                     lang,
@@ -983,26 +1120,73 @@ impl AppState {
                     ),
             );
         scroll_content = scroll_content.child(network_group);
-
-        // ===== delivery group =====
+            }
+            "delivery" => {
+        // ===== notifications & delivery group =====
+        let notice_val = self.prefs.notices.clone();
+        let notice_label = match notice_val.as_str() {
+            "errors" => t_en(lang, "仅失败或部分完成", "Failures and partial runs only"),
+            "all" => t_en(lang, "所有新结果", "All new results"),
+            _ => t_en(lang, "关闭", "Off"),
+        };
+        let lang_notice = lang;
+        let notice_select = self.select_control(
+            "desktop-notice",
+            notice_label,
+            move || {
+                [
+                    ("off", t_en(lang_notice, "关闭", "Off")),
+                    ("errors", t_en(lang_notice, "仅失败或部分完成", "Failures and partial runs only")),
+                    ("all", t_en(lang_notice, "所有新结果", "All new results")),
+                ]
+                .into_iter()
+                .map(|(value, label)| crate::state::DropdownOption {
+                    value: value.to_string(),
+                    label: label.to_string(),
+                    on_select: std::rc::Rc::new(move |this: &mut AppState, cx| {
+                        this.prefs.notices = value.to_string();
+                        this.settings_dirty = true;
+                        cx.notify();
+                    }),
+                })
+                .collect()
+            },
+            cx,
+        );
         let delivery_section = self.render_global_delivery_section(window, cx);
         let delivery_group = div()
             .flex()
             .flex_col()
-            .gap(px(8.))
-            .pb(px(18.))
-            .mb(px(18.))
-            .border_b_1()
-            .border_color(pal.hairline)
+            .gap(px(12.))
+            .pb(px(12.))
             .child(
                 div()
-                    .text_size(px(14.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(pal.ink)
-                    .child(t_en(lang, "投递", "Delivery")),
+                    .pb(px(14.))
+                    .border_b_1()
+                    .border_color(pal.hairline)
+                    .child(ui::field_wrap(
+                        t_en(lang, "系统通知 · 此设备", "System notifications · this device"),
+                        &pal,
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .child(notice_select)
+                            .child(ui::hint_text(
+                                t_en(
+                                    lang,
+                                    "只显示 Bot 名称和状态。收件箱中的旧记录不会触发提醒。",
+                                    "Shows only Bot name and status. Older inbox entries will not alert.",
+                                ),
+                                &pal,
+                            )),
+                    )),
             )
             .child(delivery_section);
         scroll_content = scroll_content.child(delivery_group);
+            }
+            _ => {}
+        }
 
         // Save bar
         let dirty = self.settings_dirty;
@@ -1078,7 +1262,7 @@ impl AppState {
                     .pr(px(6.))
                     .child(scroll_content)
                     .overflow_y_scrollbar()
-                    .id("settings-scroll-inner"),
+                    .id(SharedString::from(format!("settings-scroll-{active_section}"))),
             )
             .child(save_bar);
 
@@ -1168,5 +1352,21 @@ impl AppState {
                 .child(input)
                 .into_any_element()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_settings_section;
+
+    #[test]
+    fn normalize_settings_section_maps_known_and_unknown_keys() {
+        assert_eq!(normalize_settings_section("general"), "general");
+        assert_eq!(normalize_settings_section("runtime"), "runtime");
+        assert_eq!(normalize_settings_section("network"), "network");
+        assert_eq!(normalize_settings_section("delivery"), "delivery");
+        assert_eq!(normalize_settings_section("data"), "data");
+        assert_eq!(normalize_settings_section(""), "general");
+        assert_eq!(normalize_settings_section("unknown"), "general");
     }
 }

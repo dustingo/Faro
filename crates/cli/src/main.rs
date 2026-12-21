@@ -1,6 +1,6 @@
 use anyhow::{bail, Result};
 use clap::{Args, Parser, Subcommand};
-use faro_core::config::{beijing_now, format_beijing_sec, RuntimePaths};
+use faro_core::config::{format_local_sec, local_now, RuntimePaths};
 use faro_core::db::Database;
 use faro_core::models::{BotConfig, ToolRecord};
 use faro_core::pipeline::{ensure_initialized, run_bot, BotRunOptions};
@@ -200,6 +200,7 @@ enum ToolsAction {
 }
 
 #[derive(Subcommand, Debug)]
+#[allow(clippy::large_enum_variant)]
 enum ConfigAction {
     Show {
         #[arg(long)]
@@ -310,7 +311,7 @@ async fn main() -> Result<()> {
             let paths_cl = paths.clone();
             tokio::select! {
                 _ = run_scheduler_loop(paths_cl, controller, |tick| {
-                    let ts = format_beijing_sec(beijing_now());
+                    let ts = format_local_sec(local_now());
                     if let Some(e) = tick.error {
                         eprintln!("[{ts}] {} schedule={}: {e}", tick.event, tick.schedule_id);
                     } else {
@@ -358,7 +359,7 @@ async fn main() -> Result<()> {
             check_bot_run_status(&run_rec)?;
         }
         Commands::Bots { action } => {
-            let now_iso = format_beijing_sec(beijing_now());
+            let now_iso = format_local_sec(local_now());
             match action {
                 BotsAction::List { json } => {
                     let list = db.list_bots()?;
@@ -366,8 +367,8 @@ async fn main() -> Result<()> {
                         println!("{}", faro_core::privacy::display_json(&list)?);
                     } else {
                         println!(
-                            "{:<22} {:<14} {:<22} {:<8} {:<10} {}",
-                            "ID", "类型", "名称", "状态", "最近状态", "摘要"
+                            "{:<22} {:<14} {:<22} {:<8} {:<10} 摘要",
+                            "ID", "类型", "名称", "状态", "最近状态"
                         );
                         for b in list {
                             println!(
@@ -440,7 +441,7 @@ async fn main() -> Result<()> {
             }
         }
         Commands::Schedules { action } => {
-            let now_iso = format_beijing_sec(beijing_now());
+            let now_iso = format_local_sec(local_now());
             match action {
                 SchedulesAction::List { json } => {
                     let list = list_schedules_with_next(&db)?;
@@ -448,8 +449,8 @@ async fn main() -> Result<()> {
                         println!("{}", faro_core::privacy::display_json(&list)?);
                     } else {
                         println!(
-                            "{:<18} {:<22} {:<7} {:<8} {:<22} {}",
-                            "ID", "名称", "时间", "状态", "下次触发", "目标 Bots"
+                            "{:<18} {:<22} {:<7} {:<8} {:<22} 目标 Bots",
+                            "ID", "名称", "时间", "状态", "下次触发"
                         );
                         for s in list {
                             println!(
@@ -550,7 +551,7 @@ async fn main() -> Result<()> {
             }
         }
         Commands::Tools { action } => {
-            let now_iso = format_beijing_sec(beijing_now());
+            let now_iso = format_local_sec(local_now());
             match action {
                 ToolsAction::List { json } => {
                     let list = db.list_tools()?;
@@ -558,8 +559,8 @@ async fn main() -> Result<()> {
                         println!("{}", faro_core::privacy::display_json(&list)?);
                     } else {
                         println!(
-                            "{:<18} {:<22} {:<7} {:<6} {:<6} {}",
-                            "ID", "名称", "类型", "启用", "授权", "命令"
+                            "{:<18} {:<22} {:<7} {:<6} {:<6} 命令",
+                            "ID", "名称", "类型", "启用", "授权"
                         );
                         for t in list {
                             println!(
@@ -650,16 +651,12 @@ async fn main() -> Result<()> {
             }
         }
         Commands::Config { action } => match action {
-            ConfigAction::Show { json } => {
+            ConfigAction::Show { json: _ } => {
                 let mut settings = db.get_settings()?;
                 if !settings.llm_api_key.is_empty() {
                     settings.llm_api_key = "***REDACTED***".to_string();
                 }
-                if json {
-                    println!("{}", faro_core::privacy::display_json(&settings)?);
-                } else {
-                    println!("{}", faro_core::privacy::display_json(&settings)?);
-                }
+                println!("{}", faro_core::privacy::display_json(&settings)?);
             }
             ConfigAction::Set {
                 schedule_enabled,
@@ -742,7 +739,7 @@ async fn main() -> Result<()> {
                 if let Some(v) = allow_private_network {
                     settings.allow_private_network = v;
                 }
-                let now_iso = format_beijing_sec(beijing_now());
+                let now_iso = format_local_sec(local_now());
                 db.save_settings(&settings, &now_iso)?;
                 println!("配置已保存至 {}", paths.db_path.display());
             }
@@ -763,7 +760,7 @@ async fn main() -> Result<()> {
                     status.bots_total, status.runs_total
                 );
                 println!(
-                    "内置定时: {} {:02}:{:02} (+08:00) | 上次执行日期: {} | 下次触发: {}",
+                    "内置定时: {} {:02}:{:02} ({}) | 上次执行日期: {} | 下次触发: {}",
                     if sched.enabled {
                         "已启用"
                     } else {
@@ -771,6 +768,7 @@ async fn main() -> Result<()> {
                     },
                     sched.hour,
                     sched.minute,
+                    faro_core::config::local_tz_label(),
                     sched.last_run_date.as_deref().unwrap_or("无"),
                     sched.next_run_at
                 );
@@ -779,4 +777,83 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_core_subcommands() {
+        let parsed = Cli::try_parse_from([
+            "faro",
+            "--data-dir",
+            "/tmp/faro-test",
+            "bots",
+            "create",
+            "--id",
+            "hello",
+            "--name",
+            "Hello",
+            "--bot-type",
+            "cli_task",
+            "--params",
+            r#"{"script_command":"/usr/bin/printf","script_args":["hi"]}"#,
+        ])
+        .unwrap();
+        assert_eq!(
+            parsed.data_dir.as_deref(),
+            Some(std::path::Path::new("/tmp/faro-test"))
+        );
+        assert!(matches!(
+            parsed.command,
+            Commands::Bots {
+                action: BotsAction::Create { .. }
+            }
+        ));
+
+        let status = Cli::try_parse_from(["faro", "status", "--json"]).unwrap();
+        assert!(matches!(status.command, Commands::Status { json: true }));
+
+        assert!(Cli::try_parse_from(["faro", "nonexistent"]).is_err());
+    }
+
+    #[test]
+    fn check_bot_run_status_rejects_failed_runs() {
+        let mut run = faro_core::BotRunRecord {
+            id: 1,
+            bot_id: "demo".into(),
+            schedule_id: None,
+            trigger_type: "cli".into(),
+            started_at: String::new(),
+            finished_at: String::new(),
+            status: "ok".into(),
+            digest_date: String::new(),
+            window_start: String::new(),
+            window_end: String::new(),
+            focus_count: 0,
+            secondary_count: 0,
+            all_sources_failed: false,
+            output: faro_core::BotRunOutput {
+                kind: "observation".into(),
+                title: String::new(),
+                summary: String::new(),
+                item_count: 0,
+                markdown: String::new(),
+                payload: serde_json::json!({}),
+            },
+            deliveries: Vec::new(),
+            error: None,
+            parent_run_id: None,
+            parent_bot_id: None,
+            root_run_id: None,
+            chain_depth: 0,
+        };
+        assert!(check_bot_run_status(&run).is_ok());
+
+        run.status = "failed".into();
+        run.error = Some("exit code 1".into());
+        let err = check_bot_run_status(&run).unwrap_err();
+        assert!(err.to_string().contains("exit code 1"));
+    }
 }

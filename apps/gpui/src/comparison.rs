@@ -318,7 +318,7 @@ mod tests {
             id: 4,
             status: "partial",
         };
-        assert_eq!(pick.filter(&[prior.clone()], "all"), Vec::<Row>::new());
+        assert_eq!(pick.filter(std::slice::from_ref(&prior), "all"), Vec::<Row>::new());
         assert_eq!(
             pick.filter(&[next.clone(), prior.clone()], "errors"),
             Vec::<Row>::new()
@@ -331,8 +331,8 @@ mod tests {
             pick.filter(&[partial.clone(), next.clone(), prior.clone()], "all"),
             Vec::<Row>::new()
         );
-        assert_eq!(pick.filter(&[prior.clone()], "all"), Vec::<Row>::new());
-        assert_eq!(pick.filter(&[partial.clone()], "all"), Vec::<Row>::new());
+        assert_eq!(pick.filter(std::slice::from_ref(&prior), "all"), Vec::<Row>::new());
+        assert_eq!(pick.filter(std::slice::from_ref(&partial), "all"), Vec::<Row>::new());
         assert_eq!(
             pick.filter(
                 &[Row {

@@ -253,7 +253,6 @@ async fn diverse_bots_execute_independently_and_share_schedules() {
                 severity: Severity::High,
                 require_windows: 1,
                 title_template: "接口探测异常".into(),
-                ..Predicate::default()
             }],
             ..JudgeSpec::default()
         },
@@ -1454,7 +1453,7 @@ async fn bot_reads_another_bots_findings_through_the_blackboard() {
         first_seen_at: now.into(),
         last_seen_at: now.into(),
     };
-    db.upsert_findings(&[upstream_finding.clone()]).unwrap();
+    db.upsert_findings(std::slice::from_ref(&upstream_finding)).unwrap();
 
     // Downstream Bot declares the upstream as a source with event triggering on.
     let down_spec = BotSpec {
@@ -1482,7 +1481,7 @@ async fn bot_reads_another_bots_findings_through_the_blackboard() {
         .unwrap();
 
     // Event trigger fires because the upstream finding is Critical >= high.
-    let downs = downstream_of(&db, "up", &[upstream_finding.clone()]).unwrap();
+    let downs = downstream_of(&db, "up", std::slice::from_ref(&upstream_finding)).unwrap();
     assert_eq!(downs, vec!["down".to_string()]);
 
     // Data reference: the downstream Bot can read it as observations.
@@ -1590,7 +1589,6 @@ async fn http_probe_bot_checks_real_status_and_keywords() {
                 severity: Severity::High,
                 require_windows: 1,
                 title_template: "HTTP 探测异常".into(),
-                ..Predicate::default()
             }],
             ..JudgeSpec::default()
         },
@@ -1696,7 +1694,6 @@ async fn notification_routes_filter_and_dedupe_each_channel_independently() {
             min_severity: Severity::Medium,
             ..RouteSpec::default()
         }],
-        ..BotSpec::default()
     };
     let save = |spec: &BotSpec| {
         db.upsert_bot_with_spec(
@@ -2961,7 +2958,6 @@ async fn delivery_targets_support_multiple_targets_per_channel_and_independent_d
             ],
             ..RouteSpec::default()
         }],
-        ..BotSpec::default()
     };
     db.upsert_bot_with_spec(
         "multi_target",
@@ -3042,7 +3038,7 @@ fn inbox_does_not_lose_old_failures_or_starred_records() {
     assert_eq!(db.run_index("").unwrap().len(), 37);
     let hits = db.run_index("DISK-0 failure").unwrap();
     assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0].read, false);
+    assert!(!hits[0].read);
     assert_eq!(hits[0].status, "failed");
     let id = hits[0].id;
     assert!(db.mark_run("wrong", id, None, Some(true)).is_err());
@@ -3051,8 +3047,8 @@ fn inbox_does_not_lose_old_failures_or_starred_records() {
     db.prune_bot_runs(bot, 1).unwrap();
     let reopened = Database::open(&paths.db_path).unwrap();
     let found = reopened.run_index("报告第0次").unwrap();
-    assert_eq!(found[0].starred, true);
-    assert_eq!(found[0].read, true);
+    assert!(found[0].starred);
+    assert!(found[0].read);
     assert_eq!(reopened.run_index("").unwrap().len(), 2);
     reopened.delete_bot_run(bot, id).unwrap();
     assert!(reopened.get_bot_run(bot, id).unwrap().is_none());

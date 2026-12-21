@@ -18,7 +18,7 @@ use chrono::Duration;
 use serde_json::json;
 
 use crate::bots::{build_http_client, effective_settings_for_bot, sha256_hex};
-use crate::config::{beijing_now, beijing_today_str, format_beijing_sec, RuntimePaths};
+use crate::config::{format_local_sec, local_now, local_today_str, RuntimePaths};
 use crate::db::Database;
 use crate::models::{
     BotRecord, BotRunOutput, BotRunRecord, BotSpec, CompareOp, Finding, JudgeSpec, Observation,
@@ -51,9 +51,9 @@ pub async fn observe(
 ) -> Result<(Vec<Observation>, Vec<(String, String)>)> {
     let settings = effective_settings_for_bot(&db.get_settings()?, bot);
     let http = build_http_client(&settings)?;
-    let now = beijing_now();
-    let observed_at = format_beijing_sec(now);
-    let digest_date = opts.date.clone().unwrap_or_else(|| beijing_today_str(now));
+    let now = local_now();
+    let observed_at = format_local_sec(now);
+    let digest_date = opts.date.clone().unwrap_or_else(|| local_today_str(now));
     let run_dir = paths.data_dir.join("runs").join(&bot.id).join(&digest_date);
     std::fs::create_dir_all(&run_dir)?;
 
@@ -856,8 +856,8 @@ pub async fn notify(
         return Ok(Vec::new());
     }
     let http = build_http_client(&settings)?;
-    let now = beijing_now();
-    let digest_date = opts.date.clone().unwrap_or_else(|| beijing_today_str(now));
+    let now = local_now();
+    let digest_date = opts.date.clone().unwrap_or_else(|| local_today_str(now));
 
     let mut by_channel = std::collections::BTreeMap::<String, Vec<&RouteSpec>>::new();
     for route in routes {
@@ -886,7 +886,7 @@ pub async fn notify(
             if sent_today {
                 continue;
             }
-            let sent_at = format_beijing_sec(beijing_now());
+            let sent_at = format_local_sec(local_now());
             if !findings.is_empty() {
                 let mut deliverable: Vec<&Finding> = findings.iter().collect();
                 deliverable.sort_by_key(|finding| std::cmp::Reverse(finding.severity));
@@ -910,7 +910,7 @@ pub async fn notify(
                 )
                 .await?;
                 if delivered.iter().any(|r| r.status == "sent") {
-                    let recorded_at = format_beijing_sec(beijing_now());
+                    let recorded_at = format_local_sec(local_now());
                     for finding in deliverable {
                         db.record_finding_delivery(
                             &finding.id,
@@ -972,7 +972,7 @@ pub async fn notify(
         }
 
         deliverable.sort_by_key(|finding| std::cmp::Reverse(finding.severity));
-        let sent_at = format_beijing_sec(beijing_now());
+        let sent_at = format_local_sec(local_now());
         let msg = NotificationMessage::from_findings(
             &bot.id,
             &bot.name,
@@ -994,7 +994,7 @@ pub async fn notify(
         )
         .await?;
         if delivered.iter().any(|r| r.status == "sent") {
-            let sent_at = format_beijing_sec(beijing_now());
+            let sent_at = format_local_sec(local_now());
             for finding in deliverable {
                 db.record_finding_delivery(&finding.id, &channel, &finding.fingerprint, &sent_at)?;
             }
@@ -1078,9 +1078,9 @@ pub async fn run(
     spec: &BotSpec,
     opts: &BotRunOptions,
 ) -> Result<BotRunRecord> {
-    let now = beijing_now();
-    let started_at = format_beijing_sec(now);
-    let digest_date = opts.date.clone().unwrap_or_else(|| beijing_today_str(now));
+    let now = local_now();
+    let started_at = format_local_sec(now);
+    let digest_date = opts.date.clone().unwrap_or_else(|| local_today_str(now));
 
     if !spec.is_runnable() {
         anyhow::bail!(
@@ -1203,7 +1203,7 @@ pub async fn run(
             .join("; ")
     });
 
-    let finished_at = format_beijing_sec(beijing_now());
+    let finished_at = format_local_sec(local_now());
     let high_count = findings
         .iter()
         .filter(|f| f.severity >= Severity::High)
@@ -1297,7 +1297,7 @@ pub async fn run(
                 crate::memory::write_memory_file(&paths.data_dir, &bot.id, mem_md);
             }
         }
-        let _ = db.prune_observations(&format_beijing_sec(now - Duration::days(8)));
+        let _ = db.prune_observations(&format_local_sec(now - Duration::days(8)));
     }
 
     Ok(BotRunRecord {
@@ -1310,7 +1310,7 @@ pub async fn run(
         status: status.to_string(),
         digest_date,
         window_start: started_at,
-        window_end: format_beijing_sec(beijing_now()),
+        window_end: format_local_sec(local_now()),
         focus_count: high_count,
         secondary_count: findings.len().saturating_sub(high_count),
         all_sources_failed: all_failed,

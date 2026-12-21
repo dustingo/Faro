@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use async_channel::Sender;
 use faro_core::models::*;
 use faro_core::{
-    config::{beijing_now, format_beijing_sec, AppSettings, RuntimePaths},
+    config::{format_local_sec, local_now, AppSettings, RuntimePaths},
     db::{OverviewStats, OVERVIEW_TREND_DAYS},
     current_scheduler_state, ensure_initialized, list_schedules_with_next,
     run_schedule_now_with_callbacks, run_scheduler_loop_with_callbacks, trigger_downstream_chains,
@@ -131,6 +131,7 @@ pub enum BridgeEvent {
     TerminalSpawned { run_id: i64, result: Result<PtySpawnPayload, String> },
     PtyBytes { session_id: String, bytes: Vec<u8> },
     PtyExit { session_id: String },
+    UpdateChecked(Result<faro_core::http::ReleaseCheckResult, String>),
     Toast(String),
 }
 
@@ -311,7 +312,7 @@ impl Bridge {
             move |paths| {
                 let db = Database::open(&paths.db_path).map_err(|e| e.to_string())?;
                 ensure_initialized(&db, paths).map_err(|e| e.to_string())?;
-                let now_iso = format_beijing_sec(beijing_now());
+                let now_iso = format_local_sec(local_now());
                 let mut final_id = slugify_id(&req.id, &req.name, "bot");
                 if db
                     .get_bot(&final_id)
@@ -361,7 +362,7 @@ impl Bridge {
                     validate_chain_trigger(&db, req.id.trim(), trigger)
                         .map_err(|e| e.to_string())?;
                 }
-                let now_iso = format_beijing_sec(beijing_now());
+                let now_iso = format_local_sec(local_now());
                 let bot = db
                     .upsert_bot_with_spec(
                         req.id.trim(),
@@ -388,7 +389,7 @@ impl Bridge {
         self.spawn_db_task(
             move |paths| {
                 let db = Database::open(&paths.db_path).map_err(|e| e.to_string())?;
-                let now_iso = format_beijing_sec(beijing_now());
+                let now_iso = format_local_sec(local_now());
                 db.delete_bot(&bot_id, &now_iso)
                     .map_err(|e| e.to_string())?;
                 pty.close_missing(&db);
@@ -632,7 +633,7 @@ impl Bridge {
         self.spawn_db_task(
             move |paths| {
                 let db = Database::open(&paths.db_path).map_err(|e| e.to_string())?;
-                let now_iso = format_beijing_sec(beijing_now());
+                let now_iso = format_local_sec(local_now());
                 let final_id = if id.trim().is_empty() {
                     slugify_id("", &name, "sched")
                 } else {
@@ -662,7 +663,7 @@ impl Bridge {
         self.spawn_db_task(
             move |paths| {
                 let db = Database::open(&paths.db_path).map_err(|e| e.to_string())?;
-                let now_iso = format_beijing_sec(beijing_now());
+                let now_iso = format_local_sec(local_now());
                 db.set_schedule_enabled(&schedule_id, enabled, &now_iso)
                     .map_err(|e| e.to_string())?;
                 scheduler.wake();
@@ -734,7 +735,7 @@ impl Bridge {
         self.spawn_db_task(
             move |paths| {
                 let db = Database::open(&paths.db_path).map_err(|e| e.to_string())?;
-                let now_iso = format_beijing_sec(beijing_now());
+                let now_iso = format_local_sec(local_now());
                 db.save_settings(&settings, &now_iso)
                     .map_err(|e| e.to_string())?;
                 if settings.max_runs_per_bot > 0 {
@@ -930,6 +931,33 @@ impl Bridge {
             if let Err(err) = res {
                 let _ = tx.send(BridgeEvent::Toast(err)).await;
             }
+        });
+    }
+
+    pub fn check_for_updates(
+        &self,
+        current_version: String,
+        proxy_url: Option<String>,
+        allow_private: bool,
+        proxy_filters_destinations: bool,
+    ) {
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let res = async {
+                let client = faro_core::http::HttpClient::with_proxy_policy(
+                    12,
+                    proxy_url.as_deref(),
+                    allow_private,
+                    proxy_filters_destinations,
+                )
+                .map_err(|e| format!("{e:#}"))?;
+                client
+                    .check_github_release("dustingo/Faro", &current_version)
+                    .await
+                    .map_err(|e| format!("{e:#}"))
+            }
+            .await;
+            let _ = tx.send(BridgeEvent::UpdateChecked(res)).await;
         });
     }
 

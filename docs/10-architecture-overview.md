@@ -42,14 +42,14 @@
 
 | CLI | 模型目录来源 | 执行能力 |
 | --- | --- | --- |
-| Claude Code | `list_models` 控制请求 | 受限文本任务、交互探索 |
-| Codex | app-server 的 `model/list` | 受限文本任务、交互探索 |
-| Gemini CLI | `models --output-format json` | 受限文本任务、交互探索 |
-| Antigravity | `agy models` | 后台任务、交互探索 |
-| Pi | `pi --list-models` | 受限文本任务、交互探索 |
+| Claude Code | `list_models` 控制请求 | 后台自主任务、交互探索 |
+| Codex | app-server 的 `model/list` | 后台自主任务、交互探索 |
+| Gemini CLI | `models --output-format json` | 后台自主任务、交互探索 |
+| Antigravity | `agy models` | 后台自主任务、交互探索 |
+| Pi | `pi --list-models` | 后台自主任务、交互探索 |
 | OpenCode | `opencode models` | 目录探测 |
 
-Rust 以受限模式启动后台 AI 任务。各 CLI 的工具权限、配置加载和登录方式可能与交互终端不同。Claude Code 在受限模式下会忽略用户设置。Faro 只在可执行文件与本机查找结果一致且没有冲突覆盖时，补充允许的认证、HTTPS 端点和模型变量。具体参数见 [agent_cli.rs](../crates/core/src/agent_cli.rs)。
+Faro 不在应用层对本机 AI CLI 叠加额外沙箱限制，而是直接透传你终端里已登录的账号、工具、MCP 与 Skills；为避免后台定时任务卡在交互审批提示上，无头执行会传入对应 CLI 的原生自动执行参数（如 Claude/Antigravity 的 `--dangerously-skip-permissions`、Codex 的 `--dangerously-bypass-approvals-and-sandbox`、Gemini CLI 的 `--approval-mode yolo`）。因此请仅对可信的任务指令和工作目录配置自动调度。具体参数见 [agent_cli.rs](../crates/core/src/agent_cli.rs)。
 
 [系统提示词](../config/prompts/agent_system.md)约定工作边界与安全、交付格式、可视化块和跨次记忆标记。[AI 适配器](../crates/core/src/adapters/agent.rs)默认超时 5 分钟。Bot 运行环境中的非零超时优先于任务参数 `timeout_seconds`。
 
@@ -63,7 +63,7 @@ Rust 以受限模式启动后台 AI 任务。各 CLI 的工具权限、配置加
 
 首次启动只初始化存储，不生成示例 Bot 或计划。旧配置的全局运行时只用于兼容读取，普通 AI 任务的模型使用 [model_picker.rs](../apps/gpui/src/views/model_picker.rs) 选择并随 Bot 保存。最近使用的组合仅在本机记录 CLI 与模型 ID。
 
-- [scheduler.rs](../crates/core/src/scheduler.rs) 按北京时间计算触发时间。桌面端和守护进程使用数据库旁的系统文件锁协调运行。SQLite 按触发时段记录每个目标 Bot 的执行尝试，繁忙目标在有效触发窗口内重试。进程中断后，未开始的目标可以继续，可能已产生副作用的任务标为中断。桌面端关闭窗口后继续后台调度，命令行部署可运行 `faro daemon`。
+- [scheduler.rs](../crates/core/src/scheduler.rs) 按本机系统时区计算触发时间（时间戳附带 RFC 3339 偏移量）。桌面端和守护进程使用数据库旁的系统文件锁协调运行。SQLite 按触发时段记录每个目标 Bot 的执行尝试，繁忙目标在有效触发窗口内重试。进程中断后，未开始的目标可以继续，可能已产生副作用的任务标为中断。桌面端关闭窗口后继续后台调度，可在设置中开启「登录 macOS 时自动启动」，命令行部署可运行 `faro daemon`。
 - [db.rs](../crates/core/src/db.rs) 使用 SQLite 保存 Bot、定时计划、观察、判定结果、跨次记忆与运行记录（含上游触发溯源字段）。运行记录按每个 Bot 的保留设置清理，相关输出随运行记录保存。
 - 高级用法可通过 `bot-findings` adapter 或「协作联动（上游触发）」组合多 Bot 链路，并配合[指标规范与告警条件](metrics-and-rules.md)配置告警阈值与去重投递。
 - HTTP 请求按全局配置限制内网访问。使用出口代理解析域名时，只有代理已配置为阻止私网目标，才应启用「代理限制私网目标」，命令行部署可用 `FARO_PROXY_FILTERS_DESTINATIONS=true`。
@@ -71,11 +71,11 @@ Rust 以受限模式启动后台 AI 任务。各 CLI 的工具权限、配置加
 
 ## 结果索引和扩展调度
 
-- `bot_runs` 的已读、收藏与摘要通过增量迁移加入。桌面端获取轻量记录索引后在本地筛选分页，打开时按 Bot ID 和运行 ID 读取正文。搜索用 SQLite 扫描存储的文本和 JSON 字段。自动清理豁免收藏。当前未限制历史时，索引占用和全文扫描成本会随记录数增长。
-- [对比](../apps/gpui/src/views/compare.rs)与 [comparison.rs](../apps/gpui/src/comparison.rs) 在桌面端执行，超长文本保留公共首尾并按块展示中间差异。向模型发送的每条记录最多包含前 6000 个文本单元和 50 个指标。[连接测试和差异分析](../apps/gpui/src/bridge.rs)复用受限文本 CLI，工作目录独立，不继承自定义脚本环境。
+- `bot_runs` 的已读、收藏与摘要通过增量迁移加入。桌面端获取轻量记录索引后在本地筛选分页，打开时按 Bot ID 和运行 ID 读取正文。搜索使用 SQLite 外部内容 FTS5 trigram 索引，并在删除/清理记录时同步维护索引；连接按数据库文件身份缓存复用。自动清理豁免收藏。
+- [对比](../apps/gpui/src/views/compare.rs)与 [comparison.rs](../apps/gpui/src/comparison.rs) 在桌面端执行，超长文本保留公共首尾并按块展示中间差异。向模型发送的每条记录最多包含前 6000 个文本单元和 50 个指标。[连接测试和差异分析](../apps/gpui/src/bridge.rs)复用无头文本 CLI，工作目录独立，不继承自定义脚本环境。
 - [扩展调度](../crates/core/src/recurrence.rs)把间隔、月度、一次性与数字五段 Cron 转成分钟级触发时段。空规则保持旧的星期计划和日期去重。Cron 支持通配符、列表、范围与步长，日与星期同时指定时取并集。
 - [执行环境](../crates/core/src/execution.rs)只重试原生 AI 或单脚本来源。运行锁覆盖等待时间，判断、通知及下游触发在最终结果上执行一次。中断和停止信号会终止重试。
-- [桌面交互](../apps/gpui/src/tray.rs)与 [偏好设置](../apps/gpui/src/prefs.rs)负责命令、托盘和系统提醒。已读和收藏保存在 SQLite，通知偏好、分栏比例、工位等保存在本地 `gui_prefs.json` 中，未保存编辑只驻留内存。
+- [桌面交互](../apps/gpui/src/tray.rs)、[开机自启动](../apps/gpui/src/launch_agent.rs)与[偏好设置](../apps/gpui/src/prefs.rs)负责命令、托盘、系统提醒与 LaunchAgent 管理。已读和收藏保存在 SQLite，通知偏好、主题、语言与分栏比例保存在本地 `gui_prefs.json` 中，未保存编辑只驻留内存。设置页提供手动「检查更新」（仅在点击时查询 GitHub Releases，无后台遥测）。
 
 ## 配置保护与版本
 

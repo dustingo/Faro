@@ -58,6 +58,15 @@
           <div class="hero-cta-row">
             <a
               class="cta-primary"
+              href="https://github.com/dustingo/Faro/releases"
+              target="_blank"
+              rel="noopener noreferrer"
+              data-i18n="heroDownload"
+            >
+              下载 macOS Beta (Apple Silicon)
+            </a>
+            <a
+              class="cta-secondary"
               href="https://github.com/dustingo/Faro"
               target="_blank"
               rel="noopener noreferrer"
@@ -264,14 +273,17 @@
 
       <section class="section" id="install">
         <div class="section-head">
-          <h2 data-i18n="installTitle">几条命令即可运行</h2>
+          <h2 data-i18n="installTitle">下载 Beta 或几条命令从源码运行</h2>
           <p class="section-sub" data-i18n="installSub">
-            桌面端基于 Rust（GPUI）原生构建，面向 Apple Silicon Mac，从源码启动只需 Xcode 命令行工具与 Rust 1.85+。
+            桌面端基于 Rust（GPUI）原生构建，面向 Apple Silicon Mac。可直接从 GitHub Releases 下载 DMG，或使用 Xcode 命令行工具与 Rust 1.85+ 从源码启动。
           </p>
         </div>
 
         <div class="segmented-bar" id="install-tabs" role="tablist" aria-label="Install options">
-          <button type="button" class="seg-btn is-active" role="tab" aria-selected="true" data-install="desktop" data-i18n="installTabDesktop">
+          <button type="button" class="seg-btn is-active" role="tab" aria-selected="true" data-install="dmg" data-i18n="installTabDmg">
+            下载 macOS DMG
+          </button>
+          <button type="button" class="seg-btn" role="tab" aria-selected="false" data-install="desktop" data-i18n="installTabDesktop">
             桌面端源码启动
           </button>
           <button type="button" class="seg-btn" role="tab" aria-selected="false" data-install="cli" data-i18n="installTabCli">

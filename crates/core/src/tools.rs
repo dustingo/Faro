@@ -181,7 +181,7 @@ impl<'a> LiveStreamEmitter<'a> {
             phase: "output".to_string(),
             message: clean_trimmed.to_string(),
             detail: self.is_stderr.then(|| "stderr".to_string()),
-            ts: crate::config::beijing_now().format("%H:%M:%S").to_string(),
+            ts: crate::config::local_now().format("%H:%M:%S").to_string(),
         });
         self.last_emit = Some(Instant::now());
         self.pending = None;

@@ -1016,9 +1016,11 @@ fn mix_cell_hash(
     }
 }
 
+pub type TerminalRowCell<'a> = (usize, char, Option<&'a [char]>, Flags, Rgba, bool, bool);
+
 pub fn batch_row_cells(
     row_idx: i32,
-    cells: &[(usize, char, Option<&[char]>, Flags, Rgba, bool, bool)],
+    cells: &[TerminalRowCell<'_>],
     batched_runs: &mut Vec<BatchedTextRun>,
 ) {
     let mut current: Option<BatchedTextRun> = None;
@@ -1512,10 +1514,10 @@ fn terminal_canvas_element(
                     ^ (cell_w.to_bits() as u64)
                     ^ ((cols_n as u64) << 16)
                     ^ (rows_n as u64);
-                let mut row_cells: Vec<(usize, char, Option<&[char]>, Flags, Rgba, bool, bool)> =
+                let mut row_cells: Vec<TerminalRowCell<'_>> =
                     Vec::with_capacity(cols_n);
 
-                for r in 0..rows_n {
+                for (r, row_cache) in shape_cache.iter_mut().enumerate().take(rows_n) {
                     let line = Line(r as i32 - display_offset);
                     let row = &grid[line];
                     row_cells.clear();
@@ -1628,7 +1630,6 @@ fn terminal_canvas_element(
                     if let Some(rect) = current_rect.take() {
                         rects.push(rect);
                     }
-                    let row_cache = &mut shape_cache[r];
                     if row_cache.fingerprint != Some(row_hash) {
                         batched_runs.clear();
                         batch_row_cells(r as i32, &row_cells, &mut batched_runs);
@@ -1904,7 +1905,7 @@ pub fn terminal_element(
         .update(run_id, font_size, is_light);
     let canvas_view = app.terminal_canvas_view.clone();
     if params_changed {
-        let _ = app.terminal_canvas_view.update(cx, |_, cx| cx.notify());
+        app.terminal_canvas_view.update(cx, |_, cx| cx.notify());
     }
 
     div()

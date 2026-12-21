@@ -191,6 +191,8 @@ select {
 .hero-cta-row {
   display: flex;
   justify-content: center;
+  flex-wrap: wrap;
+  gap: 10px;
 }
 
 .cta-primary {
@@ -209,6 +211,26 @@ select {
 
 .cta-primary:hover {
   filter: brightness(1.08);
+  transform: translateY(-1px);
+}
+
+.cta-secondary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 40px;
+  padding: 0 18px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--ink);
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  transition: transform 160ms var(--ease), border-color 160ms var(--ease), background 160ms var(--ease);
+}
+
+.cta-secondary:hover {
+  border-color: var(--border-strong);
   transform: translateY(-1px);
 }
 

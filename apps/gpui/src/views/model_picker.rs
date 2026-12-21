@@ -599,7 +599,19 @@ impl AppState {
                 body = body.child(empty);
             } else {
                 // Collect rows first so keyboard highlight index is exact
-                let mut rows_to_render: Vec<(bool, &'static str, String, String, String, String, bool, bool, bool, ModelRowAction)> = Vec::new();
+                type PickerRow = (
+                    bool,
+                    &'static str,
+                    String,
+                    String,
+                    String,
+                    String,
+                    bool,
+                    bool,
+                    bool,
+                    ModelRowAction,
+                );
+                let mut rows_to_render: Vec<PickerRow> = Vec::new();
                 enum Level1Item {
                     Head(String, Option<String>),
                     Row(usize),

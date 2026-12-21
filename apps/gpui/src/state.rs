@@ -362,6 +362,9 @@ pub struct AppState {
     pub composer_bounds: Rc<RefCell<Option<gpui::Bounds<gpui::Pixels>>>>,
     pub terminal_model_btn_bounds: Rc<RefCell<Option<gpui::Bounds<gpui::Pixels>>>>,
     pub textarea_heights: HashMap<String, f32>,
+    pub launch_at_login: bool,
+    pub update_checking: bool,
+    pub update_result: Option<Result<faro_core::http::ReleaseCheckResult, String>>,
     activity_wake_tx: async_channel::Sender<()>,
     toast_wake_tx: async_channel::Sender<()>,
 }
@@ -537,6 +540,9 @@ impl AppState {
             composer_bounds: Rc::new(RefCell::new(None)),
             terminal_model_btn_bounds: Rc::new(RefCell::new(None)),
             textarea_heights: HashMap::new(),
+            launch_at_login: crate::launch_agent::is_enabled(),
+            update_checking: false,
+            update_result: None,
             activity_wake_tx,
             toast_wake_tx,
         };
@@ -1105,7 +1111,7 @@ impl AppState {
                     } else {
                         effects.notify = false;
                         let view = self.terminal_canvas_view.clone();
-                        let _ = view.update(cx, |_, cx| cx.notify());
+                        view.update(cx, |_, cx| cx.notify());
                     }
                 } else {
                     // Trailing-edge repaint so the last chunk within the 16ms
@@ -1121,7 +1127,7 @@ impl AppState {
                                 this.terminal_flush_pending = false;
                                 this.terminal_last_notify = Instant::now();
                                 let view = this.terminal_canvas_view.clone();
-                                let _ = view.update(cx, |_, cx| cx.notify());
+                                view.update(cx, |_, cx| cx.notify());
                             });
                         })
                         .detach();
@@ -1143,6 +1149,11 @@ impl AppState {
                     self.schedule_terminal_cleanup(run_id, cx);
                 }
                 self.notify_terminal_canvas(cx);
+            }
+            BridgeEvent::UpdateChecked(res) => {
+                effects.sync_tray = false;
+                self.update_checking = false;
+                self.update_result = Some(res);
             }
             BridgeEvent::Toast(message) => {
                 effects.sync_tray = false;
@@ -1241,7 +1252,7 @@ impl AppState {
 
     pub fn notify_terminal_canvas(&self, cx: &mut Context<Self>) {
         let view = self.terminal_canvas_view.clone();
-        let _ = view.update(cx, |_, cx| cx.notify());
+        view.update(cx, |_, cx| cx.notify());
     }
 
     pub fn wake_toast_timer(&self) {

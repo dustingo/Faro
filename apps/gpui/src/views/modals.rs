@@ -913,7 +913,14 @@ impl AppState {
                             div()
                                 .text_size(px(13.))
                                 .text_color(pal.ink_secondary)
-                                .child(t_en(lang, "时间（北京时间）", "Time (UTC+8)")),
+                                .child({
+                                    let tz_label = faro_core::config::local_tz_label();
+                                    if lang == UiLanguage::En {
+                                        format!("Time (Local, {tz_label})")
+                                    } else {
+                                        format!("时间（本地时间 {tz_label}）")
+                                    }
+                                }),
                         )
                         .child(self.input_widget(
                             "create:time",

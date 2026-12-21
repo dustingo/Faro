@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, Duration, FixedOffset, NaiveDate, NaiveTime, TimeZone, Utc};
+use chrono::{DateTime, Duration, FixedOffset, Local, NaiveDate, NaiveTime, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_AGENT_PROMPT_MD: &str = include_str!("../../../config/prompts/agent_system.md");
@@ -17,6 +17,43 @@ pub fn load_agent_system_prompt(prompts_dir: Option<&Path>) -> String {
         .unwrap_or_else(|| DEFAULT_AGENT_PROMPT_MD.to_string())
 }
 
+pub fn local_tz() -> FixedOffset {
+    *Local::now().offset()
+}
+
+pub fn local_now() -> DateTime<FixedOffset> {
+    Local::now().fixed_offset()
+}
+
+pub fn format_local_sec(dt: DateTime<FixedOffset>) -> String {
+    dt.format("%Y-%m-%dT%H:%M:%S%:z").to_string()
+}
+
+pub fn local_today_str(now: DateTime<FixedOffset>) -> String {
+    now.format("%Y-%m-%d").to_string()
+}
+
+/// Human-readable offset label for a timezone (e.g. `UTC+8`, `UTC-5`, `UTC+5:30`, `UTC`).
+pub fn format_tz_label(offset: FixedOffset) -> String {
+    let secs = offset.local_minus_utc();
+    if secs == 0 {
+        return "UTC".to_string();
+    }
+    let sign = if secs > 0 { '+' } else { '-' };
+    let abs = secs.unsigned_abs();
+    let hours = abs / 3600;
+    let mins = (abs % 3600) / 60;
+    if mins == 0 {
+        format!("UTC{sign}{hours}")
+    } else {
+        format!("UTC{sign}{hours}:{mins:02}")
+    }
+}
+
+pub fn local_tz_label() -> String {
+    format_tz_label(local_tz())
+}
+
 pub fn beijing_tz() -> FixedOffset {
     FixedOffset::east_opt(8 * 3600).expect("valid +08:00 offset")
 }
@@ -26,11 +63,11 @@ pub fn beijing_now() -> DateTime<FixedOffset> {
 }
 
 pub fn format_beijing_sec(dt: DateTime<FixedOffset>) -> String {
-    dt.format("%Y-%m-%dT%H:%M:%S+08:00").to_string()
+    format_local_sec(dt)
 }
 
 pub fn beijing_today_str(now: DateTime<FixedOffset>) -> String {
-    now.format("%Y-%m-%d").to_string()
+    local_today_str(now)
 }
 
 /// 显式指定 date 时锁定 `[D-1 09:00, D 09:00)`（按 lookback_hours 回溯）；
@@ -42,24 +79,25 @@ pub fn resolve_window(
     schedule_hour: u32,
     schedule_minute: u32,
 ) -> Result<(String, DateTime<FixedOffset>, DateTime<FixedOffset>)> {
+    let tz = *now.offset();
     if let Some(d) = date_str {
         let day = NaiveDate::parse_from_str(d, "%Y-%m-%d")
             .with_context(|| format!("invalid date '{d}', expected YYYY-MM-DD"))?;
         let t = NaiveTime::from_hms_opt(schedule_hour, schedule_minute, 0)
             .with_context(|| format!("invalid schedule time {schedule_hour}:{schedule_minute}"))?;
-        let end = beijing_tz()
+        let end = tz
             .from_local_datetime(&day.and_time(t))
             .single()
-            .context("ambiguous Beijing local time")?;
+            .context("ambiguous local time")?;
         let start = end - Duration::hours(lookback_hours);
         return Ok((d.to_string(), start, end));
     }
-    let end = beijing_tz()
+    let end = tz
         .from_local_datetime(&now.naive_local())
         .single()
         .unwrap_or(now);
     let start = end - Duration::hours(lookback_hours);
-    Ok((beijing_today_str(now), start, end))
+    Ok((local_today_str(now), start, end))
 }
 
 /// 一条模型连接 = 一个可被 Bot 直接选用的凭据组合。
@@ -459,5 +497,23 @@ mod tests {
         assert_eq!(load_agent_system_prompt(Some(&dir)), DEFAULT_AGENT_PROMPT_MD);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn timezone_helpers_preserve_arbitrary_offsets() {
+        let ny = FixedOffset::west_opt(5 * 3600).unwrap();
+        let india = FixedOffset::east_opt(5 * 3600 + 30 * 60).unwrap();
+        let utc = FixedOffset::east_opt(0).unwrap();
+        assert_eq!(format_tz_label(beijing_tz()), "UTC+8");
+        assert_eq!(format_tz_label(ny), "UTC-5");
+        assert_eq!(format_tz_label(india), "UTC+5:30");
+        assert_eq!(format_tz_label(utc), "UTC");
+
+        let dt = ny.with_ymd_and_hms(2026, 12, 21, 9, 30, 0).unwrap();
+        assert_eq!(format_local_sec(dt), "2026-12-21T09:30:00-05:00");
+        let (date, start, end) = resolve_window(Some("2026-12-21"), dt, 24, 9, 0).unwrap();
+        assert_eq!(date, "2026-12-21");
+        assert_eq!(format_local_sec(end), "2026-12-21T09:00:00-05:00");
+        assert_eq!(format_local_sec(start), "2026-12-20T09:00:00-05:00");
     }
 }

@@ -1,4 +1,4 @@
-use crate::config::{beijing_now, RuntimePaths};
+use crate::config::{local_now, RuntimePaths};
 use crate::db::Database;
 use crate::models::BotRunRecord;
 use anyhow::Result;
@@ -47,7 +47,7 @@ pub fn emit_progress(
             phase: phase.to_string(),
             message: crate::privacy::text(&message.into()),
             detail: detail.map(|v| crate::privacy::text(&v)),
-            ts: beijing_now().format("%H:%M:%S").to_string(),
+            ts: local_now().format("%H:%M:%S").to_string(),
         });
     }
 }

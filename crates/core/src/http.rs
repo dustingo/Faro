@@ -13,7 +13,8 @@ use thiserror::Error;
 use tokio::net::lookup_host;
 use url::Url;
 
-pub const DEFAULT_USER_AGENT: &str = "Faro/0.2 (+https://github.com/KKKKhazix/AIHOT-inspired)";
+pub const DEFAULT_USER_AGENT: &str =
+    concat!("Faro/", env!("CARGO_PKG_VERSION"), " (+https://github.com/dustingo/Faro)");
 pub const DEFAULT_MAX_BYTES: usize = 10 * 1024 * 1024;
 
 #[derive(Debug, Error)]
@@ -353,6 +354,149 @@ impl HttpClient {
         }
         serde_json::from_str(&text).with_context(|| format!("invalid JSON response from {raw_url}"))
     }
+
+    /// Check GitHub Releases (including prereleases, excluding drafts) on user demand.
+    pub async fn check_github_release(
+        &self,
+        repo: &str,
+        current_version: &str,
+    ) -> Result<ReleaseCheckResult> {
+        let url = format!("https://api.github.com/repos/{repo}/releases?per_page=15");
+        let releases: Vec<GitHubRelease> = self
+            .get_json(
+                &url,
+                &[("accept", "application/vnd.github+json")],
+            )
+            .await?;
+        Ok(evaluate_github_releases(repo, current_version, &releases))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseCheckResult {
+    pub current: String,
+    pub latest: String,
+    pub update_available: bool,
+    pub release_url: String,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+struct GitHubRelease {
+    #[serde(default)]
+    tag_name: String,
+    #[serde(default)]
+    html_url: String,
+    #[serde(default)]
+    draft: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedVersion {
+    core: [u64; 3],
+    pre: Vec<PrePart>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PrePart {
+    Num(u64),
+    Text(String),
+}
+
+fn parse_semver(raw: &str) -> Option<ParsedVersion> {
+    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+    let without_build = trimmed.split('+').next().unwrap_or(trimmed);
+    let (core_str, pre_str) = match without_build.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (without_build, None),
+    };
+    let mut nums = core_str.split('.');
+    let major: u64 = nums.next()?.parse().ok()?;
+    let minor: u64 = nums.next().unwrap_or("0").parse().ok()?;
+    let patch: u64 = nums.next().unwrap_or("0").parse().ok()?;
+    if nums.next().is_some() {
+        return None;
+    }
+    let pre = pre_str
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            s.split('.')
+                .map(|part| match part.parse::<u64>() {
+                    Ok(n) => PrePart::Num(n),
+                    Err(_) => PrePart::Text(part.to_ascii_lowercase()),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(ParsedVersion {
+        core: [major, minor, patch],
+        pre,
+    })
+}
+
+pub fn compare_semver(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let (Some(pa), Some(pb)) = (parse_semver(a), parse_semver(b)) else {
+        return a.trim_start_matches(['v', 'V']).cmp(b.trim_start_matches(['v', 'V']));
+    };
+    match pa.core.cmp(&pb.core) {
+        Ordering::Equal => {}
+        ord => return ord,
+    }
+    match (pa.pre.is_empty(), pb.pre.is_empty()) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Greater,
+        (false, true) => Ordering::Less,
+        (false, false) => {
+            for (la, lb) in pa.pre.iter().zip(pb.pre.iter()) {
+                let ord = match (la, lb) {
+                    (PrePart::Num(x), PrePart::Num(y)) => x.cmp(y),
+                    (PrePart::Num(_), PrePart::Text(_)) => Ordering::Less,
+                    (PrePart::Text(_), PrePart::Num(_)) => Ordering::Greater,
+                    (PrePart::Text(x), PrePart::Text(y)) => x.cmp(y),
+                };
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            pa.pre.len().cmp(&pb.pre.len())
+        }
+    }
+}
+
+fn evaluate_github_releases(
+    repo: &str,
+    current_version: &str,
+    releases: &[GitHubRelease],
+) -> ReleaseCheckResult {
+    let current = current_version.trim().trim_start_matches(['v', 'V']).to_string();
+    let best = releases
+        .iter()
+        .filter(|r| !r.draft && !r.tag_name.trim().is_empty())
+        .max_by(|a, b| compare_semver(&a.tag_name, &b.tag_name));
+    match best {
+        Some(rel) => {
+            let latest = rel.tag_name.trim().trim_start_matches(['v', 'V']).to_string();
+            let update_available =
+                compare_semver(&latest, &current) == std::cmp::Ordering::Greater;
+            let release_url = if rel.html_url.trim().is_empty() {
+                format!("https://github.com/{repo}/releases")
+            } else {
+                rel.html_url.clone()
+            };
+            ReleaseCheckResult {
+                current,
+                latest,
+                update_available,
+                release_url,
+            }
+        }
+        None => ReleaseCheckResult {
+            latest: current.clone(),
+            current,
+            update_available: false,
+            release_url: format!("https://github.com/{repo}/releases"),
+        },
+    }
 }
 
 #[cfg(test)]
@@ -399,5 +543,41 @@ mod tests {
         let b = HttpClient::new(15, None, false).unwrap();
         assert_eq!(a.timeout, b.timeout);
         assert_eq!(a.allow_private, b.allow_private);
+    }
+
+    #[test]
+    fn semver_comparison_handles_prereleases_and_drafts() {
+        use std::cmp::Ordering;
+        assert_eq!(compare_semver("0.3.0-beta.1", "v0.3.0-beta.1"), Ordering::Equal);
+        assert_eq!(compare_semver("0.3.0-beta.2", "0.3.0-beta.1"), Ordering::Greater);
+        assert_eq!(compare_semver("0.3.0-beta.10", "0.3.0-beta.2"), Ordering::Greater);
+        assert_eq!(compare_semver("0.3.0", "0.3.0-beta.9"), Ordering::Greater);
+        assert_eq!(compare_semver("0.4.0-alpha.1", "0.3.9"), Ordering::Greater);
+
+        let releases = vec![
+            GitHubRelease {
+                tag_name: "v0.4.0".into(),
+                html_url: "https://github.com/dustingo/Faro/releases/tag/v0.4.0".into(),
+                draft: true,
+            },
+            GitHubRelease {
+                tag_name: "v0.3.0-beta.2".into(),
+                html_url: "https://github.com/dustingo/Faro/releases/tag/v0.3.0-beta.2".into(),
+                draft: false,
+            },
+            GitHubRelease {
+                tag_name: "v0.3.0-beta.1".into(),
+                html_url: "https://github.com/dustingo/Faro/releases/tag/v0.3.0-beta.1".into(),
+                draft: false,
+            },
+        ];
+        let res = evaluate_github_releases("dustingo/Faro", "0.3.0-beta.1", &releases);
+        assert!(res.update_available);
+        assert_eq!(res.latest, "0.3.0-beta.2");
+        assert!(res.release_url.ends_with("v0.3.0-beta.2"));
+
+        let empty = evaluate_github_releases("dustingo/Faro", "0.3.0-beta.1", &[]);
+        assert!(!empty.update_available);
+        assert_eq!(empty.latest, "0.3.0-beta.1");
     }
 }

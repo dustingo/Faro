@@ -155,7 +155,7 @@ async fn local_connection_drop_then_recovery_preserves_history() {
         let mut bytes = [0; 4096];
         for ok in [false, true] {
             let (mut stream, _) = listener.accept().await.unwrap();
-            stream.read(&mut bytes).await.unwrap();
+            let _ = stream.read(&mut bytes).await.unwrap();
             if ok {
                 stream
                     .write_all(
@@ -182,7 +182,6 @@ async fn local_connection_drop_then_recovery_preserves_history() {
                 severity: Severity::High,
                 require_windows: 1,
                 title_template: "HTTP 探针异常".into(),
-                ..Predicate::default()
             }],
             ..JudgeSpec::default()
         },

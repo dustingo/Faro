@@ -2153,7 +2153,7 @@ impl Database {
         let fails = prev + 1;
         let base = every_seconds.max(60) as i64;
         let delay = (base * (1i64 << fails.min(6))).min(3600);
-        let next = crate::config::format_beijing_sec(now + chrono::Duration::seconds(delay));
+        let next = crate::config::format_local_sec(now + chrono::Duration::seconds(delay));
         conn.execute(
             "INSERT INTO source_health (bot_id, source_id, consecutive_fails, next_attempt_at, last_error, updated_at)
              VALUES (?, ?, ?, ?, ?, ?)

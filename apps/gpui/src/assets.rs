@@ -35,7 +35,7 @@ pub fn rgba_into_render_image(
     if width == 0 || height == 0 || bgra.len() != (width * height * 4) as usize {
         return None;
     }
-    for px in bgra.as_chunks_mut::<4>().0 {
+    for px in bgra.chunks_exact_mut(4) {
         px.swap(0, 2);
     }
     let buffer = image::RgbaImage::from_raw(width, height, bgra)?;

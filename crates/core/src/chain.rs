@@ -10,7 +10,7 @@ use std::sync::Arc;
 use anyhow::Result;
 use serde::Serialize;
 
-use crate::config::{beijing_now, RuntimePaths};
+use crate::config::{local_now, RuntimePaths};
 use crate::db::Database;
 use crate::memory::{truncate_chars, ChainTriggerContext};
 use crate::models::{BotRecord, BotRunRecord, ChainTrigger};
@@ -65,7 +65,7 @@ fn emit_chain(cb: &Option<ChainCallback>, ev: ChainEvent) {
 }
 
 fn now_hms() -> String {
-    beijing_now().format("%H:%M:%S").to_string()
+    local_now().format("%H:%M:%S").to_string()
 }
 
 /// Validate a Bot's `chain_trigger` configuration: no self-link, upstream exists,

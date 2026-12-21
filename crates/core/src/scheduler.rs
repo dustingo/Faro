@@ -1,4 +1,4 @@
-use crate::config::{beijing_now, beijing_today_str, beijing_tz, format_beijing_sec, RuntimePaths};
+use crate::config::{format_local_sec, local_now, local_today_str, RuntimePaths};
 use crate::db::Database;
 use crate::models::{BotRunRecord, ScheduleRecord, SchedulerState};
 use crate::pipeline::{ensure_initialized, run_locked_bot, BotRunOptions};
@@ -130,7 +130,7 @@ pub fn is_schedule_due(
     hour: u32,
     minute: u32,
 ) -> Option<String> {
-    let tz = beijing_tz();
+    let tz = *now.offset();
     let today = now.date_naive();
     let target_time = NaiveTime::from_hms_opt(hour.min(23), minute.min(59), 0).unwrap();
     let today_target = tz
@@ -140,7 +140,7 @@ pub fn is_schedule_due(
     if now < today_target {
         return None;
     }
-    let today_str = beijing_today_str(now);
+    let today_str = local_today_str(now);
     if last_run_date == Some(today_str.as_str()) {
         None
     } else {
@@ -218,11 +218,11 @@ pub fn is_schedule_record_due(
 }
 
 pub fn list_schedules_with_next(db: &Database) -> anyhow::Result<Vec<ScheduleRecord>> {
-    let now = beijing_now();
+    let now = local_now();
     let mut schedules = db.list_schedules()?;
     for s in &mut schedules {
         s.next_run_at = next_schedule_run_for_record(now, s)
-            .map(format_beijing_sec)
+            .map(format_local_sec)
             .unwrap_or_default();
     }
     Ok(schedules)
@@ -251,7 +251,7 @@ pub fn current_scheduler_state(db: &Database, running_now: bool) -> anyhow::Resu
     let settings = db.get_settings()?;
     let last_run_date = db.get_last_scheduled_run_date()?;
     let next_dt = next_scheduled_run(
-        beijing_now(),
+        local_now(),
         settings.schedule_hour,
         settings.schedule_minute,
     );
@@ -260,7 +260,7 @@ pub fn current_scheduler_state(db: &Database, running_now: bool) -> anyhow::Resu
         hour: settings.schedule_hour,
         minute: settings.schedule_minute,
         last_run_date,
-        next_run_at: format_beijing_sec(next_dt),
+        next_run_at: format_local_sec(next_dt),
         running_now,
     })
 }
@@ -424,14 +424,14 @@ async fn execute_schedule(
         }
         if let Some(expected_date) = date_override.as_deref() {
             let catch_up = db.get_settings()?.schedule_catch_up_hours;
-            if is_schedule_record_due_with_catchup(beijing_now(), &sched, catch_up).as_deref()
+            if is_schedule_record_due_with_catchup(local_now(), &sched, catch_up).as_deref()
                 != Some(expected_date)
             {
                 return Ok((Vec::new(), None));
             }
         }
     }
-    let digest_date = date_override.unwrap_or_else(|| beijing_today_str(beijing_now()));
+    let digest_date = date_override.unwrap_or_else(|| local_today_str(local_now()));
     if automated && sched.last_run_date.as_deref() == Some(&digest_date) {
         return Ok((Vec::new(), None));
     }
@@ -541,7 +541,7 @@ async fn execute_schedule(
     } else {
         "ok"
     };
-    let now_iso = format_beijing_sec(beijing_now());
+    let now_iso = format_local_sec(local_now());
     if automated {
         if !pending {
             db.finish_scheduled_occurrence(&sched, &digest_date, &now_iso, status)?;
@@ -598,7 +598,7 @@ pub async fn run_scheduler_loop_with_callbacks<F>(
                 let max_idle_secs: u64 = if watch_active { 60 } else { 300 };
                 next_wait_secs = max_idle_secs;
 
-                let now = beijing_now();
+                let now = local_now();
                 let mut ran_any = false;
                 for sched in &schedules {
                     let Some(due_date) = is_schedule_record_due_with_catchup(
@@ -656,7 +656,7 @@ pub async fn run_scheduler_loop_with_callbacks<F>(
                     None
                 };
                 let active_list = refreshed.as_deref().unwrap_or(&schedules);
-                let now_after = if ran_any { beijing_now() } else { now };
+                let now_after = if ran_any { local_now() } else { now };
                 if let Some(earliest_secs) = active_list
                     .iter()
                     .filter_map(|s| next_schedule_run_for_record(now_after, s))
@@ -713,7 +713,7 @@ mod tests {
         let schedule = db
             .upsert_schedule("test", "Test", true, 0, 0, &[], &["bot".into()], created)
             .unwrap();
-        let today = beijing_today_str(beijing_now());
+        let today = local_today_str(local_now());
         assert!(db.start_schedule_attempt(&schedule, &today, "bot").unwrap());
 
         // The previous owner exited between launching the bot and recording a result.
@@ -779,7 +779,7 @@ mod tests {
 
     #[test]
     fn missed_schedule_catchup_handles_overnight_window_and_boundaries() {
-        let tz = beijing_tz();
+        let tz = crate::config::beijing_tz();
         let sched = sample_schedule(23, 0, "2026-04-01T10:00:00+08:00", Some("2026-04-08"));
 
         // Next morning 04:30 -> 5.5h after 23:00 on 2026-04-09 -> inside 6h window.

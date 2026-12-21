@@ -62,9 +62,8 @@ impl Adapter for BotFindingsAdapter {
                 .and_then(|v| v.as_u64())
                 .unwrap_or(200) as usize;
 
-            let cutoff = crate::config::format_beijing_sec(
-                ctx.now - chrono::Duration::seconds(within_seconds as i64),
-            );
+            let cutoff_dt = ctx.now - chrono::Duration::seconds(within_seconds as i64);
+            let cutoff = crate::config::format_local_sec(cutoff_dt);
 
             let findings = ctx.db.list_findings(&upstream, limit)?;
 
@@ -72,7 +71,11 @@ impl Adapter for BotFindingsAdapter {
                 .into_iter()
                 // Only findings inside the window; the table has no time filter
                 // on list_findings because the GUI wants "latest regardless".
-                .filter(|f| f.last_seen_at.as_str() >= cutoff.as_str())
+                .filter(|f| {
+                    chrono::DateTime::parse_from_rfc3339(&f.last_seen_at)
+                        .map(|ts| ts >= cutoff_dt)
+                        .unwrap_or_else(|_| f.last_seen_at.as_str() >= cutoff.as_str())
+                })
                 .map(|f| {
                     let sev_rank = match f.severity {
                         crate::models::Severity::Critical => 4.0,

@@ -1,4 +1,4 @@
-use crate::config::{beijing_now, format_beijing_sec, AppSettings};
+use crate::config::{format_local_sec, local_now, AppSettings};
 use crate::db::Database;
 use crate::http::HttpClient;
 use crate::models::{DeliveryResult, Finding, Severity};
@@ -964,7 +964,7 @@ pub async fn deliver_markdown_for_bot(
     bot_id: &str,
     dry_run: bool,
 ) -> anyhow::Result<Vec<DeliveryResult>> {
-    let now_iso = format_beijing_sec(beijing_now());
+    let now_iso = format_local_sec(local_now());
     let msg = NotificationMessage::from_markdown(
         bot_id,
         title,
@@ -1004,13 +1004,13 @@ pub(crate) async fn deliver_notification(
     };
 
     let mut results = Vec::new();
-    let now_beijing = beijing_now();
+    let now_local = local_now();
     let now_iso = if msg.sent_at.trim().is_empty() {
-        format_beijing_sec(now_beijing)
+        format_local_sec(now_local)
     } else {
         msg.sent_at.clone()
     };
-    let sent_ts = now_beijing.timestamp();
+    let sent_ts = now_local.timestamp();
     let bot_id = msg.bot_id.as_str();
     let digest_date = msg.digest_date.as_str();
 
