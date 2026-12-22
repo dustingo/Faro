@@ -816,35 +816,11 @@ impl AppState {
                 event: _,
                 schedule_id: _,
                 bot_ids: _,
-                error,
-                status,
+                error: _,
+                status: _,
             } => {
                 self.bridge.bootstrap();
                 self.bridge.refresh_entries();
-                if let Some(err) = error {
-                    self.toast(format!(
-                        "{}：{err}",
-                        crate::i18n::t(self.language, "定时计划执行失败")
-                    ));
-                } else if status.as_deref() == Some("failed") {
-                    self.toast(crate::i18n::t_en(
-                        self.language,
-                        "定时计划失败，请查看计划状态",
-                        "Schedule failed; check its status",
-                    ));
-                } else if status.as_deref() == Some("partial") {
-                    self.toast(crate::i18n::t_en(
-                        self.language,
-                        "定时计划部分完成，请查看运行记录",
-                        "Schedule partially completed; check run records",
-                    ));
-                } else if status.as_deref() == Some("ok") {
-                    self.toast(crate::i18n::t_en(
-                        self.language,
-                        "定时计划已自动执行并更新最新结果",
-                        "Schedule ran automatically and updated results",
-                    ));
-                }
             }
             BridgeEvent::AgentClis(result) => {
                 effects.sync_tray = false;
@@ -998,7 +974,6 @@ impl AppState {
             BridgeEvent::ScheduleExecuted(result) => match result {
                 Ok(payload) => {
                     self.bots = payload.bots;
-                    let schedules_for_status = payload.schedules.clone();
                     self.schedules = payload.schedules;
                     self.status = Some(payload.status);
                     self.scheduler = Some(payload.scheduler);
@@ -1007,28 +982,6 @@ impl AppState {
                     }
                     self.touch_data();
                     self.bridge.refresh_entries();
-                    let status = schedules_for_status
-                        .iter()
-                        .find(|s| s.last_status.is_some())
-                        .and_then(|s| s.last_status.clone());
-                    let label = if status.as_deref() == Some("failed") {
-                        "调度失败"
-                    } else if status.as_deref() == Some("partial") {
-                        "调度部分完成"
-                    } else {
-                        "调度完成"
-                    };
-                    if payload.runs.len() == 1 {
-                        let bot_name = self
-                            .bots
-                            .iter()
-                            .find(|b| b.id == payload.runs[0].bot_id)
-                            .map(|b| b.name.clone())
-                            .unwrap_or_else(|| payload.runs[0].bot_id.clone());
-                        self.toast(format!("{label}：「{bot_name}」"));
-                    } else {
-                        self.toast(format!("{label}，共运行 {} 个 Bot", payload.runs.len()));
-                    }
                 }
                 Err(err) => self.toast(format!(
                     "{}：{err}",

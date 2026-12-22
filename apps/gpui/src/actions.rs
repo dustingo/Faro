@@ -181,23 +181,9 @@ impl AppState {
                 if active_same && self.selected_snapshot.is_none() {
                     self.expanded_finding_id = None;
                 }
-                let status_label = match res.run.status.as_str() {
-                    "failed" => t_en(self.language, "运行失败", "Run failed"),
-                    "partial" => t_en(self.language, "部分完成", "Partially complete"),
-                    _ => t_en(self.language, "运行完成", "Run completed"),
-                };
-                let detail = res
-                    .run
-                    .error
-                    .clone()
-                    .filter(|e| !e.trim().is_empty())
-                    .unwrap_or_else(|| res.run.output.summary.clone());
-                self.toast(format!("{status_label}：{detail}"));
             }
             Err(err) => {
-                if err.contains("手动停止") {
-                    self.toast(t(self.language, "任务已停止"));
-                } else {
+                if !err.contains("手动停止") {
                     self.toast(format!(
                         "{}: {err}",
                         t_en(self.language, "运行失败", "Run failed")
@@ -254,10 +240,6 @@ impl AppState {
                 );
                 self.mark_bot_running(&ev.to_bot_id, Some(now));
                 self.run_logs.insert(ev.to_bot_id.clone(), Vec::new());
-                self.toast(format!(
-                    "⚡ 「{}」→「{}」：{}",
-                    ev.from_bot_name, ev.to_bot_name, ev.reason
-                ));
                 let from_id = ev.from_bot_id.clone();
                 delay(cx, 1450, move |this, cx| {
                     if let Some(cur) = this.active_relays.get_mut(&edge_key) {
@@ -1610,11 +1592,6 @@ impl AppState {
     }
 
     pub fn run_schedule(&mut self, schedule_id: &str, cx: &mut Context<Self>) {
-        self.toast(t_en(
-            self.language,
-            "正在执行定时计划...",
-            "Running schedule...",
-        ));
         self.bridge.execute_schedule_now(schedule_id.to_string());
         cx.notify();
     }
