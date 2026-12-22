@@ -1371,6 +1371,8 @@ impl AppState {
         let vw = window.viewport_size().width.as_f32();
         let vh = window.viewport_size().height.as_f32();
         let w = 850.0_f32.min(vw * 0.94);
+        let max_sheet_h = (vh * 0.88).max(320.0);
+        let sheet_h = history_sheet_height(records.len(), vh);
         let rows = render_run_rows(
             self,
             &records,
@@ -1383,7 +1385,8 @@ impl AppState {
         let sheet = div()
             .id("history-sheet")
             .w(px(w))
-            .max_h(px(vh * 0.88))
+            .h(px(sheet_h))
+            .max_h(px(max_sheet_h))
             .rounded(px(20.))
             .border_1()
             .border_color(pal.sheet_border)
@@ -1398,6 +1401,7 @@ impl AppState {
             })
             .child(
                 div()
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_between()
@@ -1454,8 +1458,10 @@ impl AppState {
                     .flex_col()
                     .flex_1()
                     .min_h(px(0.))
-                    .h(px((vh * 0.88 - 84.0).max(240.0)))
+                    .w_full()
+                    .overflow_hidden()
                     .px(px(12.))
+                    .pt(px(10.))
                     .pb(px(12.))
                     .child(rows),
             );
@@ -1478,6 +1484,16 @@ impl AppState {
                 .into_any_element(),
         )
     }
+}
+
+fn history_sheet_height(record_count: usize, viewport_height: f32) -> f32 {
+    let max_h = (viewport_height * 0.88).max(320.0);
+    let desired = if record_count == 0 {
+        260.0
+    } else {
+        (record_count as f32 * 104.0) + 96.0
+    };
+    desired.clamp(260.0, max_h)
 }
 
 fn self_opt(
@@ -1720,6 +1736,13 @@ mod tests {
                 String::new()
             )
         );
+    }
+
+    #[test]
+    fn history_sheet_height_provides_concrete_bounds_for_virtual_list() {
+        assert_eq!(history_sheet_height(0, 900.0), 260.0);
+        assert_eq!(history_sheet_height(3, 900.0), 408.0);
+        assert_eq!(history_sheet_height(50, 900.0), 792.0);
     }
 }
 

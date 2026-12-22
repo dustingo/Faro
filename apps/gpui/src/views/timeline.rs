@@ -257,6 +257,9 @@ pub fn render_bot_content(
         .child(icons::icon("chevronDown", 14., pal.ink_muted))
         .on_click(cx.listener(|this, _ev, _window, cx| {
             if let Some(bot) = this.active_bot() {
+                if this.entries.is_empty() {
+                    this.bridge.refresh_entries();
+                }
                 let current = this.current_run_for(&bot);
                 let records: Vec<&RunEntry> =
                     this.entries.iter().filter(|e| e.bot_id == bot.id).collect();

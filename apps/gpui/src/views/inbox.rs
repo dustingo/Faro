@@ -688,9 +688,12 @@ fn render_run_rows_cached(
 
     div()
         .relative()
+        .flex()
+        .flex_col()
         .flex_1()
         .min_h(px(0.))
         .w_full()
+        .h_full()
         .child(vlist)
         .child(Scrollbar::vertical(&scroll_handle))
         .into_any_element()
