@@ -949,17 +949,33 @@ pub async fn notify(
         }
 
         let mut deliverable = Vec::new();
+        let mut skipped_cooldown_minutes: Option<u32> = None;
         for finding in findings {
             for route in &routes {
                 if finding.severity < route.min_severity {
                     continue;
                 }
-                let already_sent = match route.dedupe.as_str() {
-                    "day" => sent_today,
-                    "fingerprint" if !opts.dry_run => {
-                        db.finding_delivery_seen(&finding.id, &channel, &finding.fingerprint)?
+                let already_sent = if route.dedupe == "day" {
+                    sent_today
+                } else if route.cooldown_minutes > 0 && !opts.dry_run {
+                    match db.latest_finding_delivery_at(&finding.id, &channel)? {
+                        Some(last_sent)
+                            if is_in_cooldown(last_sent, now, route.cooldown_minutes) =>
+                        {
+                            skipped_cooldown_minutes = Some(
+                                skipped_cooldown_minutes
+                                    .map_or(route.cooldown_minutes, |prev| {
+                                        prev.max(route.cooldown_minutes)
+                                    }),
+                            );
+                            true
+                        }
+                        _ => false,
                     }
-                    _ => false,
+                } else if route.dedupe == "fingerprint" && !opts.dry_run {
+                    db.finding_delivery_seen(&finding.id, &channel, &finding.fingerprint)?
+                } else {
+                    false
                 };
                 if !already_sent {
                     deliverable.push(finding);
@@ -968,6 +984,13 @@ pub async fn notify(
             }
         }
         if deliverable.is_empty() {
+            if let Some(mins) = skipped_cooldown_minutes {
+                results.push(crate::models::DeliveryResult {
+                    channel_id: channel.clone(),
+                    status: "skipped_cooldown".to_string(),
+                    detail: format!("同规则冷却中（{mins} 分钟内已推送）"),
+                });
+            }
             continue;
         }
 
@@ -1003,6 +1026,15 @@ pub async fn notify(
     }
 
     Ok(results)
+}
+
+fn is_in_cooldown(
+    last_sent: chrono::DateTime<chrono::FixedOffset>,
+    now: chrono::DateTime<chrono::FixedOffset>,
+    cooldown_minutes: u32,
+) -> bool {
+    cooldown_minutes > 0
+        && now.signed_duration_since(last_sent) < Duration::minutes(cooldown_minutes as i64)
 }
 
 // ============================================================================

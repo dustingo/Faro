@@ -3560,6 +3560,7 @@ async fn always_mode_delivers_normal_cli_and_agent_reports_and_respects_day_dedu
             dedupe: "none".into(),
             mode: "always".into(),
             throttle_per_hour: 0,
+            cooldown_minutes: 0,
         }],
     };
     db.upsert_bot_with_spec(
@@ -3638,6 +3639,7 @@ printf '%s\n' '{"type":"result","session_id":"s-1","result":"今日竞品动态�
             dedupe: "none".into(),
             mode: "always".into(),
             throttle_per_hour: 0,
+            cooldown_minutes: 0,
         }],
     };
     db.upsert_bot_with_spec(
@@ -3683,6 +3685,143 @@ printf '%s\n' '{"type":"result","session_id":"s-2","result":"无变化。\n\n<!-
     assert_eq!(agent_v["card"]["schema"], "2.0");
     assert_eq!(agent_v["card"]["header"]["template"], "green");
     assert!(agent_v.to_string().contains("今日竞品动态正常汇总"));
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn alert_cooldown_suppresses_changing_fingerprints_allows_escalation_and_resumes_after_expiry() {
+    use faro_core::models::RouteSpec;
+
+    let dir = temp_dir("alert_cooldown");
+    let paths = RuntimePaths::from_data_dir(&dir);
+    let db = Database::open(&paths.db_path).unwrap();
+    let now_str = "2026-12-22T15:00:00+08:00";
+
+    // Expect 3 actual deliveries:
+    // 1) Initial High alert (ccu_drop = 1200)
+    // 2) Escalated Critical alert during cooldown (ccu_drop = 2600 -> different finding.id)
+    // 3) Repeat High alert after cooldown expires (backdated sent_at)
+    let (url, server) = http_fixture(vec![
+        ("200 OK", r#"{"code":0}"#),
+        ("200 OK", r#"{"code":0}"#),
+        ("200 OK", r#"{"code":0}"#),
+    ])
+    .await;
+    db.save_settings(
+        &AppSettings {
+            allow_private_network: true,
+            delivery_targets: vec![faro_core::config::DeliveryTarget {
+                id: "dt_alert".into(),
+                name: "告警群".into(),
+                channel: "generic".into(),
+                url,
+                enabled: true,
+                ..Default::default()
+            }],
+            ..AppSettings::default()
+        },
+        now_str,
+    )
+    .unwrap();
+
+    let make_spec = |drop_val: f64, note: &str| BotSpec {
+        sources: vec![SourceSpec {
+            id: "ccu".into(),
+            adapter: "test".into(),
+            params: json!({
+                "samples": [{"subject": "online-ccu", "ccu_drop": drop_val, "note": note}]
+            }),
+            ..SourceSpec::default()
+        }],
+        judge: JudgeSpec {
+            predicates: vec![
+                Predicate {
+                    metric: "ccu_drop".into(),
+                    op: CompareOp::Gt,
+                    value: 1000.0,
+                    severity: Severity::High,
+                    require_windows: 1,
+                    title_template: "CCU 跌幅超过 1000".into(),
+                },
+                Predicate {
+                    metric: "ccu_drop".into(),
+                    op: CompareOp::Gt,
+                    value: 2000.0,
+                    severity: Severity::Critical,
+                    require_windows: 1,
+                    title_template: "CCU 跌幅超过 2000（严重）".into(),
+                },
+            ],
+            ..JudgeSpec::default()
+        },
+        routes: vec![RouteSpec {
+            min_severity: Severity::High,
+            channels: vec!["dt_alert".into()],
+            dedupe: "fingerprint".into(),
+            mode: "alerts".into(),
+            cooldown_minutes: 30,
+            ..RouteSpec::default()
+        }],
+    };
+
+    let save = |spec: &BotSpec| {
+        db.upsert_bot_with_spec(
+            "ccu_watch",
+            "CCU 监控",
+            "",
+            "custom",
+            true,
+            &BotConfig::default(),
+            Some(spec),
+            now_str,
+        )
+        .unwrap();
+    };
+
+    let opts = BotRunOptions {
+        date: Some("2026-12-22".into()),
+        ..BotRunOptions::default()
+    };
+
+    // 1) First High alert -> sent
+    save(&make_spec(1200.0, "run-1"));
+    let r1 = run_bot(&db, &paths, "ccu_watch", &opts).await.unwrap();
+    assert_eq!(r1.deliveries.len(), 1);
+    assert_eq!(r1.deliveries[0].status, "sent");
+
+    // 2) Second High alert immediately after with DIFFERENT value/note (different fingerprint!)
+    //    -> suppressed by 30-min cooldown!
+    save(&make_spec(1350.0, "run-2"));
+    let r2 = run_bot(&db, &paths, "ccu_watch", &opts).await.unwrap();
+    assert_eq!(r2.deliveries.len(), 1);
+    assert_eq!(r2.deliveries[0].status, "skipped_cooldown");
+
+    // 3) Escalation to Critical (ccu_drop = 2600): High is still in cooldown,
+    //    but Critical has a distinct finding.id -> delivered immediately!
+    save(&make_spec(2600.0, "run-3"));
+    let r3 = run_bot(&db, &paths, "ccu_watch", &opts).await.unwrap();
+    assert_eq!(r3.deliveries.len(), 1);
+    assert_eq!(r3.deliveries[0].status, "sent");
+
+    // 4) Simulate cooldown expiry by backdating finding_deliveries.sent_at by 45 minutes,
+    //    then re-run with the exact same sample as run-1 (identical fingerprint!) -> delivered again!
+    let expired = faro_core::config::format_local_sec(
+        faro_core::config::local_now() - chrono::Duration::minutes(45),
+    );
+    let conn = rusqlite::Connection::open(&paths.db_path).unwrap();
+    conn.execute("UPDATE finding_deliveries SET sent_at = ?", [&expired])
+        .unwrap();
+    drop(conn);
+
+    save(&make_spec(1200.0, "run-1"));
+    let r4 = run_bot(&db, &paths, "ccu_watch", &opts).await.unwrap();
+    assert_eq!(r4.deliveries.len(), 1);
+    assert_eq!(r4.deliveries[0].status, "sent");
+
+    let bodies = server.await.unwrap();
+    assert_eq!(bodies.len(), 3);
+    assert!(bodies[1].contains("2000"));
 
     let _ = std::fs::remove_dir_all(dir);
 }

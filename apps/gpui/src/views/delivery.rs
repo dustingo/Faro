@@ -605,6 +605,93 @@ impl AppState {
                     pal,
                     sev_select,
                 ));
+
+                let cooldown_label = alert_cooldown_label(lang, &route);
+                let bot_id_cd = bot_id.to_string();
+                let spec_cd = spec.clone();
+                let cooldown_select = self.select_control(
+                    "route-cooldown",
+                    cooldown_label,
+                    move || {
+                        let presets: [(&str, u32, &str, String); 6] = [
+                            (
+                                "fingerprint",
+                                0,
+                                "fingerprint",
+                                t_en(lang, "不限冷却（仅按内容指纹去重）", "No cooldown (content fingerprint only)").to_string(),
+                            ),
+                            (
+                                "15m",
+                                15,
+                                "fingerprint",
+                                t_en(lang, "15 分钟内不重复", "At most once per 15 minutes").to_string(),
+                            ),
+                            (
+                                "30m",
+                                30,
+                                "fingerprint",
+                                t_en(lang, "30 分钟内不重复", "At most once per 30 minutes").to_string(),
+                            ),
+                            (
+                                "60m",
+                                60,
+                                "fingerprint",
+                                t_en(lang, "1 小时内不重复", "At most once per hour").to_string(),
+                            ),
+                            (
+                                "360m",
+                                360,
+                                "fingerprint",
+                                t_en(lang, "6 小时内不重复", "At most once per 6 hours").to_string(),
+                            ),
+                            (
+                                "day",
+                                0,
+                                "day",
+                                t_en(lang, "每天最多推送一次", "At most once per day").to_string(),
+                            ),
+                        ];
+                        presets
+                            .into_iter()
+                            .map(|(val, mins, dedupe, label)| {
+                                let bot_id_cb = bot_id_cd.clone();
+                                let spec_local = spec_cd.clone();
+                                let dedupe_str = dedupe.to_string();
+                                crate::state::DropdownOption {
+                                    value: val.to_string(),
+                                    label,
+                                    on_select: std::rc::Rc::new(move |this: &mut AppState, cx| {
+                                        if let Some(d) = this.edit_draft.as_mut().filter(|d| d.bot_id == bot_id_cb) {
+                                            let s = d.spec.get_or_insert_with(|| spec_local.clone());
+                                            if s.routes.is_empty() { s.routes.push(RouteSpec::default()); }
+                                            s.routes[0].cooldown_minutes = mins;
+                                            s.routes[0].dedupe = dedupe_str.clone();
+                                        }
+                                        cx.notify();
+                                    }),
+                                }
+                            })
+                            .collect()
+                    },
+                    cx,
+                );
+                section = section.child(ui::field_wrap(
+                    t_en(lang, "重复告警冷却", "Repeat alert cooldown"),
+                    pal,
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .child(cooldown_select)
+                        .child(ui::hint_text(
+                            t_en(
+                                lang,
+                                "按「规则 + 对象 + 级别」冷却，避免持续异常刷屏；级别升级或新异常仍会立即推送。",
+                                "Cools down per rule, subject, and severity to prevent alert storms; escalations and new issues still fire immediately.",
+                            ),
+                            pal,
+                        )),
+                ));
             }
         }
 
@@ -925,5 +1012,44 @@ fn set_bot_delivery_channels(
         if let Some(route) = s.routes.first_mut() {
             route.channels = kept;
         }
+    }
+}
+
+fn alert_cooldown_label(lang: UiLanguage, route: &RouteSpec) -> String {
+    if route.dedupe == "day" {
+        t_en(lang, "每天最多推送一次", "At most once per day").to_string()
+    } else {
+        match route.cooldown_minutes {
+            0 => t_en(lang, "不限冷却（仅按内容指纹去重）", "No cooldown (content fingerprint only)").to_string(),
+            15 => t_en(lang, "15 分钟内不重复", "At most once per 15 minutes").to_string(),
+            30 => t_en(lang, "30 分钟内不重复", "At most once per 30 minutes").to_string(),
+            60 => t_en(lang, "1 小时内不重复", "At most once per hour").to_string(),
+            360 => t_en(lang, "6 小时内不重复", "At most once per 6 hours").to_string(),
+            mins => {
+                if lang == UiLanguage::En {
+                    format!("At most once per {mins} minutes")
+                } else {
+                    format!("{mins} 分钟内不重复")
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alert_cooldown_label_formats_presets_and_custom_minutes() {
+        let mut r = RouteSpec::default();
+        assert!(alert_cooldown_label(UiLanguage::Zh, &r).contains("不限冷却"));
+        r.cooldown_minutes = 30;
+        assert_eq!(alert_cooldown_label(UiLanguage::Zh, &r), "30 分钟内不重复");
+        assert_eq!(alert_cooldown_label(UiLanguage::En, &r), "At most once per 30 minutes");
+        r.cooldown_minutes = 90;
+        assert_eq!(alert_cooldown_label(UiLanguage::Zh, &r), "90 分钟内不重复");
+        r.dedupe = "day".into();
+        assert_eq!(alert_cooldown_label(UiLanguage::Zh, &r), "每天最多推送一次");
     }
 }

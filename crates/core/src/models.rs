@@ -662,6 +662,10 @@ pub struct RouteSpec {
     #[serde(default = "default_route_mode")]
     pub mode: String,
     pub throttle_per_hour: u32,
+    /// Minimum minutes between repeat alerts for the same `(finding.id, channel)` in `"alerts"` mode.
+    /// `0` disables time-based cooldown and falls back to `dedupe` (`fingerprint` / `day` / `none`).
+    #[serde(default)]
+    pub cooldown_minutes: u32,
 }
 
 fn default_route_mode() -> String {
@@ -682,6 +686,7 @@ impl Default for RouteSpec {
             dedupe: "fingerprint".to_string(),
             mode: default_route_mode(),
             throttle_per_hour: 0,
+            cooldown_minutes: 0,
         }
     }
 }

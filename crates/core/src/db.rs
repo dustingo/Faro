@@ -2086,6 +2086,33 @@ impl Database {
         Ok(exists.is_some())
     }
 
+    /// Return the most recent delivery timestamp for `(finding_id, channel)` across all fingerprints,
+    /// parsed as RFC 3339 so comparisons stay accurate even across timezone offset changes.
+    pub fn latest_finding_delivery_at(
+        &self,
+        finding_id: &str,
+        channel: &str,
+    ) -> Result<Option<chrono::DateTime<chrono::FixedOffset>>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT sent_at FROM finding_deliveries
+             WHERE finding_id = ? AND channel = ?
+             ORDER BY sent_at DESC
+             LIMIT 20",
+        )?;
+        let rows = stmt.query_map(params![finding_id, channel], |r| r.get::<_, String>(0))?;
+        let mut latest: Option<chrono::DateTime<chrono::FixedOffset>> = None;
+        for row in rows {
+            let raw = row?;
+            if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(raw.trim()) {
+                if latest.is_none_or(|prev| dt.timestamp() > prev.timestamp()) {
+                    latest = Some(dt);
+                }
+            }
+        }
+        Ok(latest)
+    }
+
     pub fn record_finding_delivery(
         &self,
         finding_id: &str,
