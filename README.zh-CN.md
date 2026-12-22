@@ -102,4 +102,5 @@ FARO_DATA_DIR="$(mktemp -d)"
 - [产品设计说明](docs/product-direction.md)
 - [架构概览](docs/10-architecture-overview.md)
 - [指标与判定规则](docs/metrics-and-rules.md)
+- [实战技巧与编排方案](docs/recipes.md)
 - [日常运维指南](docs/operations.md)
