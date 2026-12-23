@@ -487,10 +487,12 @@ select {
   border: 1px solid var(--app-line);
 }
 
+.bot-avatar img,
 .bot-avatar svg {
   display: block;
   width: 100%;
   height: 100%;
+  object-fit: cover;
 }
 
 .rail-bot-meta {
@@ -1340,6 +1342,30 @@ select {
 .inbox-tab.is-active {
   background: var(--app-active-bg);
   color: var(--app-ink);
+}
+
+.inbox-filter-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.inbox-bot-select {
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--app-line);
+  background: var(--app-panel-bg);
+  color: var(--app-ink);
+  font-size: 0.8125rem;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.inbox-bot-select:focus {
+  outline: none;
+  border-color: var(--app-line-strong);
 }
 
 .inbox-list {

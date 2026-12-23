@@ -46,6 +46,22 @@ FARO_DB="$restore/faro.db" ./target/release/faro --data-dir "$restore" schedules
 
 核对后退出旧实例，把原数据目录整体改名保留，再将已验证的恢复目录放回原位置。不要混用不同备份的 `-wal`、`-shm` 文件。若是自定义路径，同步核对实际数据库文件名。启动 GUI 前检查补跑窗口及启用的计划，避免恢复后重复对外写入。
 
+## 运行记录查询与配置导出/导入
+
+除桌面端外，也可以通过 `faro-cli` 直接检索历史运行或跨设备分享 Bot 与联动链配置：
+
+```bash
+# 查看最近运行记录（支持按 Bot / 状态筛选，--json 便于脚本消费）
+./target/release/faro runs list --bot mac_disk_check --limit 20
+./target/release/faro runs show 72 --json
+
+# 导出单个 Bot 或整条联动链（默认自动剥离明文密钥，保留 ${VAR} 与 op:// 引用）
+./target/release/faro bots export mac_disk_check --chain -o disk-chain.json
+
+# 导入到当前或新工作区（冲突时可附加 --overwrite，或在桌面端左侧 Bots 栏点击导入图标）
+./target/release/faro bots import disk-chain.json
+```
+
 ## 凭据和记录
 
 - Faro 将 `faro.db`（含 `-wal` / `-shm`）与导出的 JSON 文件权限收紧为 `0600`（仅当前用户可读），数据目录收紧为 `0700`，不再在常规保存或启动时读写 macOS 钥匙串，因此 GUI 和 CLI 均无密码弹窗。

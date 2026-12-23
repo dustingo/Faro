@@ -1,113 +1,17 @@
-const AVATARS = {
-  fox: {
-    bg: "#3f2922",
-    pal: {
-      O: "#161412", C: "#d97a45", c: "#ae592d", W: "#f2ece1", I: "#f5ccb0",
-      D: "#3b2822", B: "#261c19", E: "#141214", e: "#ffffff", K: "#e88a78",
-      S: "#bd583a", s: "#8a3c25",
-    },
-    rows: [
-      "..OO..........OO..", ".ODDO........ODDO.", ".ODIOO......OOIDO.",
-      ".OCIIOOOOOOOOIICO.", ".OCcCCCCCCCCCCcCO.", ".OCCeEOCCCCeEOCCO.",
-      ".OCCEECCCCCCEECCO.", ".OCWWCKWWWWKCWWCO.", "..OOWWWWBBWWWWOO..",
-      "..OCWWWWWWWWWWCO..", "...OOcCCCCCCcOO...",
-    ],
-  },
-  owl: {
-    bg: "#263348",
-    pal: {
-      O: "#161412", C: "#4e6488", c: "#374966", W: "#f2ece1", D: "#2d3b54",
-      B: "#ebb248", E: "#141214", e: "#ffffff", K: "#d48b90",
-      S: "#4c7eb8", s: "#325884",
-    },
-    rows: [
-      ".OOO..........OOO.", ".ODcOO......OOcDO.", ".OCCCOOOOOOOOCCCO.",
-      ".OCcCCCCCCCCCCcCO.", ".OCCWWWWCCWWWWCCO.", ".OCWWeEOCCOWWeECO.",
-      ".OCWWEEOBBOEEWWCO.", ".OCKWWWWBBWWWWKCO.", ".OCCWWWWWWWWWWCCO.",
-      "..OCCCCCCCCCCCCO..", "..OOcCCCCCCCCcOO..",
-    ],
-  },
-  shiba: {
-    bg: "#422b31",
-    pal: {
-      O: "#161412", C: "#d89c52", c: "#af7835", W: "#f2ece1", I: "#f2d6b6",
-      B: "#261d18", E: "#141214", e: "#ffffff", K: "#ea8f9a",
-      S: "#c96879", s: "#944553",
-    },
-    rows: [
-      "..OO..........OO..", ".OCcO........OcCO.", ".OCIOOOOOOOOOOICO.",
-      ".OCcCCCCCCCCCCcCO.", ".OCCWWCCCCCCWWCCO.", ".OCCeEOCCCCeEOCCO.",
-      ".OCCEECCCCCCEECCO.", ".OCWWCKWBBWKCWWCO.", ".OCWWWWWWWWWWWWCO.",
-      "..OOWWWWWWWWWWOO..", "...OOcCCCCCCcOO...",
-    ],
-  },
-  cat: {
-    bg: "#213336",
-    pal: {
-      O: "#161412", C: "#3b424c", c: "#272c34", W: "#f2ece1", I: "#e696a4",
-      B: "#ea95a4", E: "#141214", e: "#ffffff", K: "#d48594",
-      S: "#39918b", s: "#256662",
-    },
-    rows: [
-      "..OO..........OO..", ".OCIO........OICO.", ".OCIIOOOOOOOOIICO.",
-      ".OCcCCCCCCCCCCcCO.", ".OCCCCCCCCCCCCCCO.", ".OCCeEOCCCCeEOCCO.",
-      ".OCCEECCCCCCEECCO.", ".OCKCCCCBBCCCCKCO.", "..OCCCCWWWWCCCCO..",
-      "..OCCcCCCCCCcCCO..", "...OOOOOOOOOOOO...",
-    ],
-  },
-  bear: {
-    bg: "#26382b",
-    pal: {
-      O: "#161412", C: "#8d6245", c: "#69452e", W: "#f2ece1", I: "#d4ab87",
-      B: "#241914", E: "#141214", e: "#ffffff", K: "#d68d85",
-      S: "#5d9168", s: "#3f6948",
-    },
-    rows: [
-      "..OOOO......OOOO..", ".OCIIOO....OOIICO.", ".OCIIOOOOOOOOIICO.",
-      ".OCcCCCCCCCCCCcCO.", ".OCCCCCCCCCCCCCCO.", ".OCCeEOCCCCeEOCCO.",
-      ".OCCEECCCCCCEECCO.", ".OCKCCWWBBWWCCKCO.", ".OCCCCWWWWWWCCCCO.",
-      "..OCCcWWWWWWcCCO..", "...OOCCCCCCCCOO...",
-    ],
-  },
-  panda: {
-    bg: "#382736",
-    pal: {
-      O: "#161412", C: "#edeae4", c: "#cdc7be", W: "#f2ece1", D: "#262328",
-      B: "#1e1b20", E: "#141214", e: "#ffffff", K: "#df8fa2",
-      S: "#965d83", s: "#683b59",
-    },
-    rows: [
-      "..OOOO......OOOO..", ".ODDDDO....ODDDDO.", ".ODDDDOOOOOODDDDO.",
-      ".OCcCCCCCCCCCCcCO.", ".OCCCCCCCCCCCCCCO.", ".OCDDDeCCCCeDDDCO.",
-      ".OCDDDECCCCEDDDCO.", ".OCKCCCDDBBDCCKCO.", ".OCCCCWWWWWWCCCCO.",
-      "..OCCcWWWWWWcCCO..", "...OOCCCCCCCCOO...",
-    ],
-  },
-};
-
-const COLLAR = ["..OOSSSSSSSSSSOO..", "..OSSSSssssSSSSO..", "..OOCCSSssSSCCOO.."];
+const AVATAR_IDS = new Set([
+  "ink-blue",
+  "warm-terracotta",
+  "silver-lilac",
+  "teal-night",
+  "rose-noon",
+  "golden-hour",
+  "soft-sage",
+  "plum-dusk",
+]);
 
 function renderAvatarSvg(key) {
-  const spec = AVATARS[key] || AVATARS.fox;
-  const rows = [...spec.rows, ...COLLAR];
-  const rects = [`<rect width="18" height="18" fill="${spec.bg}"/>`];
-  for (let y = 0; y < rows.length; y++) {
-    const row = rows[y];
-    let x = 0;
-    while (x < row.length) {
-      const ch = row[x];
-      const color = ch !== "." ? spec.pal[ch] : null;
-      if (!color) {
-        x++;
-        continue;
-      }
-      let span = 1;
-      while (x + span < row.length && row[x + span] === ch) span++;
-      rects.push(`<rect x="${x}" y="${y + 2}" width="${span}" height="1" fill="${color}"/>`);
-      x += span;
-    }
-  }
-  return `<svg viewBox="0 0 18 18" shape-rendering="crispEdges" aria-hidden="true">${rects.join("")}</svg>`;
+  const id = AVATAR_IDS.has(key) ? key : "ink-blue";
+  return `<img src="assets/avatars/${id}.png" alt="" draggable="false" />`;
 }
 
 const UI_TEXT = {
@@ -139,7 +43,7 @@ const UI_TEXT = {
     clisRightBody2: "对着历史记录继续追问时，随时可以换另一个本地 CLI 或模型接着聊。",
     archLeftTitle: "静默值守，只在真有事时打扰你",
     archLeftBody: "按你的计划自动在后台值班，关掉窗口也留在菜单栏继续跑，服务器无桌面环境也能常驻。",
-    archLeftBody2: "支持飞书交互卡片、钉钉 ActionCard、推推卡片、企业微信彩色 Markdown 与 Webhook；可按「仅异常告警」指纹去重防刷屏，也能切到「日报 / 巡检模式」每次运行稳定投递结果。",
+    archLeftBody2: "支持飞书交互卡片、钉钉 ActionCard、企业微信彩色 Markdown、Slack Block Kit、Discord Embeds、Telegram、Bark、推推卡片与通用 Webhook；可按「仅异常告警」结合 AI 自主判定级别、按规则冷却与指纹去重防刷屏，也能切到「日报 / 巡检模式」每次运行稳定投递结果。",
     archRightTitle: "数据不出本机，零遥测",
     archRightBody: "没有云端中转，不收集任何遥测。所有运行记录、配置和历史会话都安安静静留在你自己的设备里。",
     archRightBody2: "用到的密钥只在运行前注入内存，日志和导出内容自动打码，不把明文留在磁盘上。",
@@ -153,6 +57,7 @@ const UI_TEXT = {
     docProduct: "产品设计",
     docArch: "架构说明",
     docMetrics: "指标与告警",
+    docRecipes: "实战技巧",
     docOps: "安装与维护",
     runNow: "立即运行",
     running: "联动执行中...",
@@ -161,6 +66,7 @@ const UI_TEXT = {
     filterUnread: "未读",
     filterAlert: "异常",
     filterStarred: "收藏",
+    filterAllBots: "全部 Bot",
     simulateEscalation: "回放链式联动",
     followupPlaceholder: "对这次结果继续提问…",
     compareTitle: "对比两次运行",
@@ -173,7 +79,7 @@ const UI_TEXT = {
     screensTitle: "界面一览",
     screensSub: "数据概览、报告卡片、运行简报与追问以及差异对比——全部由原生 GPUI 绘制。",
     shotOverview: "数据概览：运行趋势、状态分布与 Bot 脉搏",
-    shotInbox: "收件箱：状态徽章、标签与两行摘要的报告卡",
+    shotInbox: "收件箱：按 Bot 筛选、一键已读与两行摘要报告卡",
     shotBrief: "运行简报与追问：清爽排版报告，底部直连本机 CLI",
     shotCompare: "运行对比：Unified / Split 差异与指标趋势",
     ovTitle: "运行脉搏",
@@ -218,7 +124,7 @@ const UI_TEXT = {
     clisRightBody2: "Switch to a different local CLI or model anytime when following up on a past run.",
     archLeftTitle: "Quiet on watch, loud only when it matters",
     archLeftBody: "Runs on your schedule in the background. Close the window and Faro keeps watching from the menu bar or as a headless daemon.",
-    archLeftBody2: "Deliver native cards to Feishu, DingTalk ActionCards, and Tuitui, colored Markdown to WeCom, and structured JSON to webhooks. Run in alert-only mode with fingerprint deduplication, or switch to daily digest mode to deliver every healthy check and AI report.",
+    archLeftBody2: "Deliver native cards to Feishu, DingTalk ActionCards, Slack Block Kit, Discord Embeds, Telegram, Bark, and Tuitui, colored Markdown to WeCom, and structured JSON to webhooks. Run in alert-only mode with AI self-assessed severity, per-rule cooldown, and fingerprint deduplication, or switch to daily digest mode to deliver every healthy check and AI report.",
     archRightTitle: "Stays on your machine, zero telemetry",
     archRightBody: "No cloud relay and no telemetry. Every run report, config, and session stays strictly on your own device.",
     archRightBody2: "Secrets are injected only when a Bot starts and redacted automatically from logs and exports.",
@@ -232,6 +138,7 @@ const UI_TEXT = {
     docProduct: "Product design",
     docArch: "Architecture",
     docMetrics: "Metrics & rules",
+    docRecipes: "Recipes & tips",
     docOps: "Operations",
     runNow: "Run now",
     running: "Running chain...",
@@ -240,6 +147,7 @@ const UI_TEXT = {
     filterUnread: "Unread",
     filterAlert: "Issues",
     filterStarred: "Starred",
+    filterAllBots: "All Bots",
     simulateEscalation: "Replay chain",
     followupPlaceholder: "Ask about this result…",
     compareTitle: "Compare runs",
@@ -252,7 +160,7 @@ const UI_TEXT = {
     screensTitle: "Screens",
     screensSub: "Overview, report cards, brief & follow-ups, and run diffs—all rendered natively with GPUI.",
     shotOverview: "Overview: run trend, status mix, and Bot pulse",
-    shotInbox: "Inbox: report cards with status badges, tags, and a two-line summary",
+    shotInbox: "Inbox: Bot filter, mark-all-read, and scannable report cards",
     shotBrief: "Brief & follow-up: clean report view with a local CLI prompt below",
     shotCompare: "Run comparison: Unified / Split diff and metric trends",
     ovTitle: "Run pulse",
@@ -290,14 +198,14 @@ const FLOW_SCENARIOS = {
       },
       {
         title: "2. 触发条件到了自动交棒",
-        desc: "下游 Bot 只需选好上游与触发时机（异常时 / 仅成功时 / 有新发现 / 失败时 / 完成后）；例如「构建打包」成功完成才触发「推送」，构建失败则自动跳过。保存时自动防止死循环。",
-        code: "disk-watch -> analyst\ntrigger: on alert\nbuild -> push: on_success (skip on error)",
+        desc: "下游 Bot 可选触发时机（异常时 / 仅成功时 / 有新发现 / 失败时 / 完成后），无论是 AI Bot 还是脚本 Bot（通过 FARO_UPSTREAM_* 环境变量与脱敏上下文文件）都能直接拿到上游结论与指标；保存时自动防循环。",
+        code: "disk-watch -> analyst (on_attention)\nscript downstream: FARO_UPSTREAM_*\nbuild -> push: on_success (skip on error)",
         tone: "gold",
       },
       {
         title: "3. 多级协作再合并发群",
-        desc: "「故障分析」用本机 Claude Code 查明根因后，交给「值班汇总」整理成飞书交互卡片发群。",
-        code: "analyst -> ops-digest\ntrigger: always\nfeishu: delivered (deduped)",
+        desc: "「故障分析」用本机 Claude Code 查明根因并自主判定告警级别（faro:alert），交给「值班汇总」推送飞书、Slack、Discord、Telegram 或 Bark；整条联动链还能一键导出/导入共享。",
+        code: "analyst -> ops-digest (faro:alert=high)\nfeishu / slack / telegram / bark\nfaro bots export --chain -> share JSON",
         tone: "emerald",
       },
     ],
@@ -310,14 +218,14 @@ const FLOW_SCENARIOS = {
       },
       {
         title: "2. Hand off when conditions match",
-        desc: "Downstream Bots pick an upstream Bot and trigger rule (on alert, on success, findings, failure, or always); for example, Push runs only after Build succeeds and is skipped on failure. Cycle checks happen on save.",
-        code: "disk-watch -> analyst\ntrigger: on alert\nbuild -> push: on_success (skip on error)",
+        desc: "Downstream Bots pick an upstream Bot and trigger rule (on alert, on success, findings, failure, or always). Both AI Bots and script Bots (via FARO_UPSTREAM_* env vars and redacted context files) receive upstream findings automatically; cycles are blocked on save.",
+        code: "disk-watch -> analyst (on_attention)\nscript downstream: FARO_UPSTREAM_*\nbuild -> push: on_success (skip on error)",
         tone: "gold",
       },
       {
         title: "3. Chain deeper and notify cleanly",
-        desc: "Incident Analyst digs in with local Claude Code, then hands off to Ops Digest for a deduped Feishu interactive card.",
-        code: "analyst -> ops-digest\ntrigger: always\nfeishu: delivered (deduped)",
+        desc: "Incident Analyst investigates with local Claude Code and self-assesses severity (faro:alert), then hands off to Ops Digest for Feishu, Slack, Discord, Telegram, or Bark—and whole chains export/import as clean JSON.",
+        code: "analyst -> ops-digest (faro:alert=high)\nfeishu / slack / telegram / bark\nfaro bots export --chain -> share JSON",
         tone: "emerald",
       },
     ],
@@ -416,8 +324,15 @@ const INSTALL_SNIPPETS = {
     code: `cargo run --locked -p faro_gpui`,
   },
   cli: {
-    label: "faro-cli · isolated workspace & daemon",
-    code: `cargo build --release --locked -p faro-cli\nFARO_DATA_DIR="$(mktemp -d)"\n./target/release/faro --data-dir "$FARO_DATA_DIR" bots create \\\n  --id hello --name Hello --bot-type cli_task \\\n  --params '{"script_command":"/usr/bin/printf","script_args":["Hello from Faro"]}'\n./target/release/faro --data-dir "$FARO_DATA_DIR" bots run hello --json`,
+    label: "faro-cli · isolated workspace, runs & chain export",
+    code: `cargo build --release --locked -p faro-cli
+FARO_DATA_DIR="$(mktemp -d)"
+./target/release/faro --data-dir "$FARO_DATA_DIR" bots create \\
+  --id hello --name Hello --bot-type cli_task \\
+  --params '{"script_command":"/usr/bin/printf","script_args":["Hello from Faro"]}'
+./target/release/faro --data-dir "$FARO_DATA_DIR" bots run hello --json
+./target/release/faro --data-dir "$FARO_DATA_DIR" runs list --bot hello
+./target/release/faro --data-dir "$FARO_DATA_DIR" bots export hello --chain -o hello-chain.json`,
   },
 };
 
@@ -425,7 +340,7 @@ function createInitialBots() {
   return [
     {
       id: "disk-watch",
-      avatar: "fox",
+      avatar: "warm-terracotta",
       seat: { x: 40, y: 58 },
       name: { zh: "磁盘巡检", en: "Disk Watch" },
       sub: { zh: "当前 2 项异常", en: "2 current issues" },
@@ -502,7 +417,7 @@ FARO_METRIC disk_pct=89`,
     },
     {
       id: "incident-analyst",
-      avatar: "owl",
+      avatar: "ink-blue",
       seat: { x: 60, y: 58 },
       name: { zh: "故障分析", en: "Incident Analyst" },
       sub: { zh: "已定位 /var/log/nginx/access...", en: "Located access.log spike" },
@@ -544,7 +459,7 @@ FARO_METRIC disk_pct=89`,
     },
     {
       id: "ops-digest",
-      avatar: "shiba",
+      avatar: "plum-dusk",
       seat: { x: 77, y: 58 },
       name: { zh: "值班汇总", en: "Ops Digest" },
       sub: { zh: "已将根因摘要同步至飞书值班群", en: "Sent summary to Feishu" },
@@ -580,7 +495,7 @@ FARO_METRIC disk_pct=89`,
     },
     {
       id: "build-perf",
-      avatar: "cat",
+      avatar: "silver-lilac",
       seat: { x: 31, y: 80 },
       name: { zh: "构建性能", en: "Build Perf" },
       sub: { zh: "前端构建耗时 38 秒，比前一天...", en: "Build 38s (-14s)" },
@@ -650,7 +565,7 @@ FARO_METRIC disk_pct=89`,
     },
     {
       id: "backup-check",
-      avatar: "bear",
+      avatar: "teal-night",
       seat: { x: 56, y: 40 },
       name: { zh: "备份检查", en: "Nightly Backup" },
       sub: { zh: "1 条历史异常未读", en: "1 unread past error" },
@@ -719,7 +634,7 @@ FARO_METRIC disk_pct=89`,
     },
     {
       id: "daily-brief",
-      avatar: "panda",
+      avatar: "rose-noon",
       seat: { x: 76, y: 40 },
       name: { zh: "研发晨报", en: "Daily Brief" },
       sub: { zh: "昨天合并了 8 个改动，回归通过", en: "8 PRs merged, 124/124 pass" },
@@ -765,6 +680,7 @@ const state = {
   selectedBotId: "incident-analyst",
   selectedRunIndex: 0,
   inboxFilter: "all",
+  inboxBotId: "all",
   flowScenario: "chain",
   installTab: "dmg",
   isRunningChain: false,
@@ -1156,6 +1072,7 @@ function statusBadgeSvg(kind) {
 function renderInboxBody() {
   const rows = [];
   state.bots.forEach((bot) => {
+    if (state.inboxBotId !== "all" && bot.id !== state.inboxBotId) return;
     bot.runs.forEach((run, runIndex) => {
       if (state.inboxFilter === "unread" && !run.unread) return;
       if (state.inboxFilter === "alert" && run.status !== "alert") return;
@@ -1213,16 +1130,27 @@ function renderInboxBody() {
     )
     .join("");
 
+  const botFilterOptions = [
+    `<option value="all" ${state.inboxBotId === "all" ? "selected" : ""}>${escapeHtml(tr("filterAllBots"))}</option>`,
+    ...state.bots.map(
+      (b) =>
+        `<option value="${escapeHtml(b.id)}" ${state.inboxBotId === b.id ? "selected" : ""}>${escapeHtml(b.name[state.lang])}</option>`,
+    ),
+  ].join("");
+
   const body = document.getElementById("app-body");
   body.innerHTML = `
     <div class="inbox-filter-row">
-      <div class="inbox-tabs">
-        ${filters
-          .map(
-            ([id, label]) =>
-              `<button type="button" class="inbox-tab ${state.inboxFilter === id ? "is-active" : ""}" data-inbox-filter="${id}">${label}</button>`,
-          )
-          .join("")}
+      <div class="inbox-filter-left">
+        <div class="inbox-tabs">
+          ${filters
+            .map(
+              ([id, label]) =>
+                `<button type="button" class="inbox-tab ${state.inboxFilter === id ? "is-active" : ""}" data-inbox-filter="${id}">${label}</button>`,
+            )
+            .join("")}
+        </div>
+        <select class="inbox-bot-select" id="inbox-bot-filter" aria-label="Filter by Bot">${botFilterOptions}</select>
       </div>
       <span class="toolbar-sub num">${rows.length} ${state.lang === "zh" ? "条记录" : "runs"}</span>
     </div>
@@ -1237,6 +1165,11 @@ function renderInboxBody() {
       state.inboxFilter = btn.dataset.inboxFilter;
       renderInboxBody();
     });
+  });
+
+  document.getElementById("inbox-bot-filter")?.addEventListener("change", (ev) => {
+    state.inboxBotId = ev.target.value;
+    renderInboxBody();
   });
 
   body.querySelectorAll("[data-inbox-star]").forEach((btn) => {

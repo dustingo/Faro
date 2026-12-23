@@ -43,7 +43,7 @@ FARO_METRIC api.p99=420.5
 - 前缀前允许空白，前缀后有一个空格。多个 `key=value` 之间用空白字符分隔。
 - 键名匹配 `^[A-Za-z_][A-Za-z0-9_.-]{0,63}$`，区分大小写。只接受有限数值，忽略 `NaN`、无穷大和无法解析的值。
 - 同一次执行中，同名指标以最后一个有效值为准。指标行请控制在 64 KiB 以内，每个命令最多上报 512 个不同键。建议把单位写进键名，例如 `latency_ms`。
-- 避免使用内置字段名，包括 `step`、`tool_id`、`tool_name`、`status`、`exit_code`、`duration_ms`、`stdout`、`stderr`、`truncated`、`error`、`failed`、`custom_metrics` 和 `attempts`。
+- 避免使用内置字段名，包括 `step`、`tool_id`、`tool_name`、`status`、`exit_code`、`duration_ms`、`stdout`、`stderr`、`truncated`、`error`、`failed`、`custom_metrics` 和 `script_label`。
 
 在「••• → 对比运行结果」里可以对比两次记录的同名指标。缺失值显示为短横线，数值 `0` 会正常参与比较。
 
@@ -55,8 +55,19 @@ FARO_METRIC api.p99=420.5
 | HTTP 探测 | `status_code`、`latency_ms` | HTTP 状态码和请求耗时。未收到响应时可能没有状态码 |
 | 脚本或命令 | `failed` | 进程出错、超时或返回不允许的退出码时为 1，成功为 0 |
 | 脚本或命令 | `exit_code`、`duration_ms` | 进程退出码和运行耗时。进程被终止时可能没有退出码 |
-| 上游 Bot 结论 | `severity_rank` | 提示、低、中、高、严重依次为 0、1、2、3、4 |
-| 上游 Bot 结论 | `confidence` | 置信度，范围为 0 到 1 |
+
+## AI 任务自主告警（`faro:alert`）
+
+AI 任务（`agent_task`）在编辑页开启「AI 自主判定告警」后，可在报告末尾输出隐藏 HTML 注释标记，让模型自行决定本次巡检是否需要触发告警及级别：
+
+```markdown
+<!-- faro:alert=high -->
+<!-- faro:alert_title=磁盘占用突破 85%，Nginx 错误日志持续增长 -->
+```
+
+- 支持的级别：`none`（明确无异常，静默不告警）、`info`、`low`、`medium`、`high`、`critical`。
+- `faro:alert_title` 可选；未提供时自动取报告首行标题或摘要。
+- Faro 解析后会自动将注释剥离，不在收件箱或推送正文里显示原始注释；若达到告警级别且满足投递规则与冷却窗口，会自动生成结构化 Finding 并推送到已配置的通知渠道（飞书、钉钉、企业微信、Slack、Discord、Telegram、Bark、推推或通用 Webhook）。
 
 「连续」按同一检查对象的观察样本计算，界面允许 1 到 10 次。有效样本不足时不会触发数值规则。「新出现」检查该对象是否缺少历史记录，「有变化」比较当前和上一次的指纹。这两种条件不使用数值阈值。
 

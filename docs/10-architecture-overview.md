@@ -32,9 +32,9 @@
 
 ## 脚本任务
 
-新建的单脚本任务使用 `cli` adapter，命令和逐项参数保存为 `SourceSpec.params` 中的 `script_command` 和 `script_args`。它复用 [tools.rs](../crates/core/src/tools.rs) 的进程执行入口，使用参数数组、受限的子进程环境、执行超时和输出上限。标准输出与错误输出并发读取，超时后保留已收到的内容。没有另设工作目录时，脚本运行在该 Bot 的运行目录。
+单脚本任务使用 `cli` adapter，命令和逐项参数保存为 `SourceSpec.params` 中的 `script_command` 和 `script_args`。它复用 [tools.rs](../crates/core/src/tools.rs) 的子进程执行入口，使用参数数组、受限的子进程环境、执行超时和输出上限。标准输出与错误输出并发读取，超时后保留已收到的内容。没有另设工作目录时，脚本运行在该 Bot 的运行目录。
 
-命令的退出码、耗时、stdout 和 stderr 随结果保存，stdout 中的 `FARO_METRIC key=value` 行会自动写入观察指标用于阈值告警（详见[指标规范与告警条件](metrics-and-rules.md)）。单脚本非零退出标为失败，并保留进程已产生的输出。已有的 `steps` 仍可调用注册工具。实现见 [cli.rs](../crates/core/src/adapters/cli.rs)。
+命令的退出码、耗时、stdout 和 stderr 随结果保存，stdout 中的 `FARO_METRIC key=value` 行会自动写入观察指标用于阈值告警（详见[指标规范与告警条件](metrics-and-rules.md)）。当作为协作联动下游执行时，自动注入脱敏后的 `FARO_UPSTREAM_*` 环境变量及 `0600` 临时文件（`FARO_UPSTREAM_FILE`、`FARO_UPSTREAM_MD_FILE`），进程结束后自动清理。实现见 [cli.rs](../crates/core/src/adapters/cli.rs)。
 
 ## AI 任务和本机模型
 
@@ -65,7 +65,8 @@ Faro 不在应用层对本机 AI CLI 叠加额外沙箱限制，而是直接透�
 
 - [scheduler.rs](../crates/core/src/scheduler.rs) 按本机系统时区计算触发时间（时间戳附带 RFC 3339 偏移量）。桌面端和守护进程使用数据库旁的系统文件锁协调运行。SQLite 按触发时段记录每个目标 Bot 的执行尝试，繁忙目标在有效触发窗口内重试。进程中断后，未开始的目标可以继续，可能已产生副作用的任务标为中断。桌面端关闭窗口后继续后台调度，可在设置中开启「登录 macOS 时自动启动」，命令行部署可运行 `faro daemon`。
 - [db.rs](../crates/core/src/db.rs) 使用 SQLite 保存 Bot、定时计划、观察、判定结果、跨次记忆与运行记录（含上游触发溯源字段）。运行记录按每个 Bot 的保留设置清理，相关输出随运行记录保存。
-- 高级用法可通过 `bot-findings` adapter 或「协作联动（上游触发）」组合多 Bot 链路，并配合[指标规范与告警条件](metrics-and-rules.md)配置告警阈值与去重投递。
+- 高级用法可通过「协作联动（上游触发）」组合多 Bot 链路，并配合[指标规范与告警条件](metrics-and-rules.md)配置告警阈值、AI 自主告警判定、按规则冷却与去重投递（支持飞书、钉钉、企业微信、Slack、Discord、Telegram、Bark、推推、通用 Webhook 与本地归档）。
+- 配置迁移与分享由 [portability.rs](../crates/core/src/portability.rs) 实现（`faro-bots-v1` 格式），自动脱敏明文敏感环境变量为 `${KEY}`、保留 `${VAR}` 与 `op://` 引用并按拓扑序导出/导入整条联动链。命令行可通过 `faro runs list/show` 与 `faro bots export/import` 排查和迁移。
 - HTTP 请求按全局配置限制内网访问。使用出口代理解析域名时，只有代理已配置为阻止私网目标，才应启用「代理限制私网目标」，命令行部署可用 `FARO_PROXY_FILTERS_DESTINATIONS=true`。
 - 内置系统提示词在 [config](../config) 中维护。工作目录、数据库和报告的路径可通过 `FARO_DATA_DIR` 等运行配置指定。
 
