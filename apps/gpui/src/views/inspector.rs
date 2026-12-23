@@ -32,6 +32,8 @@ fn adapter_label(id: &str) -> &str {
         .unwrap_or(id)
 }
 
+const CUSTOM_METRIC_SENTINEL: &str = "__custom__";
+
 fn adapter_metrics(adapter: &str) -> &'static [(&'static str, &'static str)] {
     match adapter {
         "http-probe" => &[
@@ -46,6 +48,125 @@ fn adapter_metrics(adapter: &str) -> &'static [(&'static str, &'static str)] {
         ],
         _ => &[],
     }
+}
+
+fn supports_custom_metrics(sources: &[SourceSpec]) -> bool {
+    sources.iter().any(|s| s.adapter != "http-probe")
+}
+
+fn collect_predicate_metrics(
+    spec: &BotSpec,
+    latest_obs: &[serde_json::Value],
+    lang: UiLanguage,
+) -> Vec<(String, String)> {
+    let mut metric_map: Vec<(String, String)> = Vec::new();
+    for s in &spec.sources {
+        for (key, label) in adapter_metrics(&s.adapter) {
+            if !metric_map.iter().any(|(k, _)| k == key) {
+                metric_map.push(((*key).to_string(), (*label).to_string()));
+            }
+        }
+    }
+    let custom_prefix = t_en(lang, "自定义", "Custom");
+    for obs in latest_obs {
+        if let Some(custom) = obs
+            .get("payload")
+            .and_then(|p| p.get("custom_metrics"))
+            .and_then(|v| v.as_array())
+        {
+            for k in custom {
+                if let Some(k) = k.as_str() {
+                    let k = k.trim();
+                    if !k.is_empty() && !metric_map.iter().any(|(key, _)| key == k) {
+                        metric_map.push((k.to_string(), format!("{custom_prefix} · {k}")));
+                    }
+                }
+            }
+        }
+    }
+    for p in &spec.judge.predicates {
+        let k = p.metric.trim();
+        if !k.is_empty()
+            && k != CUSTOM_METRIC_SENTINEL
+            && !metric_map.iter().any(|(key, _)| key == k)
+        {
+            metric_map.push((k.to_string(), format!("{custom_prefix} · {k}")));
+        }
+    }
+    metric_map
+}
+
+fn resolve_predicate_metric(current_metric: &str, custom_input: Option<&str>) -> (String, bool) {
+    if current_metric == CUSTOM_METRIC_SENTINEL || current_metric.trim().is_empty() {
+        if let Some(custom) = custom_input.map(str::trim).filter(|s| !s.is_empty()) {
+            return (custom.to_string(), true);
+        }
+        return (CUSTOM_METRIC_SENTINEL.to_string(), false);
+    }
+    (current_metric.to_string(), false)
+}
+
+fn has_incomplete_predicate_metric(predicates: &[Predicate]) -> bool {
+    predicates
+        .iter()
+        .any(|p| p.metric.trim().is_empty() || p.metric == CUSTOM_METRIC_SENTINEL)
+}
+
+fn build_metric_dropdown_options(
+    metric_map: &[(String, String)],
+    bot_id: &str,
+    index: usize,
+    custom_key: &str,
+    allow_custom: bool,
+    lang: UiLanguage,
+) -> Vec<crate::state::DropdownOption> {
+    let mut opts: Vec<crate::state::DropdownOption> = metric_map
+        .iter()
+        .map(|(k, l)| {
+            let key = k.clone();
+            let bot_id_cb = bot_id.to_string();
+            let custom_key_cb = custom_key.to_string();
+            crate::state::DropdownOption {
+                value: key.clone(),
+                label: l.clone(),
+                on_select: std::rc::Rc::new(move |this: &mut AppState, cx| {
+                    if let Some(d) = this.edit_draft.as_mut() {
+                        if d.bot_id == bot_id_cb {
+                            if let Some(s) = d.spec.as_mut() {
+                                if let Some(p) = s.judge.predicates.get_mut(index) {
+                                    p.metric = key.clone();
+                                }
+                            }
+                        }
+                    }
+                    this.inputs.remove(&custom_key_cb);
+                    cx.notify();
+                }),
+            }
+        })
+        .collect();
+    if allow_custom {
+        let bot_id_custom = bot_id.to_string();
+        let custom_key_custom = custom_key.to_string();
+        opts.push(crate::state::DropdownOption {
+            value: CUSTOM_METRIC_SENTINEL.into(),
+            label: t_en(lang, "自定义指标…", "Custom metric…").to_string(),
+            on_select: std::rc::Rc::new(move |this: &mut AppState, cx| {
+                if let Some(d) = this.edit_draft.as_mut() {
+                    if d.bot_id == bot_id_custom {
+                        if let Some(s) = d.spec.as_mut() {
+                            if let Some(p) = s.judge.predicates.get_mut(index) {
+                                p.metric = CUSTOM_METRIC_SENTINEL.into();
+                            }
+                        }
+                    }
+                }
+                this.inputs.remove(&custom_key_custom);
+                cx.notify();
+            }),
+        });
+    }
+    opts
 }
 
 pub fn resolve_avatar_id(avatar: &str) -> String {
@@ -216,15 +337,19 @@ impl AppState {
         let is_agent = bot_uses_agent(&bot, &spec);
         if !is_agent {
             let mut new_preds = Vec::new();
+            let mut clear_custom_keys = Vec::new();
             for (i, p) in spec.judge.predicates.iter().cloned().enumerate() {
                 let pred_prefix = format!("{prefix}pred:{i}:");
-                let mut metric = p.metric.clone();
                 let custom_key = format!("{pred_prefix}metric_custom");
-                if self.inputs.contains_key(&custom_key) {
-                    let custom = self.input_value(&custom_key, cx).trim().to_string();
-                    if !custom.is_empty() {
-                        metric = custom;
-                    }
+                let custom_input = if self.inputs.contains_key(&custom_key) {
+                    Some(self.input_value(&custom_key, cx))
+                } else {
+                    None
+                };
+                let (metric, clear_custom) =
+                    resolve_predicate_metric(&p.metric, custom_input.as_deref());
+                if clear_custom {
+                    clear_custom_keys.push(custom_key);
                 }
                 let value = self
                     .input_value(&format!("{pred_prefix}value"), cx)
@@ -237,9 +362,6 @@ impl AppState {
                     .parse::<u32>()
                     .unwrap_or(p.require_windows)
                     .max(1);
-                if metric.trim().is_empty() {
-                    continue;
-                }
                 new_preds.push(Predicate {
                     metric,
                     op: p.op,
@@ -248,6 +370,9 @@ impl AppState {
                     require_windows: windows,
                     title_template: p.title_template.clone(),
                 });
+            }
+            for key in clear_custom_keys {
+                self.inputs.remove(&key);
             }
             spec.judge.predicates = new_preds;
         }
@@ -279,6 +404,16 @@ impl AppState {
         }
         let mut config = draft.config.unwrap_or_else(|| bot.config.clone());
         let spec = draft.spec.unwrap_or_else(|| spec_of(&bot));
+        if !bot_uses_agent(&bot, &spec) && has_incomplete_predicate_metric(&spec.judge.predicates) {
+            self.inspector_error = t_en(
+                self.language,
+                "请填写自定义指标名，或删除空白告警规则",
+                "Enter a custom metric name or remove the empty alert rule",
+            )
+            .to_string();
+            cx.notify();
+            return;
+        }
         let exec_prefix = format!("insp:{bot_id}:exec");
         if let Ok(exec) = self.collect_execution(&exec_prefix, &config.execution, true, cx) {
             config.execution = exec;
@@ -1510,14 +1645,6 @@ impl AppState {
         let lang = self.language;
         let prefix = format!("insp:{bot_id}:");
         // metrics list
-        let mut metric_map: Vec<(String, String)> = Vec::new();
-        for s in &spec.sources {
-            for (key, label) in adapter_metrics(&s.adapter) {
-                if !metric_map.iter().any(|(k, _)| k == key) {
-                    metric_map.push(((*key).to_string(), (*label).to_string()));
-                }
-            }
-        }
         let latest_obs = self
             .latest_runs
             .get(bot_id)
@@ -1525,21 +1652,8 @@ impl AppState {
             .and_then(|v| v.as_array())
             .cloned()
             .unwrap_or_default();
-        for obs in latest_obs {
-            if let Some(custom) = obs
-                .get("payload")
-                .and_then(|p| p.get("custom_metrics"))
-                .and_then(|v| v.as_array())
-            {
-                for k in custom {
-                    if let Some(k) = k.as_str() {
-                        if !k.is_empty() && !metric_map.iter().any(|(key, _)| key == k) {
-                            metric_map.push((k.to_string(), format!("自定义 · {k}")));
-                        }
-                    }
-                }
-            }
-        }
+        let metric_map = collect_predicate_metrics(spec, &latest_obs, lang);
+        let allow_custom = supports_custom_metrics(&spec.sources);
         let op_labels: [(&str, &str, &str); 8] = [
             ("gt", ">", ">"),
             ("gte", "≥", "≥"),
@@ -1629,148 +1743,185 @@ impl AppState {
         }
         for (i, p) in spec.judge.predicates.iter().enumerate() {
             let pred_prefix = format!("{prefix}pred:{i}:");
-            let known = metric_map.iter().any(|(k, _)| k == &p.metric);
-            let use_custom = !known;
-            let current_metric_label = if p.metric == "__custom__" {
-                t_en(lang, "自定义指标…", "Custom metric…").to_string()
+            let custom_key = format!("{pred_prefix}metric_custom");
+            let use_custom = p.metric == CUSTOM_METRIC_SENTINEL || p.metric.trim().is_empty();
+            let current_metric_label = metric_map
+                .iter()
+                .find(|(k, _)| k == &p.metric)
+                .map(|(_, l)| l.clone())
+                .unwrap_or_else(|| p.metric.clone());
+            let metric_control: AnyElement = if !use_custom {
+                let bot_id_m = bot_id.to_string();
+                let mm = metric_map.clone();
+                let custom_key_m = custom_key.clone();
+                self.select_control(
+                    SharedString::from(format!("{pred_prefix}metric")),
+                    current_metric_label,
+                    move || {
+                        build_metric_dropdown_options(
+                            &mm,
+                            &bot_id_m,
+                            i,
+                            &custom_key_m,
+                            allow_custom,
+                            lang,
+                        )
+                    },
+                    cx,
+                )
+                .h(px(30.))
+                .py(px(0.))
+                .into_any_element()
             } else {
-                metric_map
-                    .iter()
-                    .find(|(k, _)| k == &p.metric)
-                    .map(|(_, l)| l.clone())
-                    .unwrap_or_else(|| p.metric.clone())
-            };
-            let bot_id_m = bot_id.to_string();
-            let mm = metric_map.clone();
-            let metric_select = self.select_control(
-                SharedString::from(format!("{pred_prefix}metric")),
-                current_metric_label,
-                move || {
-                    let mut opts: Vec<crate::state::DropdownOption> = mm
-                        .iter()
-                        .map(|(k, l)| {
-                            let key = k.clone();
-                            let bot_id_cb = bot_id_m.clone();
-                            crate::state::DropdownOption {
-                                value: key.clone(),
-                                label: l.clone(),
-                                on_select: std::rc::Rc::new(move |this: &mut AppState, cx| {
-                                    if let Some(d) = this.edit_draft.as_mut() {
-                                        if d.bot_id == bot_id_cb {
-                                            if let Some(s) = d.spec.as_mut() {
-                                                if let Some(p) = s.judge.predicates.get_mut(i) {
-                                                    p.metric = key.clone();
-                                                }
-                                            }
-                                        }
-                                    }
+                let bot_id_list = bot_id.to_string();
+                let mm_list = metric_map.clone();
+                let custom_key_list = custom_key.clone();
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .w_full()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(self.input_widget(
+                                &custom_key,
+                                "",
+                                &t_en(lang, "如 disk_pct", "e.g. disk_pct"),
+                                false,
+                                28.,
+                                window,
+                                cx,
+                            )),
+                    )
+                    .child(ui::with_tooltip(
+                        div()
+                            .id(SharedString::from(format!("{pred_prefix}metric_list")))
+                            .w(px(28.))
+                            .h(px(30.))
+                            .flex_shrink_0()
+                            .rounded(px(7.))
+                            .border_1()
+                            .border_color(pal.hairline_strong)
+                            .bg(pal.canvas_bg)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(move |s| s.border_color(pal.ink_muted))
+                            .child(icons::icon("chevronDown", 14., pal.ink_muted))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, ev: &gpui::MouseDownEvent, _window, cx| {
+                                    let x: f32 = ev.position.x.into();
+                                    let y: f32 = ev.position.y.into();
+                                    let options = build_metric_dropdown_options(
+                                        &mm_list,
+                                        &bot_id_list,
+                                        i,
+                                        &custom_key_list,
+                                        allow_custom,
+                                        lang,
+                                    );
+                                    this.open_dropdown(x, y, options);
+                                    cx.stop_propagation();
                                     cx.notify();
                                 }),
-                            }
-                        })
-                        .collect();
-                    let bot_id_custom = bot_id_m.clone();
-                    opts.push(crate::state::DropdownOption {
-                        value: "__custom__".into(),
-                        label: t_en(lang, "自定义指标…", "Custom metric…").to_string(),
-                        on_select: std::rc::Rc::new(move |this: &mut AppState, cx| {
-                            if let Some(d) = this.edit_draft.as_mut() {
-                                if d.bot_id == bot_id_custom {
-                                    if let Some(s) = d.spec.as_mut() {
-                                        if let Some(p) = s.judge.predicates.get_mut(i) {
-                                            p.metric = "__custom__".into();
-                                        }
-                                    }
-                                }
-                            }
-                            cx.notify();
-                        }),
-                    });
-                    opts
-                },
-                cx,
-            );
+                            ),
+                        t_en(lang, "从列表选择指标", "Choose from metric list"),
+                    ))
+                    .into_any_element()
+            };
             let op_label = op_labels
                 .iter()
                 .find(|(k, _, _)| p.op.op_matches(k))
                 .map(|(_, zh, en)| if lang == UiLanguage::En { *en } else { *zh })
                 .unwrap_or(">");
             let bot_id_op = bot_id.to_string();
-            let op_select = self.select_control(
-                SharedString::from(format!("{pred_prefix}op")),
-                op_label,
-                move || {
-                    op_labels
-                        .iter()
-                        .map(|(value, zh, en)| {
-                            let op = match *value {
-                                "gte" => CompareOp::Gte,
-                                "lt" => CompareOp::Lt,
-                                "lte" => CompareOp::Lte,
-                                "eq" => CompareOp::Eq,
-                                "ne" => CompareOp::Ne,
-                                "is_new" => CompareOp::IsNew,
-                                "changed" => CompareOp::Changed,
-                                _ => CompareOp::Gt,
-                            };
-                            let bot_id_cb = bot_id_op.clone();
-                            crate::state::DropdownOption {
-                                value: (*value).to_string(),
-                                label: if lang == UiLanguage::En { *en } else { *zh }.to_string(),
-                                on_select: std::rc::Rc::new(move |this: &mut AppState, cx| {
-                                    if let Some(d) = this.edit_draft.as_mut() {
-                                        if d.bot_id == bot_id_cb {
-                                            if let Some(s) = d.spec.as_mut() {
-                                                if let Some(p) = s.judge.predicates.get_mut(i) {
-                                                    p.op = op;
+            let op_select = self
+                .select_control(
+                    SharedString::from(format!("{pred_prefix}op")),
+                    op_label,
+                    move || {
+                        op_labels
+                            .iter()
+                            .map(|(value, zh, en)| {
+                                let op = match *value {
+                                    "gte" => CompareOp::Gte,
+                                    "lt" => CompareOp::Lt,
+                                    "lte" => CompareOp::Lte,
+                                    "eq" => CompareOp::Eq,
+                                    "ne" => CompareOp::Ne,
+                                    "is_new" => CompareOp::IsNew,
+                                    "changed" => CompareOp::Changed,
+                                    _ => CompareOp::Gt,
+                                };
+                                let bot_id_cb = bot_id_op.clone();
+                                crate::state::DropdownOption {
+                                    value: (*value).to_string(),
+                                    label: if lang == UiLanguage::En { *en } else { *zh }
+                                        .to_string(),
+                                    on_select: std::rc::Rc::new(move |this: &mut AppState, cx| {
+                                        if let Some(d) = this.edit_draft.as_mut() {
+                                            if d.bot_id == bot_id_cb {
+                                                if let Some(s) = d.spec.as_mut() {
+                                                    if let Some(p) = s.judge.predicates.get_mut(i) {
+                                                        p.op = op;
+                                                    }
                                                 }
                                             }
                                         }
-                                    }
-                                    cx.notify();
-                                }),
-                            }
-                        })
-                        .collect()
-                },
-                cx,
-            );
+                                        cx.notify();
+                                    }),
+                                }
+                            })
+                            .collect()
+                    },
+                    cx,
+                )
+                .h(px(30.))
+                .py(px(0.));
             let sev_label = sev_labels
                 .iter()
                 .find(|(k, _, _)| *k == p.severity.as_str())
                 .map(|(_, zh, en)| if lang == UiLanguage::En { *en } else { *zh })
                 .unwrap_or("Medium");
             let bot_id_sev = bot_id.to_string();
-            let sev_select = self.select_control(
-                SharedString::from(format!("{pred_prefix}sev")),
-                sev_label,
-                move || {
-                    sev_labels
-                        .iter()
-                        .map(|(value, zh, en)| {
-                            let severity = Severity::parse(value);
-                            let bot_id_cb = bot_id_sev.clone();
-                            crate::state::DropdownOption {
-                                value: (*value).to_string(),
-                                label: if lang == UiLanguage::En { *en } else { *zh }.to_string(),
-                                on_select: std::rc::Rc::new(move |this: &mut AppState, cx| {
-                                    if let Some(d) = this.edit_draft.as_mut() {
-                                        if d.bot_id == bot_id_cb {
-                                            if let Some(s) = d.spec.as_mut() {
-                                                if let Some(p) = s.judge.predicates.get_mut(i) {
-                                                    p.severity = severity;
+            let sev_select = self
+                .select_control(
+                    SharedString::from(format!("{pred_prefix}sev")),
+                    sev_label,
+                    move || {
+                        sev_labels
+                            .iter()
+                            .map(|(value, zh, en)| {
+                                let severity = Severity::parse(value);
+                                let bot_id_cb = bot_id_sev.clone();
+                                crate::state::DropdownOption {
+                                    value: (*value).to_string(),
+                                    label: if lang == UiLanguage::En { *en } else { *zh }
+                                        .to_string(),
+                                    on_select: std::rc::Rc::new(move |this: &mut AppState, cx| {
+                                        if let Some(d) = this.edit_draft.as_mut() {
+                                            if d.bot_id == bot_id_cb {
+                                                if let Some(s) = d.spec.as_mut() {
+                                                    if let Some(p) = s.judge.predicates.get_mut(i) {
+                                                        p.severity = severity;
+                                                    }
                                                 }
                                             }
                                         }
-                                    }
-                                    cx.notify();
-                                }),
-                            }
-                        })
-                        .collect()
-                },
-                cx,
-            );
+                                        cx.notify();
+                                    }),
+                                }
+                            })
+                            .collect()
+                    },
+                    cx,
+                )
+                .h(px(30.))
+                .py(px(0.));
             let no_threshold = matches!(p.op, CompareOp::IsNew | CompareOp::Changed);
             let value_input = self.input_widget(
                 &format!("{pred_prefix}value"),
@@ -1790,11 +1941,6 @@ impl AppState {
                 window,
                 cx,
             );
-            let custom_val = if p.metric == "__custom__" {
-                ""
-            } else {
-                p.metric.as_str()
-            };
             let bot_id_del = bot_id.to_string();
             let mut card = div()
                 .flex()
@@ -1824,7 +1970,7 @@ impl AppState {
                                         .text_color(pal.ink_muted)
                                         .child(t(lang, "指标")),
                                 )
-                                .child(metric_select),
+                                .child(metric_control),
                         )
                         .child(
                             div()
@@ -1848,6 +1994,7 @@ impl AppState {
                                 pal,
                                 Some(pal.ink_muted),
                             )
+                            .h(px(30.))
                             .on_click(cx.listener(move |this, _ev, _window, cx| {
                                 this.sync_edit_draft_from_inputs(&bot_id_del, cx);
                                 if let Some(d) = this.edit_draft.as_mut() {
@@ -1859,35 +2006,20 @@ impl AppState {
                                         }
                                     }
                                 }
+                                this.remove_inputs_with_prefix(&format!(
+                                    "insp:{bot_id_del}:pred:"
+                                ));
                                 cx.notify();
                             })),
                         ),
                 );
-            if use_custom {
-                card = card.child(
-                    div().w_full().child(
-                        self.input_widget(
-                            &format!("{pred_prefix}metric_custom"),
-                            custom_val,
-                            &t_en(
-                                lang,
-                                "输入自定义指标名（如 disk_pct）",
-                                "Custom metric name (e.g. disk_pct)",
-                            ),
-                            false,
-                            28.,
-                            window,
-                            cx,
-                        ),
-                    ),
-                );
-            }
             let secondary = div()
                 .flex()
                 .gap(px(6.))
                 .child(
                     div()
                         .flex_1()
+                        .min_w(px(0.))
                         .flex()
                         .flex_col()
                         .gap(px(3.))
@@ -1897,15 +2029,12 @@ impl AppState {
                                 .text_color(pal.ink_muted)
                                 .child(t(lang, "阈值")),
                         )
-                        .child(if no_threshold {
-                            div().h(px(28.)).child(value_input).opacity(0.45)
-                        } else {
-                            div().h(px(28.)).child(value_input)
-                        }),
+                        .child(div().when(no_threshold, |d| d.opacity(0.45)).child(value_input)),
                 )
                 .child(
                     div()
                         .flex_1()
+                        .min_w(px(0.))
                         .flex()
                         .flex_col()
                         .gap(px(3.))
@@ -1920,6 +2049,7 @@ impl AppState {
                 .child(
                     div()
                         .flex_1()
+                        .min_w(px(0.))
                         .flex()
                         .flex_col()
                         .gap(px(3.))
@@ -2116,5 +2246,102 @@ fn set_source_params_from_inputs(
         if let Some(obj) = params.as_object_mut() {
             obj.insert("steps".to_string(), serde_json::Value::Array(steps));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn source_with_adapter(adapter: &str) -> SourceSpec {
+        SourceSpec {
+            adapter: adapter.to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn predicate_with_metric(metric: &str) -> Predicate {
+        Predicate {
+            metric: metric.to_string(),
+            op: CompareOp::Gt,
+            value: 0.0,
+            severity: Severity::High,
+            require_windows: 1,
+            title_template: String::new(),
+        }
+    }
+
+    #[test]
+    fn supports_custom_metrics_only_for_non_http_probe_sources() {
+        assert!(!supports_custom_metrics(&[]));
+        assert!(!supports_custom_metrics(&[source_with_adapter("http-probe")]));
+        assert!(supports_custom_metrics(&[source_with_adapter("cli")]));
+        assert!(supports_custom_metrics(&[
+            source_with_adapter("http-probe"),
+            source_with_adapter("cli"),
+        ]));
+    }
+
+    #[test]
+    fn collect_predicate_metrics_merges_builtin_observed_and_saved_without_duplicates() {
+        let mut spec = BotSpec {
+            sources: vec![source_with_adapter("cli")],
+            ..Default::default()
+        };
+        spec.judge.predicates = vec![
+            predicate_with_metric("disk_pct"),
+            predicate_with_metric("queue_len"),
+            predicate_with_metric(CUSTOM_METRIC_SENTINEL),
+            predicate_with_metric("  "),
+            predicate_with_metric("failed"),
+        ];
+        let latest_obs = vec![serde_json::json!({
+            "payload": {
+                "custom_metrics": ["disk_pct", "api.p99", "", "exit_code"]
+            }
+        })];
+
+        let metrics = collect_predicate_metrics(&spec, &latest_obs, UiLanguage::Zh);
+        let keys: Vec<&str> = metrics.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(
+            keys,
+            vec!["failed", "exit_code", "duration_ms", "disk_pct", "api.p99", "queue_len"]
+        );
+        assert_eq!(metrics[3].1, "自定义 · disk_pct");
+        assert_eq!(metrics[4].1, "自定义 · api.p99");
+        assert_eq!(metrics[5].1, "自定义 · queue_len");
+
+        let en_metrics = collect_predicate_metrics(&spec, &latest_obs, UiLanguage::En);
+        assert_eq!(en_metrics[3].1, "Custom · disk_pct");
+    }
+
+    #[test]
+    fn resolve_predicate_metric_ignores_stale_custom_input_and_tracks_incomplete() {
+        assert_eq!(
+            resolve_predicate_metric("failed", Some("old_custom")),
+            ("failed".to_string(), false)
+        );
+        assert_eq!(
+            resolve_predicate_metric(CUSTOM_METRIC_SENTINEL, Some(" disk_pct ")),
+            ("disk_pct".to_string(), true)
+        );
+        assert_eq!(
+            resolve_predicate_metric(CUSTOM_METRIC_SENTINEL, Some("   ")),
+            (CUSTOM_METRIC_SENTINEL.to_string(), false)
+        );
+        assert_eq!(
+            resolve_predicate_metric(CUSTOM_METRIC_SENTINEL, None),
+            (CUSTOM_METRIC_SENTINEL.to_string(), false)
+        );
+        assert_eq!(
+            resolve_predicate_metric("", Some("latency_p95")),
+            ("latency_p95".to_string(), true)
+        );
+
+        assert!(!has_incomplete_predicate_metric(&[predicate_with_metric("failed")]));
+        assert!(has_incomplete_predicate_metric(&[predicate_with_metric(
+            CUSTOM_METRIC_SENTINEL
+        )]));
+        assert!(has_incomplete_predicate_metric(&[predicate_with_metric("  ")]));
     }
 }
