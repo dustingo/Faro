@@ -12,7 +12,7 @@ use crate::config::AppSettings;
 use crate::models::{
     BotConfig, BotMemoryRecord, BotRecord, BotRunOutput, BotRunRecord, BotSpec, DeliveryResult,
     DeliveryRow, Finding, Observation, Provenance, RawObservation, ScheduleRecord, Severity,
-    StatusSummary, ToolRecord,
+    StatusSummary,
 };
 use crate::privacy::{decode, encode};
 
@@ -160,31 +160,12 @@ CREATE TABLE IF NOT EXISTS schedules (
   updated_at    TEXT NOT NULL
 );
 
--- Globally registered reusable capabilities (CLI / MCP / Skill).
--- Defined once, referenced by many Bots via bots.config_json -> tool_ids.
 CREATE TABLE IF NOT EXISTS scheduled_bot_attempts (
   schedule_id     TEXT NOT NULL REFERENCES schedules(id) ON DELETE CASCADE,
   run_date        TEXT NOT NULL,
   bot_id          TEXT NOT NULL,
   status          TEXT NOT NULL,
   PRIMARY KEY (schedule_id, run_date, bot_id)
-);
-
-CREATE TABLE IF NOT EXISTS tools (
-  id              TEXT PRIMARY KEY,
-  name            TEXT NOT NULL,
-  kind            TEXT NOT NULL DEFAULT 'cli',
-  description     TEXT NOT NULL DEFAULT '',
-  enabled         INTEGER NOT NULL DEFAULT 1,
-  command         TEXT NOT NULL DEFAULT '',
-  args_json       TEXT NOT NULL DEFAULT '[]',
-  working_dir     TEXT NOT NULL DEFAULT '',
-  env_json        TEXT NOT NULL DEFAULT '[]',
-  timeout_seconds INTEGER NOT NULL DEFAULT 120,
-  allow_exec      INTEGER NOT NULL DEFAULT 0,
-  exclusive       INTEGER NOT NULL DEFAULT 0,
-  created_at      TEXT NOT NULL,
-  updated_at      TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS bot_memory (
@@ -428,7 +409,6 @@ impl Database {
         let mut added_slim = false;
         let mut added_search = false;
         for (table, column, decl) in [
-            ("tools", "exclusive", "INTEGER NOT NULL DEFAULT 0"),
             ("bots", "spec_json", "TEXT"),
             ("bot_runs", "is_read", "INTEGER NOT NULL DEFAULT 0"),
             ("schedules", "recurrence", "TEXT NOT NULL DEFAULT ''"),
@@ -510,7 +490,131 @@ impl Database {
         }
         tx.execute_batch(FTS_TRIGGERS_SQL)?;
         crate::privacy::migrate(&tx)?;
+        Self::migrate_cleanup_legacy_v3(&tx)?;
+        Self::migrate_avatar_ids_v4(&tx)?;
         tx.commit()?;
+        Ok(())
+    }
+
+    fn normalize_legacy_avatar_id(raw: &str) -> Option<&'static str> {
+        match raw.trim() {
+            "owl" => Some("ink-blue"),
+            "fox" => Some("warm-terracotta"),
+            "bot" => Some("silver-lilac"),
+            "cat" => Some("teal-night"),
+            "shiba" => Some("rose-noon"),
+            "bunny" => Some("golden-hour"),
+            "bear" => Some("soft-sage"),
+            "panda" => Some("plum-dusk"),
+            _ => None,
+        }
+    }
+
+    /// One-shot migration: rewrite legacy animal avatar IDs (`owl`, `fox`, ...) to canonical crew IDs.
+    fn migrate_avatar_ids_v4(tx: &Connection) -> Result<()> {
+        let done: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM settings WHERE key = 'migrate_avatar_ids_v4')",
+            [],
+            |r| r.get(0),
+        )?;
+        if done {
+            return Ok(());
+        }
+        let bot_rows: Vec<(String, String)> = {
+            let mut stmt = tx.prepare("SELECT id, config_json FROM bots")?;
+            let mapped = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            mapped.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for (bot_id, raw_cfg) in bot_rows {
+            let decoded = decode(&format!("bots.config_json:{bot_id}"), raw_cfg)?;
+            if let Ok(mut cfg) = serde_json::from_str::<BotConfig>(&decoded) {
+                if let Some(canonical) = Self::normalize_legacy_avatar_id(&cfg.avatar) {
+                    cfg.avatar = canonical.to_string();
+                    let clean = encode(
+                        tx,
+                        &format!("bots.config_json:{bot_id}"),
+                        serde_json::to_string(&cfg)?,
+                    )?;
+                    tx.execute(
+                        "UPDATE bots SET config_json = ? WHERE id = ?",
+                        params![clean, bot_id],
+                    )?;
+                }
+            }
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO settings (key, value_json, updated_at) VALUES ('migrate_avatar_ids_v4', 'true', datetime('now'))",
+            [],
+        )?;
+        Ok(())
+    }
+
+    /// One-shot cleanup migration: drops the retired `tools` table and rewrites
+    /// `bots.config_json` and `settings.value_json` to strip legacy fields
+    /// (`tool_ids`, `llm_*`, `model_connections`, legacy `webhook_*`, etc.).
+    fn migrate_cleanup_legacy_v3(tx: &Connection) -> Result<()> {
+        let done: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM settings WHERE key = 'cleanup_legacy_v3')",
+            [],
+            |r| r.get(0),
+        )?;
+        if done {
+            return Ok(());
+        }
+        tx.execute_batch("DROP TABLE IF EXISTS tools;")?;
+
+        // Rewrite bots.config_json through current BotConfig to drop retired keys.
+        let bot_rows: Vec<(String, String)> = {
+            let mut stmt = tx.prepare("SELECT id, config_json FROM bots")?;
+            let mapped = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            mapped.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for (bot_id, raw_cfg) in bot_rows {
+            let decoded = decode(&format!("bots.config_json:{bot_id}"), raw_cfg)?;
+            if let Ok(cfg) = serde_json::from_str::<BotConfig>(&decoded) {
+                let clean = encode(
+                    tx,
+                    &format!("bots.config_json:{bot_id}"),
+                    serde_json::to_string(&cfg)?,
+                )?;
+                tx.execute(
+                    "UPDATE bots SET config_json = ? WHERE id = ?",
+                    params![clean, bot_id],
+                )?;
+            }
+        }
+
+        // Rewrite settings.value_json through current AppSettings to drop retired keys.
+        if let Some(raw_settings) = tx
+            .query_row(
+                "SELECT value_json FROM settings WHERE key = 'app_settings'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            let decoded = decode("settings.value_json:app_settings", raw_settings)?;
+            if let Ok(settings) = serde_json::from_str::<AppSettings>(&decoded) {
+                let clean = encode(
+                    tx,
+                    "settings.value_json:app_settings",
+                    serde_json::to_string(&settings)?,
+                )?;
+                tx.execute(
+                    "UPDATE settings SET value_json = ? WHERE key = 'app_settings'",
+                    params![clean],
+                )?;
+            }
+        }
+
+        tx.execute(
+            "INSERT OR REPLACE INTO settings (key, value_json, updated_at) VALUES ('cleanup_legacy_v3', 'true', datetime('now'))",
+            [],
+        )?;
         Ok(())
     }
 
@@ -668,197 +772,6 @@ impl Database {
     // Tool registry
     // ------------------------------------------------------------------
 
-    pub fn list_tools(&self) -> Result<Vec<ToolRecord>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare_cached("SELECT * FROM tools ORDER BY kind ASC, id ASC")?;
-        let rows = stmt.query_map([], row_to_tool_record)?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
-        }
-        Ok(out)
-    }
-
-    pub fn get_tool(&self, tool_id: &str) -> Result<Option<ToolRecord>> {
-        let conn = self.connect()?;
-        conn.query_row(
-            "SELECT * FROM tools WHERE id = ?",
-            params![tool_id],
-            row_to_tool_record,
-        )
-        .optional()
-        .map_err(Into::into)
-    }
-
-    /// Resolve the Tool records bound to a Bot, preserving the Bot's declared order.
-    /// Unknown / disabled Tools are skipped rather than failing the run.
-    pub fn resolve_bot_tools(&self, tool_ids: &[String]) -> Result<Vec<ToolRecord>> {
-        if tool_ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let all = self.list_tools()?;
-        let by_id: std::collections::HashMap<&str, &ToolRecord> =
-            all.iter().map(|t| (t.id.as_str(), t)).collect();
-        let mut out = Vec::new();
-        for id in tool_ids {
-            if let Some(t) = by_id.get(id.as_str()) {
-                if t.enabled {
-                    out.push((*t).clone());
-                }
-            }
-        }
-        Ok(out)
-    }
-
-    /// Bot that currently holds an exclusive Tool, if any.
-    pub fn exclusive_owner_of(&self, tool_id: &str) -> Result<Option<BotRecord>> {
-        let tool = match self.get_tool(tool_id)? {
-            Some(t) if t.exclusive => t,
-            _ => return Ok(None),
-        };
-        for bot in self.list_bots()? {
-            if bot.config.tool_ids.iter().any(|id| id == &tool.id) {
-                return Ok(Some(bot));
-            }
-        }
-        Ok(None)
-    }
-
-    /// Enforce the exclusivity invariant before a Bot's bindings are written.
-    /// `bot_id` may keep a Tool it already owns; any *other* Bot holding it is a conflict.
-    pub fn assert_can_bind(&self, bot_id: &str, tool_ids: &[String]) -> Result<()> {
-        for id in tool_ids {
-            let Some(tool) = self.get_tool(id)? else {
-                continue;
-            };
-            if !tool.exclusive {
-                continue;
-            }
-            for other in self.list_bots()? {
-                if other.id == bot_id {
-                    continue;
-                }
-                if other.config.tool_ids.iter().any(|t| t == id) {
-                    anyhow::bail!(
-                        "工具「{}」被标记为独占，已绑定在 Bot「{}」上，不能同时绑定到「{}」",
-                        tool.name,
-                        other.name,
-                        bot_id
-                    );
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Refuse to turn a shared Tool into an exclusive one while several Bots use it.
-    pub fn assert_can_make_exclusive(&self, tool: &ToolRecord) -> Result<()> {
-        if !tool.exclusive {
-            return Ok(());
-        }
-        let current = self.get_tool(&tool.id)?;
-        if current.map(|c| c.exclusive).unwrap_or(false) {
-            return Ok(()); // already exclusive; no new conflict
-        }
-        let users: Vec<String> = self
-            .list_bots()?
-            .into_iter()
-            .filter(|b| b.config.tool_ids.iter().any(|t| t == &tool.id))
-            .map(|b| b.name)
-            .collect();
-        if users.len() > 1 {
-            anyhow::bail!(
-                "工具「{}」当前被 {} 个 Bot 共用（{}），标记独占前请先解除其他 Bot 的绑定",
-                tool.name,
-                users.len(),
-                users.join("、")
-            );
-        }
-        Ok(())
-    }
-
-    pub fn upsert_tool(&self, tool: &ToolRecord, now_iso: &str) -> Result<ToolRecord> {
-        if tool.id.trim().is_empty() {
-            anyhow::bail!("Tool ID 不能为空");
-        }
-        if tool.name.trim().is_empty() {
-            anyhow::bail!("Tool 名称不能为空");
-        }
-        self.assert_can_make_exclusive(tool)?;
-        let conn = self.connect()?;
-        let args_json = serde_json::to_string(&tool.args_template)?;
-        let env_json = encode(
-            &conn,
-            &format!("tools.env_json:{}", tool.id.trim()),
-            serde_json::to_string(&tool.env)?,
-        )?;
-        conn.execute(
-            "INSERT INTO tools (id, name, kind, description, enabled, command, args_json, working_dir, env_json, timeout_seconds, allow_exec, exclusive, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT(id) DO UPDATE SET
-               name = excluded.name,
-               kind = excluded.kind,
-               description = excluded.description,
-               enabled = excluded.enabled,
-               command = excluded.command,
-               args_json = excluded.args_json,
-               working_dir = excluded.working_dir,
-               env_json = excluded.env_json,
-               timeout_seconds = excluded.timeout_seconds,
-               allow_exec = excluded.allow_exec,
-               exclusive = excluded.exclusive,
-               updated_at = excluded.updated_at",
-            params![
-                tool.id.trim(),
-                tool.name.trim(),
-                tool.kind.trim(),
-                tool.description.trim(),
-                i32::from(tool.enabled),
-                tool.command.trim(),
-                args_json,
-                tool.working_dir.trim(),
-                env_json,
-                tool.timeout_seconds.max(1) as i64,
-                i32::from(tool.allow_exec),
-                i32::from(tool.exclusive),
-                now_iso,
-                now_iso
-            ],
-        )?;
-        drop(conn);
-        self.get_tool(tool.id.trim())?
-            .ok_or_else(|| anyhow::anyhow!("tool '{}' not found after upsert", tool.id))
-    }
-
-    pub fn delete_tool(&self, tool_id: &str) -> Result<bool> {
-        let conn = self.connect()?;
-        let changed = conn.execute("DELETE FROM tools WHERE id = ?", params![tool_id])?;
-        Ok(changed > 0)
-    }
-
-    /// Remove a deleted Tool's ID from every Bot that referenced it.
-    pub fn detach_tool_from_bots(&self, tool_id: &str, now_iso: &str) -> Result<usize> {
-        let bots = self.list_bots()?;
-        let mut touched = 0usize;
-        for mut bot in bots {
-            let before = bot.config.tool_ids.len();
-            bot.config.tool_ids.retain(|t| t != tool_id);
-            if bot.config.tool_ids.len() != before {
-                self.upsert_bot(
-                    &bot.id,
-                    &bot.name,
-                    &bot.description,
-                    &bot.bot_type,
-                    bot.enabled,
-                    &bot.config,
-                    now_iso,
-                )?;
-                touched += 1;
-            }
-        }
-        Ok(touched)
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub fn upsert_bot(
         &self,
@@ -883,7 +796,6 @@ impl Database {
     }
 
     /// Create or update a Bot together with its unified spec.
-    /// Pass `None` to leave an existing spec untouched (legacy callers).
     #[allow(clippy::too_many_arguments)]
     pub fn upsert_bot_with_spec(
         &self,
@@ -896,9 +808,7 @@ impl Database {
         spec: Option<&BotSpec>,
         now_iso: &str,
     ) -> Result<BotRecord> {
-        // Enforced centrally so no caller (GUI, CLI, tests) can bypass exclusivity.
         config.execution.validate()?;
-        self.assert_can_bind(id, &config.tool_ids)?;
         let conn = self.connect()?;
         let cfg_json = encode(
             &conn,
@@ -1356,6 +1266,77 @@ impl Database {
             params![read, starred, bot_id, id])?;
         anyhow::ensure!(count == 1, "该记录已被删除或清理");
         Ok(())
+    }
+
+    /// Mark all unread runs as read, optionally scoped to a single Bot.
+    pub fn mark_all_runs_read(&self, bot_id: Option<&str>) -> Result<usize> {
+        let conn = self.connect()?;
+        let changed = match bot_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(bid) => conn.execute(
+                "UPDATE bot_runs SET is_read = 1 WHERE is_read = 0 AND bot_id = ?",
+                params![bid],
+            )?,
+            None => conn.execute("UPDATE bot_runs SET is_read = 1 WHERE is_read = 0", [])?,
+        };
+        Ok(changed)
+    }
+
+    pub fn get_run_by_id(&self, run_id: i64) -> Result<Option<BotRunRecord>> {
+        Ok(self
+            .connect()?
+            .query_row(
+                "SELECT * FROM bot_runs WHERE id = ?",
+                params![run_id],
+                row_to_bot_run_record,
+            )
+            .optional()?)
+    }
+
+    pub fn list_runs_filtered(
+        &self,
+        bot_id: Option<&str>,
+        status: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<BotRunRecord>> {
+        let conn = self.connect()?;
+        let bid = bot_id.map(str::trim).filter(|s| !s.is_empty());
+        let st = status.map(str::trim).filter(|s| !s.is_empty());
+        let cap = limit.clamp(1, 500) as i64;
+        let mut out = Vec::new();
+        match (bid, st) {
+            (Some(b), Some(s)) => {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT * FROM bot_runs WHERE bot_id = ?1 AND status = ?2 ORDER BY id DESC LIMIT ?3",
+                )?;
+                for r in stmt.query_map(params![b, s, cap], row_to_bot_run_record)? {
+                    out.push(r?);
+                }
+            }
+            (Some(b), None) => {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT * FROM bot_runs WHERE bot_id = ?1 ORDER BY id DESC LIMIT ?2",
+                )?;
+                for r in stmt.query_map(params![b, cap], row_to_bot_run_record)? {
+                    out.push(r?);
+                }
+            }
+            (None, Some(s)) => {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT * FROM bot_runs WHERE status = ?1 ORDER BY id DESC LIMIT ?2",
+                )?;
+                for r in stmt.query_map(params![s, cap], row_to_bot_run_record)? {
+                    out.push(r?);
+                }
+            }
+            (None, None) => {
+                let mut stmt =
+                    conn.prepare_cached("SELECT * FROM bot_runs ORDER BY id DESC LIMIT ?1")?;
+                for r in stmt.query_map(params![cap], row_to_bot_run_record)? {
+                    out.push(r?);
+                }
+            }
+        }
+        Ok(out)
     }
 
     pub fn get_bot_run(&self, bot_id: &str, run_id: i64) -> Result<Option<BotRunRecord>> {
@@ -2213,30 +2194,6 @@ fn normalize_bot_type(raw: &str) -> String {
 /// `custom` is a valid stored type but is not runnable until a capability is chosen.
 pub fn is_runnable_bot_type(raw: &str) -> bool {
     matches!(normalize_bot_type(raw).as_str(), "cli_task" | "agent_task")
-}
-
-fn row_to_tool_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<ToolRecord> {
-    let args_str: String = r.get("args_json")?;
-    let env_str = decode(
-        &format!("tools.env_json:{}", r.get::<_, String>("id")?),
-        r.get("env_json")?,
-    )?;
-    Ok(ToolRecord {
-        id: r.get("id")?,
-        name: r.get("name")?,
-        kind: r.get("kind")?,
-        description: r.get("description")?,
-        enabled: r.get::<_, i32>("enabled")? != 0,
-        command: r.get("command")?,
-        args_template: serde_json::from_str(&args_str).unwrap_or_default(),
-        working_dir: r.get("working_dir")?,
-        env: serde_json::from_str(&env_str).unwrap_or_default(),
-        timeout_seconds: r.get::<_, i64>("timeout_seconds")?.max(1) as u64,
-        allow_exec: r.get::<_, i32>("allow_exec")? != 0,
-        exclusive: r.get::<_, i32>("exclusive")? != 0,
-        created_at: r.get("created_at")?,
-        updated_at: r.get("updated_at")?,
-    })
 }
 
 fn row_to_bot_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<BotRecord> {

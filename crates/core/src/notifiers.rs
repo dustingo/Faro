@@ -950,6 +950,261 @@ pub fn build_tuitui_markdown(msg: &NotificationMessage) -> String {
     )
 }
 
+fn escape_html(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn discord_embed_color(msg: &NotificationMessage) -> u32 {
+    if msg.is_normal_report {
+        0x16A34A
+    } else {
+        match msg.highest_severity {
+            Severity::Critical => 0xD93025,
+            Severity::High => 0xE67700,
+            Severity::Medium => 0xD97706,
+            Severity::Low => 0x2563EB,
+            Severity::Info => 0x3873FA,
+        }
+    }
+}
+
+fn build_slack_payload(msg: &NotificationMessage) -> Value {
+    let style = message_style(msg);
+    let header_text = truncate_chars(&format!("{} {}", style.emoji, msg.bot_name), 150, "…");
+    let time_str = short_time(&msg.sent_at);
+    let mut blocks = vec![
+        json!({
+            "type": "header",
+            "text": { "type": "plain_text", "text": header_text, "emoji": true }
+        }),
+        json!({
+            "type": "context",
+            "elements": [{
+                "type": "mrkdwn",
+                "text": format!("*{}*  ·  {}", msg.summary_line, time_str)
+            }]
+        }),
+    ];
+
+    if msg.items.is_empty() {
+        let body = truncate_chars(msg.markdown.trim(), 2900, "\n…（更多请查看 Faro 收件箱）");
+        blocks.push(json!({
+            "type": "section",
+            "text": { "type": "mrkdwn", "text": body }
+        }));
+    } else {
+        for item in msg.items.iter().take(8) {
+            let item_style = item_style_for(msg, item);
+            let mut text = format!("*{} [{}] {}*", item_style.emoji, item_style.label, item.title);
+            if show_subject(item) {
+                text.push_str(&format!("\n`{}`", item.subject.trim()));
+            }
+            if !item.summary.trim().is_empty() {
+                text.push('\n');
+                text.push_str(&truncate_chars(item.summary.trim(), 1200, "…"));
+            }
+            if let Some(url) = item.url.as_deref().map(str::trim).filter(|u| is_http_url(u)) {
+                text.push_str(&format!("\n<{url}|查看详情>"));
+            }
+            blocks.push(json!({
+                "type": "section",
+                "text": { "type": "mrkdwn", "text": truncate_chars(&text, 2900, "…") }
+            }));
+        }
+        if msg.items.len() > 8 {
+            blocks.push(json!({
+                "type": "context",
+                "elements": [{
+                    "type": "mrkdwn",
+                    "text": format!("其余 {} 条结论请查看 Faro 收件箱", msg.items.len() - 8)
+                }]
+            }));
+        }
+    }
+
+    json!({
+        "text": format!("{} {} — {}", style.emoji, msg.bot_name, msg.summary_line),
+        "blocks": blocks
+    })
+}
+
+fn build_discord_payload(msg: &NotificationMessage) -> Value {
+    let style = message_style(msg);
+    let title = truncate_chars(&format!("{} {}", style.emoji, msg.bot_name), 250, "…");
+    let mut description = msg.summary_line.clone();
+    let mut fields = Vec::new();
+
+    if msg.items.is_empty() {
+        let body = truncate_chars(msg.markdown.trim(), 3800, "\n…（更多请查看 Faro 收件箱）");
+        if !body.is_empty() {
+            description = body;
+        }
+    } else if msg.items.len() == 1 {
+        let item = &msg.items[0];
+        let item_style = item_style_for(msg, item);
+        let mut body = format!("**{} [{}] {}**\n", item_style.emoji, item_style.label, item.title);
+        if show_subject(item) {
+            body.push_str(&format!("`{}`\n", item.subject.trim()));
+        }
+        if !item.summary.trim().is_empty() {
+            body.push_str(item.summary.trim());
+        }
+        if let Some(url) = item.url.as_deref().map(str::trim).filter(|u| is_http_url(u)) {
+            body.push_str(&format!("\n[查看详情]({url})"));
+        }
+        description = truncate_chars(&body, 3800, "\n…（更多请查看 Faro 收件箱）");
+    } else {
+        for item in msg.items.iter().take(10) {
+            let item_style = item_style_for(msg, item);
+            let name = truncate_chars(
+                &format!("{} [{}] {}", item_style.emoji, item_style.label, item.title),
+                250,
+                "…",
+            );
+            let mut val = String::new();
+            if show_subject(item) {
+                val.push_str(&format!("`{}`\n", item.subject.trim()));
+            }
+            if !item.summary.trim().is_empty() {
+                val.push_str(&truncate_chars(item.summary.trim(), 900, "…"));
+            } else {
+                val.push('—');
+            }
+            if let Some(url) = item.url.as_deref().map(str::trim).filter(|u| is_http_url(u)) {
+                val.push_str(&format!("\n[查看详情]({url})"));
+            }
+            fields.push(json!({
+                "name": name,
+                "value": truncate_chars(&val, 1000, "…"),
+                "inline": false
+            }));
+        }
+    }
+
+    let mut embed = json!({
+        "title": title,
+        "description": description,
+        "color": discord_embed_color(msg),
+        "footer": { "text": format!("Faro · {}", short_time(&msg.sent_at)) }
+    });
+    if !fields.is_empty() {
+        embed["fields"] = Value::Array(fields);
+    }
+    json!({
+        "embeds": [embed]
+    })
+}
+
+fn build_telegram_payload(chat_id: &str, msg: &NotificationMessage) -> Value {
+    let style = message_style(msg);
+    let time_str = short_time(&msg.sent_at);
+    let mut text = format!(
+        "<b>{} {}</b>\n<i>{}</i> · {}\n",
+        style.emoji,
+        escape_html(&msg.bot_name),
+        escape_html(&msg.summary_line),
+        escape_html(&time_str)
+    );
+
+    if msg.items.is_empty() {
+        if !msg.markdown.trim().is_empty() {
+            text.push('\n');
+            text.push_str(&escape_html(&truncate_chars(
+                msg.markdown.trim(),
+                3200,
+                "\n…",
+            )));
+        }
+    } else {
+        for item in msg.items.iter().take(8) {
+            let item_style = item_style_for(msg, item);
+            text.push_str(&format!(
+                "\n<b>{} [{}] {}</b>",
+                item_style.emoji,
+                item_style.label,
+                escape_html(&item.title)
+            ));
+            if show_subject(item) {
+                text.push_str(&format!("\n<code>{}</code>", escape_html(item.subject.trim())));
+            }
+            if !item.summary.trim().is_empty() {
+                text.push('\n');
+                text.push_str(&escape_html(&truncate_chars(
+                    item.summary.trim(),
+                    900,
+                    "…",
+                )));
+            }
+            if let Some(url) = item.url.as_deref().map(str::trim).filter(|u| is_http_url(u)) {
+                text.push_str(&format!("\n<a href=\"{}\">查看详情</a>", escape_html(url)));
+            }
+            text.push('\n');
+        }
+        if msg.items.len() > 8 {
+            text.push_str(&format!(
+                "\n<i>其余 {} 条结论请查看 Faro 收件箱</i>",
+                msg.items.len() - 8
+            ));
+        }
+    }
+
+    json!({
+        "chat_id": chat_id,
+        "text": truncate_chars(&text, 3900, "\n…"),
+        "parse_mode": "HTML",
+        "disable_web_page_preview": true
+    })
+}
+
+fn build_bark_payload(msg: &NotificationMessage) -> Value {
+    let style = message_style(msg);
+    let title = format!("{} {}", style.emoji, msg.bot_name);
+    let mut body = msg.summary_line.clone();
+    if let Some(first) = msg.items.first() {
+        let summary = truncate_chars(first.summary.trim(), 600, "…");
+        if !summary.is_empty() {
+            body = format!("{}\n{}", first.title, summary);
+        } else {
+            body = first.title.clone();
+        }
+        if msg.items.len() > 1 {
+            body.push_str(&format!("\n（共 {} 条结论）", msg.items.len()));
+        }
+    } else if !msg.markdown.trim().is_empty() {
+        body = truncate_chars(msg.markdown.trim(), 700, "…");
+    }
+
+    let level = if !msg.is_normal_report && msg.highest_severity >= Severity::High {
+        "timeSensitive"
+    } else {
+        "active"
+    };
+    let mut payload = json!({
+        "title": truncate_chars(&title, 120, "…"),
+        "body": truncate_chars(&body, 1000, "…"),
+        "group": "Faro",
+        "level": level,
+    });
+    if let Some(url) = msg
+        .items
+        .iter()
+        .filter_map(|i| i.url.as_deref().map(str::trim))
+        .find(|u| is_http_url(u))
+    {
+        payload["url"] = Value::String(url.to_string());
+    }
+    payload
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn deliver_markdown_for_bot(
     title: &str,
@@ -1077,6 +1332,30 @@ pub(crate) async fn deliver_notification(
             continue;
         }
 
+        let is_telegram_target = ch == "telegram"
+            || settings.delivery_targets.iter().any(|target| {
+                target.id.trim().eq_ignore_ascii_case(&ch)
+                    && target.channel.trim().eq_ignore_ascii_case("telegram")
+            });
+        if is_telegram_target {
+            results.push(
+                send_telegram(
+                    &ch,
+                    msg,
+                    content_hash,
+                    settings,
+                    db,
+                    http,
+                    bot_id,
+                    dry_run,
+                    daily_webhook_dedupe,
+                    &now_iso,
+                )
+                .await?,
+            );
+            continue;
+        }
+
         let (kind, webhook_url) = match resolve_webhook_ready(
             &ch,
             settings,
@@ -1097,6 +1376,9 @@ pub(crate) async fn deliver_notification(
             "feishu" => build_feishu_payload(msg),
             "dingtalk" => build_dingtalk_payload(msg),
             "wecom" => build_wecom_payload(msg),
+            "slack" => build_slack_payload(msg),
+            "discord" => build_discord_payload(msg),
+            "bark" => build_bark_payload(msg),
             _ => build_generic_payload(msg),
         };
         results.push(
@@ -1126,18 +1408,117 @@ enum ResolvedWebhook<'a> {
         url: &'a str,
         enabled: bool,
     },
-    Legacy {
-        kind: &'a str,
-        url: &'a str,
-    },
 }
 
-fn normalize_channel_id(raw: &str) -> String {
+pub(crate) fn normalize_channel_id(raw: &str) -> String {
     let trimmed = raw.trim();
     let lower = trimmed.to_ascii_lowercase();
     match lower.as_str() {
-        "file" | "feishu" | "dingtalk" | "wecom" | "generic" | "tuitui" => lower,
+        "file" | "feishu" | "dingtalk" | "wecom" | "slack" | "discord" | "telegram" | "bark"
+        | "generic" | "tuitui" => lower,
         _ => trimmed.to_string(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_telegram(
+    channel_id: &str,
+    msg: &NotificationMessage,
+    content_hash: &str,
+    settings: &AppSettings,
+    db: &Database,
+    http: &HttpClient,
+    bot_id: &str,
+    dry_run: bool,
+    daily_dedupe: bool,
+    now_iso: &str,
+) -> anyhow::Result<DeliveryResult> {
+    let digest_date = msg.digest_date.as_str();
+    let key = format!("{bot_id}:{channel_id}");
+    let target = settings.delivery_targets.iter().find(|target| {
+        target.id.trim().eq_ignore_ascii_case(channel_id)
+            || target.channel.eq_ignore_ascii_case(channel_id)
+    });
+    let Some(target) = target else {
+        return Ok(DeliveryResult {
+            channel_id: channel_id.to_string(),
+            status: "disabled".to_string(),
+            detail: "未配置 Telegram 投递目标".to_string(),
+        });
+    };
+    if !target.enabled && !dry_run {
+        return Ok(DeliveryResult {
+            channel_id: channel_id.to_string(),
+            status: "disabled".to_string(),
+            detail: format!("投递目标「{}」已暂停", target.name),
+        });
+    }
+    let token = target.app_secret.trim();
+    let chat_id = target.target.trim();
+    if token.is_empty() || chat_id.is_empty() {
+        return Ok(DeliveryResult {
+            channel_id: channel_id.to_string(),
+            status: "disabled".to_string(),
+            detail: "Telegram 目标缺少 Bot Token 或 Chat ID".to_string(),
+        });
+    }
+    if daily_dedupe && !dry_run && db.has_sent_delivery(digest_date, &key)? {
+        return Ok(DeliveryResult {
+            channel_id: channel_id.to_string(),
+            status: "skipped_duplicate".to_string(),
+            detail: format!("already sent for {digest_date}"),
+        });
+    }
+    let api_base = if target.url.trim().is_empty() {
+        "https://api.telegram.org"
+    } else {
+        target.url.trim().trim_end_matches('/')
+    };
+    let endpoint = format!("{api_base}/bot{token}/sendMessage");
+    let payload = build_telegram_payload(chat_id, msg);
+    let preview = serde_json::to_string(&payload).unwrap_or_default();
+    if dry_run {
+        return Ok(DeliveryResult {
+            channel_id: channel_id.to_string(),
+            status: "preview".to_string(),
+            detail: truncate_chars(&preview, 240, "…"),
+        });
+    }
+
+    match http.post_json(&endpoint, &payload, &[], None).await {
+        Ok(_) => {
+            let _ = db.record_delivery(
+                digest_date,
+                &key,
+                "sent",
+                content_hash,
+                &preview,
+                None,
+                now_iso,
+            );
+            Ok(DeliveryResult {
+                channel_id: channel_id.to_string(),
+                status: "sent".to_string(),
+                detail: "delivered".to_string(),
+            })
+        }
+        Err(err) => {
+            let err_str = crate::privacy::output(&err.to_string(), [token]);
+            let _ = db.record_delivery(
+                digest_date,
+                &key,
+                "failed",
+                content_hash,
+                &preview,
+                Some(&err_str),
+                now_iso,
+            );
+            Ok(DeliveryResult {
+                channel_id: channel_id.to_string(),
+                status: "failed".to_string(),
+                detail: err_str,
+            })
+        }
     }
 }
 
@@ -1263,37 +1644,19 @@ async fn send_tuitui(
 }
 
 fn resolve_webhook_channel<'a>(ch: &str, settings: &'a AppSettings) -> Option<ResolvedWebhook<'a>> {
-    if let Some(target) = settings
+    settings
         .delivery_targets
         .iter()
-        .find(|t| !t.id.trim().is_empty() && t.id.trim().eq_ignore_ascii_case(ch))
-    {
-        return Some(ResolvedWebhook::Target {
+        .find(|t| {
+            (!t.id.trim().is_empty() && t.id.trim().eq_ignore_ascii_case(ch))
+                || (!t.channel.trim().is_empty() && t.channel.trim().eq_ignore_ascii_case(ch))
+        })
+        .map(|target| ResolvedWebhook::Target {
             name: target.name.trim(),
             kind: target.channel.trim(),
             url: target.url.trim(),
             enabled: target.enabled,
-        });
-    }
-    match ch.to_ascii_lowercase().as_str() {
-        "feishu" => Some(ResolvedWebhook::Legacy {
-            kind: "feishu",
-            url: settings.webhook_feishu.trim(),
-        }),
-        "dingtalk" => Some(ResolvedWebhook::Legacy {
-            kind: "dingtalk",
-            url: settings.webhook_dingtalk.trim(),
-        }),
-        "wecom" => Some(ResolvedWebhook::Legacy {
-            kind: "wecom",
-            url: settings.webhook_wecom.trim(),
-        }),
-        "generic" => Some(ResolvedWebhook::Legacy {
-            kind: "generic",
-            url: settings.webhook_generic.trim(),
-        }),
-        _ => None,
-    }
+        })
 }
 
 fn resolve_webhook_ready(
@@ -1316,23 +1679,20 @@ fn resolve_webhook_ready(
         }
     };
 
-    match resolved {
-        ResolvedWebhook::Target { name, enabled, .. } if !enabled && !dry_run => {
-            let label = if name.is_empty() { ch } else { name };
-            return Ok(Err(DeliveryResult {
-                channel_id: ch.to_string(),
-                status: "disabled".to_string(),
-                detail: format!("投递目标「{label}」已暂停"),
-            }));
-        }
-        ResolvedWebhook::Legacy { .. } if !settings.notify_enabled && !dry_run => {
-            return Ok(Err(DeliveryResult {
-                channel_id: ch.to_string(),
-                status: "disabled".to_string(),
-                detail: "notify_enabled is false".to_string(),
-            }));
-        }
-        _ => {}
+    let ResolvedWebhook::Target {
+        name,
+        kind,
+        url,
+        enabled,
+    } = resolved;
+
+    if !enabled && !dry_run {
+        let label = if name.is_empty() { ch } else { name };
+        return Ok(Err(DeliveryResult {
+            channel_id: ch.to_string(),
+            status: "disabled".to_string(),
+            detail: format!("投递目标「{label}」已暂停"),
+        }));
     }
 
     if daily_dedupe && !dry_run && db.has_sent_delivery(digest_date, delivery_channel_key)? {
@@ -1343,30 +1703,16 @@ fn resolve_webhook_ready(
         }));
     }
 
-    let (kind, url, target_label) = match resolved {
-        ResolvedWebhook::Target {
-            name, kind, url, ..
-        } => (
-            kind.to_ascii_lowercase(),
-            url.to_string(),
-            Some(if name.is_empty() { ch } else { name }),
-        ),
-        ResolvedWebhook::Legacy { kind, url } => (kind.to_string(), url.to_string(), None),
-    };
-
     if url.is_empty() {
-        let detail = match target_label {
-            Some(label) => format!("投递目标「{label}」未配置 Webhook URL"),
-            None => format!("webhook URL for '{ch}' is not configured"),
-        };
+        let label = if name.is_empty() { ch } else { name };
         return Ok(Err(DeliveryResult {
             channel_id: ch.to_string(),
             status: "disabled".to_string(),
-            detail,
+            detail: format!("投递目标「{label}」未配置 Webhook URL"),
         }));
     }
 
-    Ok(Ok((kind, url)))
+    Ok(Ok((kind.to_ascii_lowercase(), url.to_string())))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1857,5 +2203,46 @@ mod tests {
         let ai_md = build_tuitui_markdown(&ai_report);
         assert!(ai_md.contains("### 今日要点"));
         assert!(!ai_md.contains("```text"));
+    }
+
+    #[test]
+    fn slack_discord_telegram_bark_payloads_format_cleanly() {
+        let f = sample_finding(
+            Severity::Critical,
+            "数据库连接失败 <prod>",
+            "pg-main",
+            "timeout & retry exhausted",
+            Some("https://status.example.com/db"),
+        );
+        let msg = NotificationMessage::from_findings(
+            "db_guard",
+            "数据库哨兵",
+            "2026-12-23",
+            "2026-12-23T11:00:00+08:00",
+            &[&f],
+        );
+
+        let slack = build_slack_payload(&msg);
+        assert!(slack["text"].as_str().unwrap().contains("数据库哨兵"));
+        assert_eq!(slack["blocks"][0]["type"], "header");
+
+        let discord = build_discord_payload(&msg);
+        assert_eq!(discord["embeds"][0]["color"], 0xD93025);
+        assert!(discord["embeds"][0]["description"]
+            .as_str()
+            .unwrap()
+            .contains("数据库连接失败"));
+
+        let tg = build_telegram_payload("-100123456", &msg);
+        assert_eq!(tg["chat_id"], "-100123456");
+        assert_eq!(tg["parse_mode"], "HTML");
+        let tg_text = tg["text"].as_str().unwrap();
+        assert!(tg_text.contains("&lt;prod&gt;"));
+        assert!(tg_text.contains("timeout &amp; retry exhausted"));
+
+        let bark = build_bark_payload(&msg);
+        assert_eq!(bark["group"], "Faro");
+        assert_eq!(bark["level"], "timeSensitive");
+        assert_eq!(bark["url"], "https://status.example.com/db");
     }
 }

@@ -203,7 +203,3 @@ pub fn color4_to_rgba(c: [u8; 4]) -> Rgba {
 pub fn rgba_from_hex(raw: &str, fallback: Rgba) -> Rgba {
     parse_hex_color(raw).map(color4_to_rgba).unwrap_or(fallback)
 }
-
-pub fn parse_color4(raw: &str) -> Rgba {
-    color4_to_rgba(crate::animal_sprites::parse_color(raw))
-}

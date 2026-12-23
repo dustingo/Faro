@@ -11,6 +11,7 @@ pub mod memory;
 pub mod models;
 pub mod notifiers;
 pub mod pipeline;
+pub mod portability;
 pub mod power;
 pub mod privacy;
 mod recurrence;
@@ -25,12 +26,16 @@ pub use chain::{
 pub use config::{AppSettings, RuntimePaths};
 pub use db::Database;
 pub use memory::{
-    build_agent_memory_instruction, parse_agent_memory_output, ChainTriggerContext,
-    ParsedAgentMemory,
+    build_agent_instruction, build_agent_memory_instruction, parse_agent_memory_output,
+    ChainTriggerContext, ParsedAgentMemory,
 };
 pub use models::*;
 pub use pipeline::{
     ensure_initialized, run_bot, BotRunOptions, ProgressCallback, RunProgressEvent,
+};
+pub use portability::{
+    export_bots, import_bots, BotExportBundle, ExportOutcome, ExportedBot, ExportedSchedule,
+    ImportOutcome, EXPORT_SCHEMA_V1,
 };
 pub use power::{is_on_ac_power, PowerManager};
 pub use scheduler::{

@@ -307,6 +307,7 @@ pub struct AppState {
     pub schedule_once: String,
     pub schedule_cron: String,
     pub create_draft: Option<CreateDraft>,
+    pub import_modal: Option<ImportModalState>,
     pub edit_draft: Option<EditBotDraft>,
     pub terminal_dock: Option<TerminalDockState>,
     pub terminal_ui: Rc<RefCell<crate::terminal::TerminalUi>>,
@@ -325,6 +326,7 @@ pub struct AppState {
     pub hydrated_run_bots: Vec<String>,
     pub hydrating_runs: HashMap<String, i64>,
     pub inbox_filter: usize,
+    pub inbox_bot_filter: Option<String>,
     pub inbox_scroll: VirtualListScrollHandle,
     pub history_scroll: VirtualListScrollHandle,
     pub inbox_selected_index: Option<usize>,
@@ -485,6 +487,7 @@ impl AppState {
             schedule_once: String::new(),
             schedule_cron: String::new(),
             create_draft: None,
+            import_modal: None,
             edit_draft: None,
             terminal_dock: None,
             terminal_ui,
@@ -503,6 +506,7 @@ impl AppState {
             hydrated_run_bots: Vec::new(),
             hydrating_runs: HashMap::new(),
             inbox_filter: 0,
+            inbox_bot_filter: None,
             inbox_scroll: VirtualListScrollHandle::new(),
             history_scroll: VirtualListScrollHandle::new(),
             inbox_selected_index: None,
@@ -881,6 +885,95 @@ impl AppState {
                     }
                 }
             }
+            BridgeEvent::AllRunsMarkedRead { bot_id, result } => match result {
+                Ok(count) => {
+                    for entry in &mut self.entries {
+                        if bot_id.as_deref().is_none_or(|b| b == entry.bot_id) {
+                            entry.read = true;
+                        }
+                    }
+                    self.touch_data();
+                    if count > 0 {
+                        let msg = if self.language == UiLanguage::En {
+                            format!(
+                                "Marked {count} run{} as read",
+                                if count == 1 { "" } else { "s" }
+                            )
+                        } else {
+                            format!("已将 {count} 条记录标为已读")
+                        };
+                        self.toast(msg);
+                    }
+                    self.bridge.refresh_entries();
+                }
+                Err(err) => {
+                    self.toast(format!(
+                        "{}：{err}",
+                        crate::i18n::t_en(self.language, "批量标记失败", "Failed to mark all read")
+                    ));
+                    self.bridge.refresh_entries();
+                }
+            },
+            BridgeEvent::BotsExported(result) => match result {
+                Ok((json, bot_count, sanitized)) => {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(json));
+                    let msg = if self.language == UiLanguage::En {
+                        if sanitized > 0 {
+                            format!(
+                                "Copied {bot_count} Bot config(s) to clipboard ({sanitized} secret env sanitized)"
+                            )
+                        } else {
+                            format!("Copied {bot_count} Bot config(s) to clipboard")
+                        }
+                    } else if sanitized > 0 {
+                        format!(
+                            "已复制 {bot_count} 个 Bot 配置到剪贴板（{sanitized} 项敏感变量已脱敏为 ${{KEY}}）"
+                        )
+                    } else {
+                        format!("已复制 {bot_count} 个 Bot 配置到剪贴板")
+                    };
+                    self.toast(msg);
+                }
+                Err(err) => self.toast(format!(
+                    "{}：{err}",
+                    crate::i18n::t_en(self.language, "导出失败", "Export failed")
+                )),
+            },
+            BridgeEvent::BotsImported(result) => match result {
+                Ok(outcome) => {
+                    self.import_modal = None;
+                    self.remove_inputs_with_prefix("import:");
+                    self.bridge.bootstrap();
+                    let count = outcome.imported_bot_ids.len();
+                    let warn_suffix = if outcome.warnings.is_empty() {
+                        String::new()
+                    } else if self.language == UiLanguage::En {
+                        format!(
+                            " ({} warning(s) — check delivery targets)",
+                            outcome.warnings.len()
+                        )
+                    } else {
+                        format!("（{} 条提示：请检查投递目标绑定）", outcome.warnings.len())
+                    };
+                    let msg = if self.language == UiLanguage::En {
+                        format!("Imported {count} Bot(s){warn_suffix}")
+                    } else {
+                        format!("已导入 {count} 个 Bot{warn_suffix}")
+                    };
+                    self.toast(msg);
+                }
+                Err(err) => {
+                    if let Some(m) = self.import_modal.as_mut() {
+                        m.pending = false;
+                        m.error = err.clone();
+                    } else {
+                        self.toast(format!(
+                            "{}：{err}",
+                            crate::i18n::t_en(self.language, "导入失败", "Import failed")
+                        ));
+                    }
+                }
+            },
             BridgeEvent::RunDeleted { bot_id, result } => match result {
                 Ok(payload) => {
                     self.bots = payload.bots;

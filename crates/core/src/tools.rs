@@ -1,27 +1,39 @@
-//! Execution layer for registered Tools (CLI / MCP / Skill).
+//! Hardened subprocess runner for script/CLI Bots.
 //!
-//! Every Bot type that needs external capabilities goes through here so that the
-//! safety valves (allow_exec, timeout, output cap, env whitelist) are enforced in
-//! exactly one place.
+//! Enforces command validation, environment allowlist, timeouts, concurrent
+//! stdout/stderr draining, output caps, secret redaction, live throttled
+//! streaming, and `FARO_METRIC key=value` extraction in one place.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::process::Command;
 
-use crate::{child_process::ChildProcess, models::ToolRecord};
+use crate::child_process::ChildProcess;
 
-/// Hard ceiling on how long any single Tool invocation may run.
+/// Hard ceiling on how long any single script invocation may run.
 pub const MAX_TOOL_TIMEOUT_SECONDS: u64 = 1800;
 /// Hard ceiling on captured stdout/stderr per invocation.
 pub const MAX_TOOL_OUTPUT_CHARS: usize = 200_000;
 
-/// Result of a single Tool invocation.
+/// Spec for a single local command invocation.
+#[derive(Debug, Clone, Default)]
+pub struct CommandSpec {
+    pub id: String,
+    pub name: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub working_dir: String,
+    pub env: Vec<(String, String)>,
+    pub timeout_seconds: u64,
+}
+
+/// Result of a single command invocation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolInvocation {
     pub tool_id: String,
@@ -34,7 +46,7 @@ pub struct ToolInvocation {
     pub stderr: String,
     pub truncated: bool,
     pub error: Option<String>,
-    /// Present when the Tool's stdout parsed as JSON.
+    /// Present when stdout parsed as JSON.
     pub parsed_json: Option<Value>,
     /// Parsed `FARO_METRIC key=value` pairs extracted before stdout truncation.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -42,11 +54,11 @@ pub struct ToolInvocation {
 }
 
 impl ToolInvocation {
-    fn failed(tool: &ToolRecord, status: &str, err: String, duration_ms: i64) -> Self {
+    fn failed(spec: &CommandSpec, status: &str, err: String, duration_ms: i64) -> Self {
         Self {
-            tool_id: tool.id.clone(),
-            tool_name: tool.name.clone(),
-            kind: tool.kind.clone(),
+            tool_id: spec.id.clone(),
+            tool_name: spec.name.clone(),
+            kind: "cli".to_string(),
             status: status.to_string(),
             exit_code: None,
             duration_ms,
@@ -64,35 +76,17 @@ impl ToolInvocation {
     }
 }
 
-/// Reject Tool kinds this build understands, and reject a `command` that could
-/// only have come from an untrusted string (control characters).
-pub fn validate_tool(tool: &ToolRecord) -> Result<()> {
-    let kind = tool.kind.trim().to_ascii_lowercase();
-    if !matches!(kind.as_str(), "cli" | "mcp" | "skill") {
-        return Err(anyhow!(
-            "未知的 Tool 类型 '{}'（支持 cli / mcp / skill）",
-            tool.kind
-        ));
+pub fn validate_command(spec: &CommandSpec) -> Result<()> {
+    if spec.command.trim().is_empty() {
+        return Err(anyhow!("未配置可执行命令"));
     }
-    if tool.command.trim().is_empty() {
-        return Err(anyhow!("Tool '{}' 未配置可执行命令", tool.name));
-    }
-    if tool.command.chars().any(|c| c.is_control()) {
-        return Err(anyhow!("Tool '{}' 的命令包含非法控制字符", tool.name));
-    }
-    if kind == "skill" && !Path::new(tool.command.trim()).is_dir() {
-        return Err(anyhow!(
-            "Skill Tool '{}' 的路径不是目录：{}",
-            tool.name,
-            tool.command
-        ));
+    if spec.command.chars().any(|c| c.is_control()) {
+        return Err(anyhow!("命令包含非法控制字符"));
     }
     Ok(())
 }
 
-/// Environment variables a child Tool process is always allowed to see.
-/// Anything else must be declared explicitly on the Tool record, so that
-/// secrets like `LLM_API_KEY` are not leaked to arbitrary CLI commands.
+/// Environment variables a child script process is always allowed to see.
 const ENV_ALLOWLIST: &[&str] = &[
     "PATH",
     "HOME",
@@ -107,12 +101,12 @@ const ENV_ALLOWLIST: &[&str] = &[
     "LOCALAPPDATA",
 ];
 
-fn build_env(tool: &ToolRecord) -> HashMap<String, String> {
+fn build_env(spec: &CommandSpec) -> HashMap<String, String> {
     let mut env: HashMap<String, String> = ENV_ALLOWLIST
         .iter()
         .filter_map(|k| std::env::var(k).ok().map(|v| (k.to_string(), v)))
         .collect();
-    for (k, v) in &tool.env {
+    for (k, v) in &spec.env {
         let key = k.trim();
         if key.is_empty() || key.contains('=') {
             continue;
@@ -285,20 +279,16 @@ impl Capture {
     }
 }
 
-/// Run one Tool with extra args appended to its `args_template`.
-///
-/// `run_dir` is used as the working directory when the Tool does not declare one.
-pub async fn invoke_tool(
-    tool: &ToolRecord,
-    extra_args: &[String],
+/// Run a local command without progress streaming.
+pub async fn invoke_command(
+    spec: &CommandSpec,
     run_dir: &Path,
     timeout_override: Option<u64>,
     accept_nonzero: bool,
     max_output_chars: usize,
 ) -> ToolInvocation {
-    invoke_tool_with_progress(
-        tool,
-        extra_args,
+    invoke_command_with_progress(
+        spec,
         run_dir,
         timeout_override,
         accept_nonzero,
@@ -310,11 +300,10 @@ pub async fn invoke_tool(
     .await
 }
 
-/// Run one Tool while streaming throttled, redacted stdout/stderr lines to `progress`.
+/// Run a local command while streaming throttled, redacted stdout/stderr lines to `progress`.
 #[allow(clippy::too_many_arguments)]
-pub async fn invoke_tool_with_progress(
-    tool: &ToolRecord,
-    extra_args: &[String],
+pub async fn invoke_command_with_progress(
+    spec: &CommandSpec,
     run_dir: &Path,
     timeout_override: Option<u64>,
     accept_nonzero: bool,
@@ -325,47 +314,38 @@ pub async fn invoke_tool_with_progress(
 ) -> ToolInvocation {
     let started = Instant::now();
 
-    if !tool.enabled {
-        return ToolInvocation::failed(tool, "blocked", "Tool 已被停用".to_string(), 0);
-    }
-    // Safety valve: an explicitly registered Tool still needs `allow_exec` to run.
-    if !tool.allow_exec {
-        return ToolInvocation::failed(
-            tool,
-            "blocked",
-            "Tool 未开启执行许可（allow_exec），请在工具设置中显式授权".to_string(),
-            0,
-        );
-    }
-    if let Err(e) = validate_tool(tool) {
-        return ToolInvocation::failed(tool, "blocked", e.to_string(), 0);
+    if let Err(e) = validate_command(spec) {
+        return ToolInvocation::failed(spec, "blocked", e.to_string(), 0);
     }
 
     let timeout_secs = timeout_override
-        .unwrap_or(tool.timeout_seconds)
+        .unwrap_or(if spec.timeout_seconds == 0 {
+            120
+        } else {
+            spec.timeout_seconds
+        })
         .clamp(1, MAX_TOOL_TIMEOUT_SECONDS);
     let cap = max_output_chars.clamp(1, MAX_TOOL_OUTPUT_CHARS);
 
-    let work_dir: PathBuf = if tool.working_dir.trim().is_empty() {
+    let work_dir: PathBuf = if spec.working_dir.trim().is_empty() {
         run_dir.to_path_buf()
     } else {
-        PathBuf::from(tool.working_dir.trim())
+        PathBuf::from(spec.working_dir.trim())
     };
     if let Err(e) = std::fs::create_dir_all(&work_dir) {
         return ToolInvocation::failed(
-            tool,
+            spec,
             "failed",
             format!("无法创建工作目录 {}: {e}", work_dir.display()),
             started.elapsed().as_millis() as i64,
         );
     }
 
-    let mut cmd = Command::new(tool.command.trim());
-    cmd.args(&tool.args_template);
-    cmd.args(extra_args);
+    let mut cmd = Command::new(spec.command.trim());
+    cmd.args(&spec.args);
     cmd.current_dir(&work_dir);
     cmd.env_clear();
-    cmd.envs(build_env(tool));
+    cmd.envs(build_env(spec));
     cmd.stdin(Stdio::null());
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
@@ -373,9 +353,9 @@ pub async fn invoke_tool_with_progress(
         Ok(c) => c,
         Err(e) => {
             return ToolInvocation::failed(
-                tool,
+                spec,
                 "failed",
-                format!("无法启动 '{}': {e}", tool.command.trim()),
+                format!("无法启动 '{}': {e}", spec.command.trim()),
                 started.elapsed().as_millis() as i64,
             )
         }
@@ -385,7 +365,7 @@ pub async fn invoke_tool_with_progress(
     let mut err = Capture::default();
     let stdout_pipe = child.stdout.take().expect("piped stdout");
     let stderr_pipe = child.stderr.take().expect("piped stderr");
-    let mut combined_secrets: Vec<&str> = tool
+    let mut combined_secrets: Vec<&str> = spec
         .env
         .iter()
         .filter(|(k, _)| crate::privacy::sensitive(k))
@@ -393,8 +373,10 @@ pub async fn invoke_tool_with_progress(
         .collect();
     combined_secrets.extend_from_slice(extra_secrets);
     let stream_bot_id = bot_id.unwrap_or("");
-    let out_live = progress.map(|_| LiveStreamEmitter::new(progress, stream_bot_id, false, &combined_secrets));
-    let err_live = progress.map(|_| LiveStreamEmitter::new(progress, stream_bot_id, true, &combined_secrets));
+    let out_live =
+        progress.map(|_| LiveStreamEmitter::new(progress, stream_bot_id, false, &combined_secrets));
+    let err_live =
+        progress.map(|_| LiveStreamEmitter::new(progress, stream_bot_id, true, &combined_secrets));
     let wait = async {
         let (status, _, _) = tokio::try_join!(
             child.wait(),
@@ -410,7 +392,7 @@ pub async fn invoke_tool_with_progress(
         }
         Ok(Err(e)) => {
             return ToolInvocation::failed(
-                tool,
+                spec,
                 "failed",
                 format!("读取进程输出失败: {e}"),
                 started.elapsed().as_millis() as i64,
@@ -426,10 +408,7 @@ pub async fn invoke_tool_with_progress(
     let clean = |s: &[u8]| {
         crate::privacy::output(
             &String::from_utf8_lossy(s),
-            tool.env
-                .iter()
-                .filter(|(k, _)| crate::privacy::sensitive(k))
-                .map(|(_, v)| v.as_str()),
+            combined_secrets.iter().copied(),
         )
     };
     let raw_stdout = clean(&out.data);
@@ -442,9 +421,9 @@ pub async fn invoke_tool_with_progress(
     let parsed_json = serde_json::from_str::<Value>(stdout.trim()).ok();
 
     ToolInvocation {
-        tool_id: tool.id.clone(),
-        tool_name: tool.name.clone(),
-        kind: tool.kind.clone(),
+        tool_id: spec.id.clone(),
+        tool_name: spec.name.clone(),
+        kind: "cli".to_string(),
         status: if status.is_none() {
             "timeout"
         } else if success {
@@ -473,73 +452,6 @@ pub async fn invoke_tool_with_progress(
     }
 }
 
-/// Describe a Skill directory so an agent can be told what it contains without
-/// loading every file into context.
-pub fn read_skill_manifest(dir: &Path) -> Result<(String, String)> {
-    let manifest = dir.join("SKILL.md");
-    let raw = std::fs::read_to_string(&manifest)
-        .with_context(|| format!("无法读取 {}", manifest.display()))?;
-    // Front-matter `name:` / `description:` are the parts worth surfacing.
-    let mut name = String::new();
-    let mut description = String::new();
-    let mut in_front = false;
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed == "---" {
-            if !in_front && name.is_empty() && description.is_empty() {
-                in_front = true;
-                continue;
-            }
-            break;
-        }
-        if !in_front {
-            continue;
-        }
-        if let Some(v) = trimmed.strip_prefix("name:") {
-            name = v.trim().trim_matches('"').to_string();
-        } else if let Some(v) = trimmed.strip_prefix("description:") {
-            description = v.trim().trim_matches('"').to_string();
-        }
-    }
-    if name.is_empty() {
-        name = dir
-            .file_name()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| "skill".to_string());
-    }
-    Ok((name, description))
-}
-
-/// Render an invocation as a Markdown section for the Bot's report.
-pub fn render_invocation_md(inv: &ToolInvocation) -> String {
-    let mut out = format!("### {} ({})\n\n", inv.tool_name, inv.kind);
-    out.push_str(&format!(
-        "- 状态：{} · 退出码：{} · 耗时：{}ms\n\n",
-        inv.status,
-        inv.exit_code
-            .map(|c| c.to_string())
-            .unwrap_or_else(|| "-".to_string()),
-        inv.duration_ms
-    ));
-    if let Some(err) = &inv.error {
-        out.push_str(&format!("> {err}\n\n"));
-    }
-    if !inv.stdout.trim().is_empty() {
-        out.push_str("```\n");
-        out.push_str(inv.stdout.trim_end());
-        out.push_str("\n```\n\n");
-    }
-    if !inv.stderr.trim().is_empty() {
-        out.push_str("**stderr**\n\n```\n");
-        out.push_str(inv.stderr.trim_end());
-        out.push_str("\n```\n\n");
-    }
-    if inv.truncated {
-        out.push_str("_输出已截断_\n\n");
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -547,7 +459,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn invoke_tool_with_progress_streams_throttled_redacted_output() {
+    async fn invoke_command_with_progress_streams_throttled_redacted_output() {
         let dir = tempfile::tempdir().unwrap();
         let events = Arc::new(Mutex::new(Vec::<(String, String, Option<String>)>::new()));
         let events_cb = events.clone();
@@ -558,24 +470,20 @@ mod tests {
                 .push((ev.phase, ev.message, ev.detail));
         });
 
-        let tool = ToolRecord {
+        let spec = CommandSpec {
             id: "stream_test".to_string(),
             name: "stream_test".to_string(),
-            kind: "cli".to_string(),
             command: "/bin/sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                "i=1; while [ $i -le 200 ]; do echo \"line $i super-secret-token-123\"; i=$((i+1)); done; echo \"err line\" >&2".to_string(),
+            ],
             env: vec![("API_TOKEN".to_string(), "super-secret-token-123".to_string())],
-            enabled: true,
-            allow_exec: true,
-            ..ToolRecord::default()
+            ..CommandSpec::default()
         };
-        let args = vec![
-            "-c".to_string(),
-            "i=1; while [ $i -le 200 ]; do echo \"line $i super-secret-token-123\"; i=$((i+1)); done; echo \"err line\" >&2".to_string(),
-        ];
 
-        let inv = invoke_tool_with_progress(
-            &tool,
-            &args,
+        let inv = invoke_command_with_progress(
+            &spec,
             dir.path(),
             Some(10),
             false,
@@ -589,7 +497,11 @@ mod tests {
         assert_eq!(inv.status, "ok");
         let captured = events.lock().unwrap();
         assert!(!captured.is_empty());
-        assert!(captured.len() < 50, "expected throttling, got {} events", captured.len());
+        assert!(
+            captured.len() < 50,
+            "expected throttling, got {} events",
+            captured.len()
+        );
         assert!(captured.iter().any(|(phase, _, _)| phase == "output"));
         assert!(captured
             .iter()

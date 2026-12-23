@@ -100,41 +100,13 @@ pub fn resolve_window(
     Ok((local_today_str(now), start, end))
 }
 
-/// 一条模型连接 = 一个可被 Bot 直接选用的凭据组合。
-///
-/// 它存在的理由：Base URL / Model / API Key 是**账号级**的东西，不属于任何一个
-/// Bot。放在全局设置里维护一份，Bot 只存 `model_connection_id`，换 key 只改一处，
-/// 也不会有把同一个 key 抄进十个 Bot 的情况。
-#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
-#[serde(default)]
-pub struct ModelConnection {
-    pub id: String,
-    pub name: String,
-    /// `anthropic` 可以给 Agent 档用；`openai` 只走 OpenAI 兼容的 chat 接口。
-    pub provider: String,
-    pub base_url: String,
-    pub api_key: String,
-    pub model: String,
-}
-
-impl ModelConnection {
-    pub fn is_anthropic(&self) -> bool {
-        self.provider.trim().eq_ignore_ascii_case("anthropic")
-    }
-
-    /// 摘要链路只要求「OpenAI 兼容」，两种 provider 都能走。
-    pub fn is_chat_capable(&self) -> bool {
-        !self.base_url.trim().is_empty() || self.is_anthropic()
-    }
-}
-
 /// 一条可复用的投递目标：属于工作台全局设置，同一渠道可配置多个目标。
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(default)]
 pub struct DeliveryTarget {
     pub id: String,
     pub name: String,
-    /// "feishu" | "dingtalk" | "wecom" | "generic"
+    /// "feishu" | "dingtalk" | "wecom" | "slack" | "discord" | "telegram" | "bark" | "tuitui" | "generic"
     pub channel: String,
     pub url: String,
     #[serde(default)]
@@ -150,9 +122,6 @@ pub struct DeliveryTarget {
 }
 
 /// 一个可执行的 Agent 运行时：某台机器上的某个 CLI + 它要用的模型。
-///
-/// 和「模型连接」是两回事：模型连接是给摘要链路用的 HTTP 凭据，运行时是把整个
-/// 任务交给一个本机 CLI 去做。混在一个下拉里，用户根本不知道自己在选什么。
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(default)]
 pub struct AgentRuntime {
@@ -185,30 +154,13 @@ pub struct AppSettings {
     pub schedule_enabled: bool,
     pub schedule_hour: u32,
     pub schedule_minute: u32,
-    pub lookback_hours: i64,
-    pub all_high: bool,
-
-    pub llm_enabled: bool,
-    pub llm_base_url: String,
-    pub llm_api_key: String,
-    pub llm_model: String,
-    pub llm_timeout_seconds: u64,
-
-    /// 系统设置里维护的模型连接表。Bot 引用其中的 `id`，不复制凭据。
-    pub model_connections: Vec<ModelConnection>,
-    /// Bot 没指定连接时用哪一条。
-    pub default_connection_id: String,
-    /// 派生值：当前生效连接的 provider。由 `effective_settings_for_bot` 填，
-    /// 不落盘 —— 它永远可以从 `model_connections` + `default_connection_id` 重算。
-    #[serde(skip)]
-    pub model_provider: String,
 
     /// 全局共享的多目标投递渠道配置。Bot 通过目标 id 引用。
     #[serde(default)]
     pub delivery_targets: Vec<DeliveryTarget>,
-    /// 兼容早期版本保存的共享 Agent 运行时。
+    /// 共享 Agent 运行时配置。
     pub agent_runtimes: Vec<AgentRuntime>,
-    /// 早期版本的共享默认运行时。
+    /// 共享默认运行时。
     pub default_agent_runtime_id: String,
     /// 派生值：当前 Bot 生效的运行时。不落盘。
     #[serde(skip)]
@@ -216,18 +168,11 @@ pub struct AppSettings {
 
     pub notify_enabled: bool,
     pub notify_channels: Vec<String>,
-    pub webhook_feishu: String,
-    pub webhook_dingtalk: String,
-    pub webhook_wecom: String,
-    pub webhook_generic: String,
-    pub webhook_ops: String,
 
     pub egress_proxy_url: String,
     pub proxy_filters_destinations: bool,
     pub http_timeout_seconds: u64,
     pub allow_private_network: bool,
-    pub github_token: String,
-    pub nvd_api_key: String,
     /// Maximum run history records kept per Bot (`0` = unlimited).
     pub max_runs_per_bot: usize,
     /// Prevent idle system sleep while any Bot is actively running (allows screen lock & display off).
@@ -255,36 +200,16 @@ impl Default for AppSettings {
             schedule_enabled: true,
             schedule_hour: 9,
             schedule_minute: 0,
-            lookback_hours: 24,
-            all_high: false,
-
-            llm_enabled: false,
-            llm_base_url: "https://api.deepseek.com/v1".to_string(),
-            llm_api_key: String::new(),
-            llm_model: "deepseek-chat".to_string(),
-            llm_timeout_seconds: 45,
-            model_connections: Vec::new(),
-            default_connection_id: String::new(),
-            model_provider: String::new(),
             delivery_targets: Vec::new(),
             agent_runtimes: Vec::new(),
             default_agent_runtime_id: String::new(),
             agent_runtime: None,
-
             notify_enabled: false,
             notify_channels: vec!["file".to_string()],
-            webhook_feishu: String::new(),
-            webhook_dingtalk: String::new(),
-            webhook_wecom: String::new(),
-            webhook_generic: String::new(),
-            webhook_ops: String::new(),
-
             egress_proxy_url: String::new(),
             proxy_filters_destinations: false,
             http_timeout_seconds: 20,
             allow_private_network: false,
-            github_token: String::new(),
-            nvd_api_key: String::new(),
             max_runs_per_bot: 30,
             keep_awake_while_running: true,
             keep_awake_on_ac_watch: false,
@@ -299,24 +224,6 @@ impl AppSettings {
         if let Ok(v) = std::env::var("FARO_SCHEDULE_ENABLED") {
             self.schedule_enabled = v.trim() == "true";
         }
-        if let Ok(v) = std::env::var("LLM_ENABLED") {
-            self.llm_enabled = v.trim() == "true";
-        }
-        if let Ok(v) = std::env::var("LLM_BASE_URL") {
-            if !v.trim().is_empty() {
-                self.llm_base_url = v.trim().trim_end_matches('/').to_string();
-            }
-        }
-        if let Ok(v) = std::env::var("LLM_API_KEY") {
-            if !v.trim().is_empty() {
-                self.llm_api_key = v.trim().to_string();
-            }
-        }
-        if let Ok(v) = std::env::var("LLM_MODEL") {
-            if !v.trim().is_empty() {
-                self.llm_model = v.trim().to_string();
-            }
-        }
         if let Ok(v) = std::env::var("NOTIFY_ENABLED") {
             self.notify_enabled = v.trim() == "true";
         }
@@ -330,31 +237,6 @@ impl AppSettings {
                 self.notify_channels = list;
             }
         }
-        if let Ok(v) = std::env::var("WEBHOOK_FEISHU_URL") {
-            if !v.trim().is_empty() {
-                self.webhook_feishu = v.trim().to_string();
-            }
-        }
-        if let Ok(v) = std::env::var("WEBHOOK_DINGTALK_URL") {
-            if !v.trim().is_empty() {
-                self.webhook_dingtalk = v.trim().to_string();
-            }
-        }
-        if let Ok(v) = std::env::var("WEBHOOK_WECOM_URL") {
-            if !v.trim().is_empty() {
-                self.webhook_wecom = v.trim().to_string();
-            }
-        }
-        if let Ok(v) = std::env::var("WEBHOOK_GENERIC_URL") {
-            if !v.trim().is_empty() {
-                self.webhook_generic = v.trim().to_string();
-            }
-        }
-        if let Ok(v) = std::env::var("WEBHOOK_OPS_URL") {
-            if !v.trim().is_empty() {
-                self.webhook_ops = v.trim().to_string();
-            }
-        }
         if let Ok(v) = std::env::var("EGRESS_PROXY_URL") {
             if !v.trim().is_empty() {
                 self.egress_proxy_url = v.trim().to_string();
@@ -365,16 +247,6 @@ impl AppSettings {
         }
         if let Ok(v) = std::env::var("ALLOW_PRIVATE_NETWORK_FETCH") {
             self.allow_private_network = v.trim() == "true";
-        }
-        if let Ok(v) = std::env::var("GITHUB_TOKEN") {
-            if !v.trim().is_empty() {
-                self.github_token = v.trim().to_string();
-            }
-        }
-        if let Ok(v) = std::env::var("NVD_API_KEY") {
-            if !v.trim().is_empty() {
-                self.nvd_api_key = v.trim().to_string();
-            }
         }
     }
 }

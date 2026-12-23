@@ -1,16 +1,84 @@
-//! `cli` — runs Tools registered in the Tool registry.
+//! `cli` — runs a local script or executable command.
 //!
-//! This is the adapter that answers "I already have a CLI". It goes through
-//! `tools::invoke_tool`, so `allow_exec`, the environment allowlist, timeouts
-//! and output caps apply exactly as they do everywhere else.
+//! Goes through `tools::invoke_command_with_progress`, enforcing the environment
+//! allowlist, timeouts, output caps, secret redaction, and `FARO_METRIC` parsing.
+//! When triggered as a downstream Bot in a chain, injects `FARO_UPSTREAM_*`
+//! environment variables plus `0600` temp files (`upstream_context.json` and
+//! `upstream_delta.md`) cleaned up automatically after exit.
+
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use serde_json::json;
 
 use super::{Adapter, AdapterCtx, BoxFuture};
-use crate::models::{CliTaskParams, RawObservation, SourceSpec, ToolRecord};
+use crate::memory::ChainTriggerContext;
+use crate::models::{CliTaskParams, RawObservation, SourceSpec};
 use crate::pipeline::emit_progress;
-use crate::tools::{invoke_tool_with_progress, ToolInvocation};
+use crate::tools::{invoke_command_with_progress, CommandSpec, ToolInvocation};
+
+struct UpstreamFilesGuard {
+    paths: Vec<PathBuf>,
+}
+
+impl Drop for UpstreamFilesGuard {
+    fn drop(&mut self) {
+        for p in &self.paths {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+fn prepare_upstream_handoff(
+    run_dir: &Path,
+    ctx: &ChainTriggerContext,
+) -> Result<(Vec<(String, String)>, UpstreamFilesGuard)> {
+    std::fs::create_dir_all(run_dir)?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let suffix = format!("{}-{}", ctx.upstream_run_id, nanos & 0xffff_ffff);
+    let json_path = run_dir.join(format!("upstream_context_{suffix}.json"));
+    let md_path = run_dir.join(format!("upstream_delta_{suffix}.md"));
+
+    let json_bytes = serde_json::to_vec_pretty(ctx)?;
+    std::fs::write(&json_path, json_bytes)?;
+    crate::privacy::enforce_private_file(&json_path);
+
+    let md_body = format!(
+        "# 上游触发：{} (`{}`)\n\n- Run: #{} (root #{}, depth {})\n- 状态: {}\n- 原因: {}\n- 摘要: {}\n\n{}\n",
+        ctx.upstream_bot_name,
+        ctx.upstream_bot_id,
+        ctx.upstream_run_id,
+        ctx.root_run_id,
+        ctx.depth,
+        ctx.upstream_status,
+        ctx.trigger_reason,
+        ctx.upstream_summary,
+        ctx.delta_markdown.trim()
+    );
+    std::fs::write(&md_path, md_body)?;
+    crate::privacy::enforce_private_file(&md_path);
+
+    let env = vec![
+        ("FARO_UPSTREAM_BOT_ID".into(), ctx.upstream_bot_id.clone()),
+        ("FARO_UPSTREAM_BOT_NAME".into(), ctx.upstream_bot_name.clone()),
+        ("FARO_UPSTREAM_RUN_ID".into(), ctx.upstream_run_id.to_string()),
+        ("FARO_UPSTREAM_ROOT_RUN_ID".into(), ctx.root_run_id.to_string()),
+        ("FARO_UPSTREAM_STATUS".into(), ctx.upstream_status.clone()),
+        ("FARO_UPSTREAM_REASON".into(), ctx.trigger_reason.clone()),
+        ("FARO_UPSTREAM_SUMMARY".into(), ctx.upstream_summary.clone()),
+        ("FARO_UPSTREAM_FILE".into(), json_path.display().to_string()),
+        ("FARO_UPSTREAM_MD_FILE".into(), md_path.display().to_string()),
+    ];
+    Ok((
+        env,
+        UpstreamFilesGuard {
+            paths: vec![json_path, md_path],
+        },
+    ))
+}
 
 fn output_preview(inv: &ToolInvocation) -> Option<String> {
     let raw = if !inv.stdout.trim().is_empty() {
@@ -36,7 +104,7 @@ impl Adapter for CliAdapter {
     }
 
     fn describe(&self) -> &'static str {
-        "执行已注册的 CLI 工具"
+        "执行本机脚本或命令"
     }
 
     fn fetch<'a>(
@@ -47,170 +115,93 @@ impl Adapter for CliAdapter {
         Box::pin(async move {
             let cp: CliTaskParams =
                 serde_json::from_value(source.params.clone()).unwrap_or_default();
-            if let Some(command) = source.params["script_command"].as_str() {
-                let args: Vec<String> = source
-                    .params
-                    .get("script_args")
-                    .cloned()
-                    .map(serde_json::from_value)
-                    .transpose()?
-                    .unwrap_or_default();
-                let path = std::env::var("PATH").unwrap_or_default();
-                let home = std::env::var("HOME")
-                    .or_else(|_| std::env::var("USERPROFILE"))
-                    .unwrap_or_default();
-                let resolved_env = ctx.execution.resolve_environment().await?;
-                let tool = ToolRecord {
-                    id: source.id.clone(),
-                    env: std::iter::once((
-                        "PATH".into(),
-                        crate::agent_cli::augmented_path(&path, &home),
-                    ))
-                    .chain(resolved_env.values)
-                    .collect(),
-                    working_dir: ctx.execution.cwd.clone(),
-                    name: command.to_owned(),
-                    kind: "cli".into(),
-                    command: command.to_owned(),
-                    enabled: true,
-                    allow_exec: true,
-                    ..ToolRecord::default()
-                };
-                let script_label = derive_script_label(command, &args);
-                emit_progress(
-                    &ctx.progress,
-                    ctx.bot_id,
-                    "tool",
-                    match &script_label {
-                        Some(label) => format!("执行脚本 {label}"),
-                        None => "执行 Shell 脚本".to_string(),
-                    },
-                    None,
-                );
-                let secret_refs: Vec<&str> = resolved_env
-                    .secret_values
-                    .iter()
-                    .map(String::as_str)
-                    .collect();
-                let mut invocation = invoke_tool_with_progress(
-                    &tool,
-                    &args,
-                    ctx.run_dir,
-                    (ctx.execution.timeout > 0).then_some(ctx.execution.timeout),
-                    false,
-                    cp.max_output_chars,
-                    ctx.progress.as_ref(),
-                    Some(ctx.bot_id),
-                    &secret_refs,
-                )
-                .await;
-                if !secret_refs.is_empty() {
-                    invocation.stdout =
-                        crate::privacy::output(&invocation.stdout, secret_refs.iter().copied());
-                    invocation.stderr =
-                        crate::privacy::output(&invocation.stderr, secret_refs.iter().copied());
-                    if let Some(err) = invocation.error.as_deref() {
-                        invocation.error =
-                            Some(crate::privacy::output(err, secret_refs.iter().copied()));
-                    }
-                }
-                emit_progress(
-                    &ctx.progress,
-                    ctx.bot_id,
-                    "tool",
-                    format!(
-                        "脚本已返回（{} · {} ms）",
-                        invocation.status, invocation.duration_ms
-                    ),
-                    output_preview(&invocation),
-                );
-                return Ok(vec![cli_observation(invocation, 0, script_label)]);
-            }
-            let mut out = Vec::new();
+            let command = source.params["script_command"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("脚本任务未配置可执行命令（script_command）"))?;
+            let args: Vec<String> = source
+                .params
+                .get("script_args")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()?
+                .unwrap_or_default();
+            let path = std::env::var("PATH").unwrap_or_default();
+            let home = std::env::var("HOME")
+                .or_else(|_| std::env::var("USERPROFILE"))
+                .unwrap_or_default();
+            let resolved_env = ctx.execution.resolve_environment().await?;
 
-            for (idx, step) in cp.steps.iter().enumerate() {
-                if ctx.cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
-                    anyhow::bail!("任务已手动停止");
-                }
-                let tool_id = step.tool_id.trim();
-                let registered = ctx.db.get_tool(tool_id)?;
-                let tool = match registered {
-                    Some(tool)
-                        if tool.exclusive && !ctx.tool_ids.iter().any(|id| id == tool_id) =>
-                    {
-                        Err("独占工具未绑定到此 Bot")
-                    }
-                    Some(tool) => Ok(tool),
-                    None if tool_id.is_empty() => Err("该步骤未选择工具"),
-                    None => Err("工具不存在或已删除"),
-                };
-                let tool = match tool {
-                    Ok(tool) => tool,
-                    Err(error) => {
-                        out.push(RawObservation::new(
-                            format!("step_{idx}"),
-                            "cli",
-                            json!({
-                                "step": idx,
-                                "tool_id": tool_id,
-                                "status": "failed",
-                                "error": error,
-                                // Same convention as every other adapter, so the
-                                // default rule catches it without extra config.
-                                "failed": 1.0,
-                            }),
-                        ));
-                        if cp.stop_on_failure {
-                            break;
-                        }
-                        continue;
-                    }
-                };
+            let mut env_pairs: Vec<(String, String)> = Vec::new();
+            env_pairs.push(("PATH".into(), crate::agent_cli::augmented_path(&path, &home)));
+            env_pairs.extend(resolved_env.values);
 
-                emit_progress(
-                    &ctx.progress,
-                    ctx.bot_id,
-                    "tool",
-                    format!("执行第 {} 步：{}", idx + 1, tool.name),
-                    None,
-                );
-                let inv = invoke_tool_with_progress(
-                    &tool,
-                    &step.args,
-                    ctx.run_dir,
-                    step.timeout_seconds,
-                    step.accept_nonzero,
-                    cp.max_output_chars,
-                    ctx.progress.as_ref(),
-                    Some(ctx.bot_id),
-                    &[],
-                )
-                .await;
-                emit_progress(
-                    &ctx.progress,
-                    ctx.bot_id,
-                    "tool",
-                    format!(
-                        "完成第 {} 步：{}（{} · {} ms）",
-                        idx + 1,
-                        inv.tool_name,
-                        inv.status,
-                        inv.duration_ms
-                    ),
-                    output_preview(&inv),
-                );
+            let _upstream_guard = if let Some(chain_ctx) = ctx.chain_context {
+                let (upstream_env, guard) = prepare_upstream_handoff(ctx.run_dir, chain_ctx)?;
+                env_pairs.extend(upstream_env);
+                Some(guard)
+            } else {
+                None
+            };
 
-                let failed = !inv.ok();
-                out.push(cli_observation(inv, idx, None));
-                if failed && cp.stop_on_failure {
-                    break;
+            let spec = CommandSpec {
+                id: source.id.clone(),
+                name: command.to_owned(),
+                command: command.to_owned(),
+                args: args.clone(),
+                working_dir: ctx.execution.cwd.clone(),
+                env: env_pairs,
+                timeout_seconds: ctx.execution.timeout,
+            };
+            let script_label = derive_script_label(command, &args);
+            emit_progress(
+                &ctx.progress,
+                ctx.bot_id,
+                "tool",
+                match &script_label {
+                    Some(label) => format!("执行脚本 {label}"),
+                    None => "执行 Shell 脚本".to_string(),
+                },
+                None,
+            );
+            let secret_refs: Vec<&str> = resolved_env
+                .secret_values
+                .iter()
+                .map(String::as_str)
+                .collect();
+            let mut invocation = invoke_command_with_progress(
+                &spec,
+                ctx.run_dir,
+                (ctx.execution.timeout > 0).then_some(ctx.execution.timeout),
+                false,
+                cp.max_output_chars,
+                ctx.progress.as_ref(),
+                Some(ctx.bot_id),
+                &secret_refs,
+            )
+            .await;
+            if !secret_refs.is_empty() {
+                invocation.stdout =
+                    crate::privacy::output(&invocation.stdout, secret_refs.iter().copied());
+                invocation.stderr =
+                    crate::privacy::output(&invocation.stderr, secret_refs.iter().copied());
+                if let Some(err) = invocation.error.as_deref() {
+                    invocation.error =
+                        Some(crate::privacy::output(err, secret_refs.iter().copied()));
                 }
             }
-
-            if out.is_empty() {
-                anyhow::bail!("cli adapter 未配置任何执行步骤");
-            }
-            Ok(out)
+            emit_progress(
+                &ctx.progress,
+                ctx.bot_id,
+                "tool",
+                format!(
+                    "脚本已返回（{} · {} ms）",
+                    invocation.status, invocation.duration_ms
+                ),
+                output_preview(&invocation),
+            );
+            Ok(vec![cli_observation(invocation, 0, script_label)])
         })
     }
 }

@@ -241,6 +241,7 @@ pub enum ContextAction {
     OpenInspector(String),
     EditBotTask(String),
     OpenBotSchedule(String),
+    ExportBot { bot_id: String, with_chain: bool },
     ToggleBotEnabled { bot_id: String, enabled: bool },
     AskDeleteBot(String),
     ManageSchedules,
@@ -341,6 +342,13 @@ pub struct AttentionItem {
     pub run_id: Option<i64>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct ImportModalState {
+    pub error: String,
+    pub overwrite: bool,
+    pub pending: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct EditBotDraft {
     pub bot_id: String,
@@ -379,10 +387,6 @@ pub fn empty_spec() -> BotSpec {
         judge: JudgeSpec::default(),
         routes: vec![RouteSpec::default()],
     }
-}
-
-pub fn tool_ids_of(cfg: &BotConfig) -> Vec<String> {
-    cfg.tool_ids.clone()
 }
 
 pub fn parse_lines(raw: &str) -> Vec<String> {

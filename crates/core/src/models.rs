@@ -40,46 +40,27 @@ pub struct SchedulerState {
     pub running_now: bool,
 }
 
-// ============================================================================
-// Tool registry (CLI / MCP / Skill) — shared, defined once, referenced by many Bots
-// ============================================================================
-
-/// A single step inside a `cli_task` Bot: run one registered Tool with its own args.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub struct CliTaskStep {
-    /// Which registered Tool to invoke (`tools.id`).
-    pub tool_id: String,
-    /// Extra args appended after the Tool's own `args_template`.
-    pub args: Vec<String>,
-    /// Optional override; empty inherits the Tool's timeout.
-    pub timeout_seconds: Option<u64>,
-    /// Treat a non-zero exit code as success (e.g. `grep` returning 1 for "no match").
-    pub accept_nonzero: bool,
-}
-
-/// `cli_task`: deterministic execution of registered CLI Tools. No agent, no LLM.
+/// `cli_task`: deterministic execution of a local script/command. No agent, no LLM.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CliTaskParams {
-    pub steps: Vec<CliTaskStep>,
-    /// Cap on stdout/stderr retained per step, in characters.
+    pub script_command: String,
+    pub script_args: Vec<String>,
+    /// Cap on stdout/stderr retained, in characters.
     pub max_output_chars: usize,
-    /// When true a failing step aborts the remaining steps.
-    pub stop_on_failure: bool,
 }
 
 impl Default for CliTaskParams {
     fn default() -> Self {
         Self {
-            steps: Vec::new(),
+            script_command: String::new(),
+            script_args: Vec::new(),
             max_output_chars: 20000,
-            stop_on_failure: true,
         }
     }
 }
 
-/// `agent_task`: the only Bot kind that actually runs an agent runtime.
+/// `agent_task`: runs a local AI CLI runtime.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AgentTaskParams {
@@ -90,55 +71,6 @@ pub struct AgentTaskParams {
     pub max_turns: u32,
 }
 
-/// A globally registered, reusable capability a Bot can invoke.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ToolRecord {
-    pub id: String,
-    pub name: String,
-    /// "cli" | "mcp" | "skill"
-    pub kind: String,
-    pub description: String,
-    pub enabled: bool,
-    /// cli: executable path. mcp: server command. skill: directory containing SKILL.md.
-    pub command: String,
-    /// cli: leading args (before per-step args). mcp: server args.
-    pub args_template: Vec<String>,
-    /// Working directory; empty = the Bot's run directory.
-    pub working_dir: String,
-    /// Extra env vars passed to the child process.
-    pub env: Vec<(String, String)>,
-    pub timeout_seconds: u64,
-    /// Safety valve: must be explicitly `"true"` to allow the command to be executed.
-    pub allow_exec: bool,
-    /// When true only a single Bot may bind this Tool, so edits/deletion cannot
-    /// affect any other Bot. Non-exclusive Tools stay shared across Bots.
-    pub exclusive: bool,
-    pub created_at: String,
-    pub updated_at: String,
-}
-
-impl Default for ToolRecord {
-    fn default() -> Self {
-        Self {
-            id: String::new(),
-            name: String::new(),
-            kind: "cli".to_string(),
-            description: String::new(),
-            enabled: true,
-            command: String::new(),
-            args_template: Vec::new(),
-            working_dir: String::new(),
-            env: Vec::new(),
-            timeout_seconds: 120,
-            allow_exec: false,
-            exclusive: false,
-            created_at: String::new(),
-            updated_at: String::new(),
-        }
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BotConfig {
@@ -146,36 +78,13 @@ pub struct BotConfig {
     /// Type-specific configuration owned by each Bot capability (`CliTaskParams`, `AgentTaskParams`).
     pub params: Value,
 
-    /// Optional legacy fields kept for seamless backward deserialization.
-    #[serde(skip_serializing)]
-    pub source_ids: Vec<String>,
-    #[serde(skip_serializing)]
-    pub lookback_hours: i64,
-    #[serde(skip_serializing)]
-    pub all_high: bool,
-    #[serde(skip_serializing)]
-    pub include_backfill: bool,
-
     /// Built-in avatar ID chosen by the user (empty uses the default avatar).
     #[serde(default)]
     pub avatar: String,
 
-    /// Tools bound to this Bot (`tools.id` values). Referenced, never duplicated.
-    #[serde(default)]
-    pub tool_ids: Vec<String>,
-
-    pub llm_enabled: bool,
-    pub llm_base_url: String,
-    pub llm_api_key: String,
-    pub llm_model: String,
-    pub llm_timeout_seconds: u64,
-    /// 引用系统设置里的一条模型连接。留空表示跟随系统默认连接。
-    /// `llm_base_url` / `llm_model` / `llm_api_key` 保留只为兼容旧数据，
-    /// 新界面不再写入它们。
-    pub model_connection_id: String,
-    /// 兼容之前保存的全局运行时引用。
+    /// 兼容之前保存的共享 Agent 运行时引用。
     pub agent_runtime_id: String,
-    /// Bot 直接保存的本机 CLI 和模型。缺省时沿用全局运行时。
+    /// Bot 直接保存的本机 CLI 和模型。缺省时沿用共享运行时。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent_runtime: Option<crate::config::ResolvedAgentRuntime>,
     /// Older Agent Bots can still read their pre-existing shared runtime.
@@ -183,10 +92,6 @@ pub struct BotConfig {
 
     pub notify_enabled: bool,
     pub notify_channels: Vec<String>,
-    pub webhook_feishu: String,
-    pub webhook_dingtalk: String,
-    pub webhook_wecom: String,
-    pub webhook_generic: String,
 
     /// Agent 跨次记忆：注入上次记忆基线并维护滚动摘要。
     #[serde(default = "default_true")]
@@ -194,6 +99,10 @@ pub struct BotConfig {
     /// 当 Agent 判断本次无新增变化时，静默跳过外部通知推送。
     #[serde(default = "default_true")]
     pub quiet_when_unchanged: bool,
+    /// 允许 AI 在回答末尾输出 `<!-- faro:alert=none|info|low|medium|high|critical -->`
+    /// 直接生成结构化告警结论，复用 `alerts` 模式与冷却机制。
+    #[serde(default)]
+    pub alert_enabled: bool,
     /// 可选的上游联动触发规则：上游 Bot 跑完且满足条件时自动触发本 Bot。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chain_trigger: Option<ChainTrigger>,
@@ -233,31 +142,15 @@ impl Default for BotConfig {
         Self {
             execution: Default::default(),
             params: Value::Object(Default::default()),
-            source_ids: Vec::new(),
-            lookback_hours: 24,
-            all_high: false,
-            include_backfill: false,
             avatar: String::new(),
-            tool_ids: Vec::new(),
-
-            llm_enabled: false,
-            llm_base_url: "https://api.deepseek.com/v1".to_string(),
-            llm_api_key: String::new(),
-            llm_model: "deepseek-chat".to_string(),
-            llm_timeout_seconds: 45,
-            model_connection_id: String::new(),
             agent_runtime_id: String::new(),
             agent_runtime: None,
             inherit_agent_runtime: true,
-
             notify_enabled: false,
             notify_channels: vec!["file".to_string()],
-            webhook_feishu: String::new(),
-            webhook_dingtalk: String::new(),
-            webhook_wecom: String::new(),
-            webhook_generic: String::new(),
             memory_enabled: true,
             quiet_when_unchanged: true,
+            alert_enabled: false,
             chain_trigger: None,
         }
     }

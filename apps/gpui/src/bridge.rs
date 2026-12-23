@@ -120,6 +120,9 @@ pub enum BridgeEvent {
     RunRead { bot_id: String, run_id: i64, result: Result<BotRunRecord, String> },
     RunsRead { request_id: u64, result: Result<Vec<BotRunRecord>, String> },
     RunMarked { bot_id: String, run_id: i64, result: Result<(), String> },
+    AllRunsMarkedRead { bot_id: Option<String>, result: Result<usize, String> },
+    BotsExported(Result<(String, usize, usize), String>),
+    BotsImported(Result<faro_core::ImportOutcome, String>),
     RunDeleted { bot_id: String, result: Result<BotRunsMutatedPayload, String> },
     RunsCleared { bot_id: String, result: Result<BotRunsMutatedPayload, String> },
     SchedulesUpdated(Result<Vec<ScheduleRecord>, String>),
@@ -573,6 +576,52 @@ impl Bridge {
                 run_id,
                 result,
             },
+        );
+    }
+
+    pub fn mark_all_runs_read(&self, bot_id: Option<String>) {
+        let bot_id_out = bot_id.clone();
+        self.spawn_db_task(
+            move |paths| {
+                let db = Database::open(&paths.db_path).map_err(|e| e.to_string())?;
+                db.mark_all_runs_read(bot_id.as_deref())
+                    .map_err(|e| e.to_string())
+            },
+            move |result| BridgeEvent::AllRunsMarkedRead {
+                bot_id: bot_id_out,
+                result,
+            },
+        );
+    }
+
+    pub fn export_bots_json(&self, bot_ids: Vec<String>, with_chain: bool, with_schedules: bool) {
+        self.spawn_db_task(
+            move |paths| {
+                let db = Database::open(&paths.db_path).map_err(|e| e.to_string())?;
+                let outcome =
+                    faro_core::export_bots(&db, &bot_ids, with_chain, with_schedules)
+                        .map_err(|e| e.to_string())?;
+                let json = serde_json::to_string_pretty(&outcome.bundle)
+                    .map_err(|e| e.to_string())?;
+                Ok((
+                    json,
+                    outcome.bundle.bots.len(),
+                    outcome.sanitized_env_keys.len(),
+                ))
+            },
+            BridgeEvent::BotsExported,
+        );
+    }
+
+    pub fn import_bots_json(&self, raw_json: String, overwrite: bool) {
+        self.spawn_db_task(
+            move |paths| {
+                let db = Database::open(&paths.db_path).map_err(|e| e.to_string())?;
+                let bundle: faro_core::BotExportBundle = serde_json::from_str(&raw_json)
+                    .map_err(|e| format!("JSON 格式无效：{e}"))?;
+                faro_core::import_bots(&db, &bundle, overwrite).map_err(|e| e.to_string())
+            },
+            BridgeEvent::BotsImported,
         );
     }
 

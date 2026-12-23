@@ -2,14 +2,14 @@ use chrono::TimeZone;
 use faro_core::config::{beijing_tz, format_beijing_sec, AppSettings, RuntimePaths};
 use faro_core::db::Database;
 use faro_core::http::{assert_public_ip_literal, HttpClient};
-use faro_core::models::{BotConfig, BotRunOutput, ScheduleRecord, ToolRecord};
+use faro_core::models::{BotConfig, BotRunOutput, ScheduleRecord};
 use faro_core::notifiers::deliver_markdown_for_bot;
 use faro_core::pipeline::{ensure_initialized, run_bot, BotRunOptions};
 use faro_core::scheduler::{
     is_schedule_due, is_schedule_record_due, next_schedule_run_for, next_schedule_run_for_record,
     next_scheduled_run,
 };
-use faro_core::tools::{invoke_tool, validate_tool};
+use faro_core::tools::{invoke_command, validate_command, CommandSpec};
 use serde_json::json;
 
 fn temp_dir(name: &str) -> std::path::PathBuf {
@@ -608,161 +608,53 @@ fn delete_and_clear_bot_runs_resyncs_bot_summary() {
 // ============================================================================
 
 #[test]
-fn tool_registry_crud_and_bot_binding() {
-    let dir = temp_dir("tool_crud");
-    let paths = RuntimePaths::from_data_dir(&dir);
-    let db = Database::open(&paths.db_path).unwrap();
-    ensure_initialized(&db, &paths).unwrap();
-
-    assert!(db.list_tools().unwrap().is_empty());
-
-    let tool = ToolRecord {
-        id: "echo_tool".into(),
-        name: "Echo".into(),
-        kind: "cli".into(),
-        description: "回显参数".into(),
-        enabled: true,
-        command: "/bin/echo".into(),
-        args_template: vec!["hello".into()],
-        timeout_seconds: 10,
-        allow_exec: true,
-        ..ToolRecord::default()
-    };
-    let saved = db.upsert_tool(&tool, "2026-12-08T09:00:00+08:00").unwrap();
-    assert_eq!(saved.id, "echo_tool");
-    assert!(saved.allow_exec);
-
-    // A Bot references the Tool by ID rather than copying its definition.
-    let cfg = BotConfig {
-        params: serde_json::json!({"steps": [], "max_output_chars": 1000, "stop_on_failure": true}),
-        tool_ids: vec!["echo_tool".into()],
-        ..BotConfig::default()
-    };
-    db.upsert_bot(
-        "cli_bot",
-        "CLI Bot",
-        "",
-        "cli_task",
-        true,
-        &cfg,
-        "2026-12-08T09:00:00+08:00",
-    )
-    .unwrap();
-
-    let resolved = db.resolve_bot_tools(&["echo_tool".into()]).unwrap();
-    assert_eq!(resolved.len(), 1);
-    assert_eq!(resolved[0].command, "/bin/echo");
-
-    // Unknown IDs resolve to nothing instead of failing the run.
-    assert!(db
-        .resolve_bot_tools(&["missing".into()])
-        .unwrap()
-        .is_empty());
-
-    // Deleting a Tool must not leave dangling IDs on Bots.
-    assert!(db.delete_tool("echo_tool").unwrap());
-    let touched = db
-        .detach_tool_from_bots("echo_tool", "2026-12-08T09:05:00+08:00")
-        .unwrap();
-    assert_eq!(touched, 1);
-    let bot = db.get_bot("cli_bot").unwrap().unwrap();
-    assert!(bot.config.tool_ids.is_empty());
-
-    let _ = std::fs::remove_dir_all(dir);
-}
-
-#[test]
-fn tool_validation_rejects_bad_kinds_and_unauthorized_exec() {
-    let bad_kind = ToolRecord {
-        id: "x".into(),
-        name: "X".into(),
-        kind: "wat".into(),
-        command: "/bin/echo".into(),
-        ..ToolRecord::default()
-    };
-    assert!(validate_tool(&bad_kind).is_err());
-
-    let empty_cmd = ToolRecord {
+fn command_validation_rejects_empty_and_control_chars() {
+    let empty_cmd = CommandSpec {
         id: "y".into(),
         name: "Y".into(),
-        kind: "cli".into(),
         command: "   ".into(),
-        ..ToolRecord::default()
+        ..CommandSpec::default()
     };
-    assert!(validate_tool(&empty_cmd).is_err());
+    assert!(validate_command(&empty_cmd).is_err());
 
-    let control_char = ToolRecord {
+    let control_char = CommandSpec {
         id: "z".into(),
         name: "Z".into(),
-        kind: "cli".into(),
         command: "/bin/echo\nrm -rf /".into(),
-        ..ToolRecord::default()
+        ..CommandSpec::default()
     };
-    assert!(validate_tool(&control_char).is_err());
-
-    // A skill must point at a directory that exists.
-    let skill = ToolRecord {
-        id: "s".into(),
-        name: "S".into(),
-        kind: "skill".into(),
-        command: "/definitely/not/a/dir".into(),
-        ..ToolRecord::default()
-    };
-    assert!(validate_tool(&skill).is_err());
+    assert!(validate_command(&control_char).is_err());
 }
 
 #[tokio::test]
-async fn tool_without_allow_exec_is_blocked() {
-    let dir = temp_dir("tool_blocked");
-    let run_dir = dir.join("run");
-    let tool = ToolRecord {
-        id: "no_auth".into(),
-        name: "NoAuth".into(),
-        kind: "cli".into(),
-        command: "/bin/echo".into(),
-        allow_exec: false,
-        ..ToolRecord::default()
-    };
-    let inv = invoke_tool(&tool, &[], &run_dir, None, false, 1000).await;
-    assert_eq!(inv.status, "blocked");
-    assert!(inv.error.unwrap().contains("allow_exec"));
-    let _ = std::fs::remove_dir_all(dir);
-}
-
-#[tokio::test]
-async fn cli_tool_captures_output_and_nonzero_semantics() {
+async fn cli_command_captures_output_and_nonzero_semantics() {
     let dir = temp_dir("tool_exec");
     let run_dir = dir.join("run");
-    let tool = ToolRecord {
+    let spec = CommandSpec {
         id: "echo".into(),
         name: "Echo".into(),
-        kind: "cli".into(),
         command: "/bin/echo".into(),
-        args_template: vec!["fixed".into()],
-        allow_exec: true,
+        args: vec!["fixed".into(), "extra".into()],
         timeout_seconds: 10,
-        ..ToolRecord::default()
+        ..CommandSpec::default()
     };
 
-    let inv = invoke_tool(&tool, &["extra".into()], &run_dir, None, false, 1000).await;
+    let inv = invoke_command(&spec, &run_dir, None, false, 1000).await;
     assert_eq!(inv.status, "ok");
     assert_eq!(inv.exit_code, Some(0));
     assert_eq!(inv.stdout.trim(), "fixed extra");
 
-    // A failing command is "failed" by default but "ok" when nonzero is accepted.
-    let failing = ToolRecord {
+    let failing = CommandSpec {
         id: "false".into(),
         name: "False".into(),
-        kind: "cli".into(),
         command: "/bin/sh".into(),
-        args_template: vec!["-c".into(), "exit 1".into()],
-        allow_exec: true,
-        ..ToolRecord::default()
+        args: vec!["-c".into(), "exit 1".into()],
+        ..CommandSpec::default()
     };
-    let strict = invoke_tool(&failing, &[], &run_dir, None, false, 1000).await;
+    let strict = invoke_command(&failing, &run_dir, None, false, 1000).await;
     assert_eq!(strict.status, "failed");
     assert_eq!(strict.exit_code, Some(1));
-    let lenient = invoke_tool(&failing, &[], &run_dir, None, true, 1000).await;
+    let lenient = invoke_command(&failing, &run_dir, None, true, 1000).await;
     assert_eq!(lenient.status, "ok");
     assert_eq!(lenient.exit_code, Some(1));
 
@@ -770,184 +662,47 @@ async fn cli_tool_captures_output_and_nonzero_semantics() {
 }
 
 #[tokio::test]
-async fn cli_tool_times_out_and_truncates() {
+async fn cli_command_times_out_and_truncates() {
     let dir = temp_dir("tool_timeout");
     let run_dir = dir.join("run");
 
-    let slow = ToolRecord {
+    let slow = CommandSpec {
         id: "sleep".into(),
         name: "Sleep".into(),
-        kind: "cli".into(),
         command: "/bin/sleep".into(),
-        args_template: vec!["10".into()],
-        allow_exec: true,
+        args: vec!["10".into()],
         timeout_seconds: 60,
-        ..ToolRecord::default()
+        ..CommandSpec::default()
     };
-    let inv = invoke_tool(&slow, &[], &run_dir, Some(1), false, 1000).await;
+    let inv = invoke_command(&slow, &run_dir, Some(1), false, 1000).await;
     assert_eq!(inv.status, "timeout");
 
     #[cfg(unix)]
     {
-        let wrapper = ToolRecord {
+        let wrapper = CommandSpec {
             command: "/bin/sh".into(),
-            args_template: vec![
+            args: vec![
                 "-c".into(),
                 "/bin/sh -c '/bin/sleep 1.4; echo done > late-write' & wait".into(),
             ],
             ..slow.clone()
         };
-        let inv = invoke_tool(&wrapper, &[], &run_dir, Some(1), false, 1000).await;
+        let inv = invoke_command(&wrapper, &run_dir, Some(1), false, 1000).await;
         assert_eq!(inv.status, "timeout");
         tokio::time::sleep(std::time::Duration::from_millis(550)).await;
         assert!(!run_dir.join("late-write").exists());
     }
 
-    let long = ToolRecord {
+    let long = CommandSpec {
         id: "long".into(),
         name: "Long".into(),
-        kind: "cli".into(),
         command: "/bin/echo".into(),
-        args_template: vec!["abcdefghij".into()],
-        allow_exec: true,
-        ..ToolRecord::default()
+        args: vec!["abcdefghij".into()],
+        ..CommandSpec::default()
     };
-    let capped = invoke_tool(&long, &[], &run_dir, None, false, 4).await;
+    let capped = invoke_command(&long, &run_dir, None, false, 4).await;
     assert!(capped.truncated);
     assert_eq!(capped.stdout.chars().count(), 4);
-
-    let _ = std::fs::remove_dir_all(dir);
-}
-
-#[tokio::test]
-async fn cli_task_bot_runs_registered_tools_and_reports() {
-    let dir = temp_dir("cli_task_bot");
-    let paths = RuntimePaths::from_data_dir(&dir);
-    let db = Database::open(&paths.db_path).unwrap();
-    ensure_initialized(&db, &paths).unwrap();
-
-    db.upsert_tool(
-        &ToolRecord {
-            id: "echo_tool".into(),
-            name: "Echo".into(),
-            exclusive: true,
-            kind: "cli".into(),
-            command: "/bin/echo".into(),
-            allow_exec: true,
-            timeout_seconds: 10,
-            ..ToolRecord::default()
-        },
-        "2026-12-08T09:00:00+08:00",
-    )
-    .unwrap();
-
-    let cfg = BotConfig {
-        params: serde_json::json!({
-            "steps": [
-                {"tool_id": "echo_tool", "args": ["step-one"], "timeout_seconds": null, "accept_nonzero": false},
-                {"tool_id": "missing_tool", "args": [], "timeout_seconds": null, "accept_nonzero": false},
-                {"tool_id": "echo_tool", "args": ["step-three"], "timeout_seconds": null, "accept_nonzero": false}
-            ],
-            "max_output_chars": 2000,
-            "stop_on_failure": true
-        }),
-        tool_ids: vec!["echo_tool".into()],
-        ..BotConfig::default()
-    };
-    db.upsert_bot(
-        "cli_bot",
-        "CLI Bot",
-        "",
-        "cli_task",
-        true,
-        &cfg,
-        "2026-12-08T09:00:00+08:00",
-    )
-    .unwrap();
-
-    let rec = run_bot(
-        &db,
-        &paths,
-        "cli_bot",
-        &BotRunOptions {
-            trigger_type: "test".into(),
-            deliver: false,
-            ..BotRunOptions::default()
-        },
-    )
-    .await
-    .unwrap();
-
-    // Step detail is carried as observations now, not a bespoke payload field.
-    let steps = rec.output.payload["observations"].as_array().unwrap();
-    assert_eq!(steps.len(), 2);
-    assert_eq!(steps[0]["payload"]["status"], "ok");
-    assert_eq!(
-        steps[0]["payload"]["stdout"].as_str().unwrap().trim(),
-        "step-one"
-    );
-    // The unknown Tool degrades to a failed step rather than aborting the run.
-    assert_eq!(steps[1]["payload"]["status"], "failed");
-    // A failed step surfaces as a finding (the adapter itself observed fine).
-    assert!(rec.focus_count >= 1, "failed step must raise a finding");
-
-    let mut keep_going = cfg;
-    keep_going.params["stop_on_failure"] = json!(false);
-    db.upsert_bot(
-        "cli_bot",
-        "CLI Bot",
-        "",
-        "cli_task",
-        true,
-        &keep_going,
-        "2026-12-08T09:00:00+08:00",
-    )
-    .unwrap();
-    let uninterrupted = run_bot(
-        &db,
-        &paths,
-        "cli_bot",
-        &BotRunOptions {
-            deliver: false,
-            ..BotRunOptions::default()
-        },
-    )
-    .await
-    .unwrap();
-    let observed = uninterrupted.output.payload["observations"]
-        .as_array()
-        .unwrap();
-    assert_eq!(observed.len(), 3);
-    assert_eq!(
-        observed[2]["payload"]["stdout"].as_str().unwrap().trim(),
-        "step-three"
-    );
-
-    keep_going.tool_ids.clear();
-    db.upsert_bot(
-        "unbound_cli",
-        "Unbound CLI",
-        "",
-        "cli_task",
-        true,
-        &keep_going,
-        "2026-12-08T09:00:00+08:00",
-    )
-    .unwrap();
-    let refused = run_bot(
-        &db,
-        &paths,
-        "unbound_cli",
-        &BotRunOptions {
-            deliver: false,
-            ..BotRunOptions::default()
-        },
-    )
-    .await
-    .unwrap();
-    let first = &refused.output.payload["observations"][0]["payload"];
-    assert_eq!(first["status"], "failed");
-    assert_eq!(first["error"], "独占工具未绑定到此 Bot");
 
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -978,131 +733,11 @@ async fn unconfigured_custom_bot_refuses_to_run() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-#[test]
-fn exclusive_tool_can_only_be_bound_to_one_bot() {
-    let dir = temp_dir("tool_exclusive");
-    let paths = RuntimePaths::from_data_dir(&dir);
-    let db = Database::open(&paths.db_path).unwrap();
-    ensure_initialized(&db, &paths).unwrap();
-    let now = "2026-12-08T09:00:00+08:00";
-
-    db.upsert_tool(
-        &ToolRecord {
-            id: "solo".into(),
-            name: "Solo".into(),
-            kind: "cli".into(),
-            command: "/bin/echo".into(),
-            exclusive: true,
-            ..ToolRecord::default()
-        },
-        now,
-    )
-    .unwrap();
-
-    let cfg = BotConfig {
-        tool_ids: vec!["solo".into()],
-        ..BotConfig::default()
-    };
-    db.upsert_bot("bot_a", "A", "", "cli_task", true, &cfg, now)
-        .unwrap();
-
-    // A second Bot must be refused, and must not have been written.
-    let err = db
-        .upsert_bot("bot_b", "B", "", "cli_task", true, &cfg, now)
-        .unwrap_err();
-    assert!(err.to_string().contains("独占"));
-    assert!(db.get_bot("bot_b").unwrap().is_none());
-
-    // The owner can keep updating its own binding.
-    db.upsert_bot("bot_a", "A2", "", "cli_task", true, &cfg, now)
-        .unwrap();
-    assert_eq!(db.exclusive_owner_of("solo").unwrap().unwrap().id, "bot_a");
-
-    // Non-exclusive Tools stay shareable.
-    db.upsert_tool(
-        &ToolRecord {
-            id: "shared".into(),
-            name: "Shared".into(),
-            kind: "cli".into(),
-            command: "/bin/echo".into(),
-            ..ToolRecord::default()
-        },
-        now,
-    )
-    .unwrap();
-    let shared_cfg = BotConfig {
-        tool_ids: vec!["shared".into()],
-        ..BotConfig::default()
-    };
-    db.upsert_bot("bot_c", "C", "", "cli_task", true, &shared_cfg, now)
-        .unwrap();
-    db.upsert_bot("bot_d", "D", "", "cli_task", true, &shared_cfg, now)
-        .unwrap();
-    assert_eq!(db.list_bots().unwrap().len(), 3);
-
-    let _ = std::fs::remove_dir_all(dir);
-}
-
-#[test]
-fn shared_tool_cannot_become_exclusive_while_multi_bound() {
-    let dir = temp_dir("tool_make_exclusive");
-    let paths = RuntimePaths::from_data_dir(&dir);
-    let db = Database::open(&paths.db_path).unwrap();
-    ensure_initialized(&db, &paths).unwrap();
-    let now = "2026-12-08T09:00:00+08:00";
-
-    let shared = ToolRecord {
-        id: "t".into(),
-        name: "T".into(),
-        kind: "cli".into(),
-        command: "/bin/echo".into(),
-        ..ToolRecord::default()
-    };
-    db.upsert_tool(&shared, now).unwrap();
-
-    let cfg = BotConfig {
-        tool_ids: vec!["t".into()],
-        ..BotConfig::default()
-    };
-    db.upsert_bot("a", "A", "", "cli_task", true, &cfg, now)
-        .unwrap();
-    db.upsert_bot("b", "B", "", "cli_task", true, &cfg, now)
-        .unwrap();
-
-    // Two owners -> cannot flip to exclusive.
-    let err = db
-        .upsert_tool(
-            &ToolRecord {
-                exclusive: true,
-                ..shared.clone()
-            },
-            now,
-        )
-        .unwrap_err();
-    assert!(err.to_string().contains("共用"));
-    assert!(!db.get_tool("t").unwrap().unwrap().exclusive);
-
-    // After one Bot releases it, flipping is allowed.
-    db.upsert_bot("b", "B", "", "cli_task", true, &BotConfig::default(), now)
-        .unwrap();
-    db.upsert_tool(
-        &ToolRecord {
-            exclusive: true,
-            ..shared
-        },
-        now,
-    )
-    .unwrap();
-    assert!(db.get_tool("t").unwrap().unwrap().exclusive);
-
-    let _ = std::fs::remove_dir_all(dir);
-}
-
 // ============================================================================
 // Unified Bot: observe / judge / notify
 // ============================================================================
 
-use faro_core::models::{BotSpec, CompareOp, Finding, JudgeSpec, Predicate, Severity, SourceSpec};
+use faro_core::models::{BotSpec, CompareOp, JudgeSpec, Predicate, Severity, SourceSpec};
 use faro_core::runtime::{judge, observe};
 
 fn obs(
@@ -1424,89 +1059,7 @@ fn require_windows_suppresses_single_sample_spikes() {
     assert_eq!(judge(&short, &mk(3), &|_| None).len(), 0);
 }
 
-#[tokio::test]
-async fn bot_reads_another_bots_findings_through_the_blackboard() {
-    use faro_core::runtime::downstream_of;
 
-    let dir = temp_dir("blackboard");
-    let paths = RuntimePaths::from_data_dir(&dir);
-    let db = Database::open(&paths.db_path).unwrap();
-    ensure_initialized(&db, &paths).unwrap();
-
-    let now = "2026-12-08T09:00:00+08:00";
-
-    // Upstream Bot produces a finding.
-    let upstream_finding = Finding {
-        id: "f-up".into(),
-        bot_id: "up".into(),
-        kind: "test".into(),
-        subject: "svc".into(),
-        severity: Severity::Critical,
-        title: "上游发现".into(),
-        summary: "s".into(),
-        url: None,
-        attributes: json!({}),
-        confidence: 1.0,
-        provenance: faro_core::models::Provenance::Rule,
-        state: "new".into(),
-        fingerprint: "fp".into(),
-        first_seen_at: now.into(),
-        last_seen_at: now.into(),
-    };
-    db.upsert_findings(std::slice::from_ref(&upstream_finding)).unwrap();
-
-    // Downstream Bot declares the upstream as a source with event triggering on.
-    let down_spec = BotSpec {
-        sources: vec![SourceSpec {
-            id: "up".into(),
-            adapter: "bot-findings".into(),
-            target: "up".into(),
-            window_seconds: 60 * 60 * 24 * 365,
-            params: json!({"trigger_on_findings": true, "min_severity": "high", "limit": 50}),
-            ..SourceSpec::default()
-        }],
-        ..BotSpec::default()
-    };
-    let down = db
-        .upsert_bot_with_spec(
-            "down",
-            "下游",
-            "",
-            "custom",
-            true,
-            &BotConfig::default(),
-            Some(&down_spec),
-            now,
-        )
-        .unwrap();
-
-    // Event trigger fires because the upstream finding is Critical >= high.
-    let downs = downstream_of(&db, "up", std::slice::from_ref(&upstream_finding)).unwrap();
-    assert_eq!(downs, vec!["down".to_string()]);
-
-    // Data reference: the downstream Bot can read it as observations.
-    let (observations, errors) = observe(
-        &db,
-        &paths,
-        &down,
-        &down_spec,
-        &BotRunOptions {
-            deliver: false,
-            ..BotRunOptions::default()
-        },
-    )
-    .await
-    .unwrap();
-    assert!(errors.is_empty(), "observe errors: {errors:?}");
-    assert_eq!(observations.len(), 1);
-    assert_eq!(observations[0].kind, "upstream_finding");
-    assert_eq!(
-        observations[0].payload["upstream_finding_id"],
-        serde_json::json!("f-up")
-    );
-
-    let _ = std::fs::remove_dir_all(dir);
-}
 
 async fn http_fixture(
     replies: Vec<(&'static str, &'static str)>,
@@ -1650,6 +1203,14 @@ async fn notification_routes_filter_and_dedupe_each_channel_independently() {
     db.save_settings(
         &AppSettings {
             allow_private_network: true,
+            delivery_targets: vec![faro_core::config::DeliveryTarget {
+                id: "generic".into(),
+                name: "Test Webhook".into(),
+                channel: "generic".into(),
+                url,
+                enabled: true,
+                ..Default::default()
+            }],
             ..AppSettings::default()
         },
         now,
@@ -1658,7 +1219,6 @@ async fn notification_routes_filter_and_dedupe_each_channel_independently() {
     let config = BotConfig {
         notify_enabled: true,
         notify_channels: vec!["file".into()],
-        webhook_generic: url,
         ..BotConfig::default()
     };
     let mut spec = BotSpec {
@@ -1856,65 +1416,10 @@ async fn consecutive_windows_use_latest_persisted_samples() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-#[tokio::test]
-async fn agent_manifest_uses_bot_bindings_and_source_allowlist() {
-    let dir = temp_dir("agent_manifest");
-    let paths = RuntimePaths::from_data_dir(&dir);
-    let db = Database::open(&paths.db_path).unwrap();
-    let now = "2026-12-08T09:00:00+08:00";
-    let bridge = dir.join("stub-bridge.sh");
-    std::fs::write(
-        &bridge,
-        r#"request=$(cat)
-case "$request" in
-  *'"id":"unbound"'*|*'"id":"filtered"'*) exit 2 ;;
-  *'"id":"bound"'*) printf '%s\n' '{"type":"text","text":"stub report"}' ;;
-  *) exit 3 ;;
-esac
-"#,
-    )
-    .unwrap();
-    for id in ["bound", "filtered", "unbound"] {
-        db.upsert_tool(
-            &ToolRecord {
-                id: id.into(),
-                name: id.into(),
-                kind: "cli".into(),
-                command: "/bin/echo".into(),
-                allow_exec: true,
-                ..ToolRecord::default()
-            },
-            now,
-        )
-        .unwrap();
-    }
-    let cfg = BotConfig {
-        params: json!({
-            "instruction": "Summarize test output",
-            "bridge_command": "/bin/sh",
-            "bridge_script": bridge,
-            "tool_ids": ["bound", "unbound"],
-        }),
-        tool_ids: vec!["bound".into(), "filtered".into()],
-        ..BotConfig::default()
-    };
-    db.upsert_bot("agent_qa", "Agent QA", "", "agent_task", true, &cfg, now)
-        .unwrap();
-    let run = run_bot(&db, &paths, "agent_qa", &BotRunOptions::default())
-        .await
-        .unwrap();
-    let report = &run.output.payload["observations"][0]["payload"];
-    assert_eq!(report["tools_available"], 1);
-    assert_eq!(report["text"], "stub report");
-    assert!(report["error"].is_null());
-    let _ = std::fs::remove_dir_all(dir);
-}
-
 // ---- Agent 运行时权限与提示词 ------------------------------------------------
 
-/// 桥接收到系统提示词和可选的 Faro 工具描述；原生 CLI 的权限不由 Faro allowlist 决定。
 #[tokio::test]
-async fn agent_bridge_gets_system_prompt_and_tool_manifest() {
+async fn agent_bridge_gets_system_prompt() {
     let dir = temp_dir("agent_bridge_wire");
     let paths = RuntimePaths::from_data_dir(&dir);
     let db = Database::open(&paths.db_path).unwrap();
@@ -1924,22 +1429,8 @@ async fn agent_bridge_gets_system_prompt_and_tool_manifest() {
         &bridge,
         r#"request=$(cat)
 case "$request" in *'"system_prompt":'*) ;; *) exit 2 ;; esac
-case "$request" in *'"tools":['*) ;; *) exit 3 ;; esac
-case "$request" in *'"id":"gh"'*) ;; *) exit 4 ;; esac
 printf '%s\n' '{"type":"text","text":"ok"}'
 "#,
-    )
-    .unwrap();
-    db.upsert_tool(
-        &ToolRecord {
-            id: "gh".into(),
-            name: "gh".into(),
-            kind: "cli".into(),
-            command: "/bin/echo".into(),
-            allow_exec: true,
-            ..ToolRecord::default()
-        },
-        now,
     )
     .unwrap();
     let cfg = BotConfig {
@@ -1948,7 +1439,6 @@ printf '%s\n' '{"type":"text","text":"ok"}'
             "bridge_command": "/bin/sh",
             "bridge_script": bridge,
         }),
-        tool_ids: vec!["gh".into()],
         ..BotConfig::default()
     };
     db.upsert_bot(
@@ -1968,146 +1458,6 @@ printf '%s\n' '{"type":"text","text":"ok"}'
         run.status, "ok",
         "stub 桥接退出码说明请求里缺了东西: {:?}",
         run.error
-    );
-    let _ = std::fs::remove_dir_all(dir);
-}
-
-// ---- 模型连接 ---------------------------------------------------------------
-
-fn conn(
-    id: &str,
-    provider: &str,
-    base_url: &str,
-    model: &str,
-) -> faro_core::config::ModelConnection {
-    faro_core::config::ModelConnection {
-        id: id.into(),
-        name: id.into(),
-        provider: provider.into(),
-        base_url: base_url.into(),
-        api_key: format!("key-{id}"),
-        model: model.into(),
-    }
-}
-
-#[test]
-fn model_connection_resolves_bot_then_default_then_first() {
-    let dir = temp_dir("model_conn");
-    let paths = RuntimePaths::from_data_dir(&dir);
-    let db = Database::open(&paths.db_path).unwrap();
-    let now = "2026-12-08T09:00:00+08:00";
-
-    let settings = AppSettings {
-        model_connections: vec![
-            conn(
-                "conn_claude",
-                "anthropic",
-                "https://api.anthropic.com",
-                "claude-sonnet-4-5",
-            ),
-            conn(
-                "conn_ds",
-                "openai",
-                "https://api.deepseek.com/v1",
-                "deepseek-chat",
-            ),
-        ],
-        default_connection_id: "conn_claude".into(),
-        ..AppSettings::default()
-    };
-
-    let follow_default = db
-        .upsert_bot(
-            "b1",
-            "B1",
-            "",
-            "agent_task",
-            true,
-            &BotConfig::default(),
-            now,
-        )
-        .unwrap();
-    let eff = faro_core::bots::effective_settings_for_bot(&settings, &follow_default);
-    assert_eq!(eff.llm_model, "claude-sonnet-4-5");
-    assert_eq!(eff.model_provider, "anthropic");
-    assert!(
-        eff.llm_enabled,
-        "选了连接就等于开了模型，不该再要求用户点一次开关"
-    );
-
-    let pinned = db
-        .upsert_bot(
-            "b2",
-            "B2",
-            "",
-            "agent_task",
-            true,
-            &BotConfig {
-                model_connection_id: "conn_ds".into(),
-                ..BotConfig::default()
-            },
-            now,
-        )
-        .unwrap();
-    let eff = faro_core::bots::effective_settings_for_bot(&settings, &pinned);
-    assert_eq!(eff.model_provider, "openai");
-    assert_eq!(eff.llm_model, "deepseek-chat");
-    assert_eq!(eff.llm_base_url, "https://api.deepseek.com/v1");
-    assert_eq!(eff.llm_api_key, "key-conn_ds");
-
-    // 默认连接被删掉（悬空 id）时回落到表里第一条，而不是干脆没有凭据。
-    let dangling = AppSettings {
-        default_connection_id: "gone".into(),
-        ..settings.clone()
-    };
-    let eff = faro_core::bots::effective_settings_for_bot(&dangling, &follow_default);
-    assert_eq!(eff.model_provider, "anthropic");
-
-    let _ = std::fs::remove_dir_all(dir);
-}
-
-/// Agent 运行时只认 Anthropic 凭据。选错 provider 时必须当场说清楚，而不是拿着
-/// 一个 OpenAI 兼容的 key 去连 Anthropic 然后以超时收场。
-#[tokio::test]
-async fn agent_bot_refuses_non_anthropic_connection() {
-    let dir = temp_dir("agent_provider");
-    let paths = RuntimePaths::from_data_dir(&dir);
-    let db = Database::open(&paths.db_path).unwrap();
-    let now = "2026-12-08T09:00:00+08:00";
-
-    db.save_settings(
-        &AppSettings {
-            model_connections: vec![conn(
-                "conn_ds",
-                "openai",
-                "https://api.deepseek.com/v1",
-                "deepseek-chat",
-            )],
-            default_connection_id: "conn_ds".into(),
-            ..AppSettings::default()
-        },
-        now,
-    )
-    .unwrap();
-
-    let cfg = BotConfig {
-        params: json!({ "instruction": "随便查点什么" }),
-        ..BotConfig::default()
-    };
-    db.upsert_bot("agent_ds", "Agent DS", "", "agent_task", true, &cfg, now)
-        .unwrap();
-    let run = run_bot(&db, &paths, "agent_ds", &BotRunOptions::default())
-        .await
-        .unwrap();
-    assert_eq!(run.status, "failed");
-    let err = run.error.unwrap_or_default();
-    assert!(
-        err.contains("Anthropic"),
-        "错误文案要指出该换哪种连接: {err}"
-    );
-    assert!(
-        err.contains("openai"),
-        "错误文案要指出当前用的是哪种: {err}"
     );
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -3822,6 +3172,251 @@ async fn alert_cooldown_suppresses_changing_fingerprints_allows_escalation_and_r
     let bodies = server.await.unwrap();
     assert_eq!(bodies.len(), 3);
     assert!(bodies[1].contains("2000"));
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn chained_script_bot_receives_upstream_env_and_temp_files_then_cleans_up() {
+    use faro_core::models::ChainTrigger;
+    use faro_core::scheduler::SchedulerController;
+
+    let dir = temp_dir("chain_script_handoff");
+    let paths = RuntimePaths::from_data_dir(&dir);
+    let db = Database::open(&paths.db_path).unwrap();
+    let now = "2026-12-23T11:00:00+08:00";
+
+    let up_cfg = BotConfig {
+        params: json!({
+            "script_command": "/bin/sh",
+            "script_args": ["-c", "echo 'CCU dropped sharply'; echo 'FARO_METRIC ccu_drop=1450'"]
+        }),
+        ..BotConfig::default()
+    };
+    let up = db
+        .upsert_bot("up_script", "上游巡检", "", "cli_task", true, &up_cfg, now)
+        .unwrap();
+
+    let down_cfg = BotConfig {
+        params: json!({
+            "script_command": "/bin/sh",
+            "script_args": [
+                "-c",
+                "printf 'BOT=%s STATUS=%s FILE=%s\\n' \"$FARO_UPSTREAM_BOT_ID\" \"$FARO_UPSTREAM_STATUS\" \"$FARO_UPSTREAM_FILE\"; cat \"$FARO_UPSTREAM_FILE\"; echo '---MD---'; cat \"$FARO_UPSTREAM_MD_FILE\""
+            ]
+        }),
+        chain_trigger: Some(ChainTrigger {
+            enabled: true,
+            upstream_bot_id: "up_script".into(),
+            when: "on_success".into(),
+        }),
+        ..BotConfig::default()
+    };
+    db.upsert_bot("down_script", "下游脚本", "", "cli_task", true, &down_cfg, now)
+        .unwrap();
+
+    let up_run = run_bot(&db, &paths, "up_script", &BotRunOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(up_run.status, "ok");
+
+    let controller = SchedulerController::new();
+    let produced = faro_core::trigger_downstream_chains(
+        &paths,
+        &controller,
+        up,
+        up_run.clone(),
+        up_run.id,
+        0,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(produced.len(), 1);
+    assert_eq!(produced[0].status, "ok");
+    let stdout = produced[0].output.payload["observations"][0]["payload"]["stdout"]
+        .as_str()
+        .unwrap();
+    assert!(stdout.contains("BOT=up_script STATUS=ok"), "stdout={stdout}");
+    assert!(stdout.contains("\"ccu_drop\": 1450.0"), "stdout={stdout}");
+    assert!(stdout.contains("CCU dropped sharply"), "stdout={stdout}");
+
+    // Verify temp upstream context files were cleaned up after script exited.
+    let file_line = stdout.lines().next().unwrap();
+    let file_path = file_line.split("FILE=").nth(1).unwrap().trim();
+    assert!(
+        !std::path::Path::new(file_path).exists(),
+        "upstream temp file should be deleted after script exit: {file_path}"
+    );
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn agent_alert_marker_raises_finding_for_only_alerts_delivery_and_respects_none() {
+    use faro_core::models::RouteSpec;
+
+    let dir = temp_dir("agent_alert_verdict");
+    let paths = RuntimePaths::from_data_dir(&dir);
+    let db = Database::open(&paths.db_path).unwrap();
+    let now = "2026-12-23T11:00:00+08:00";
+    let (url, server) = http_fixture(vec![("200 OK", "{}")]).await;
+
+    db.save_settings(
+        &AppSettings {
+            allow_private_network: true,
+            delivery_targets: vec![faro_core::config::DeliveryTarget {
+                id: "dt_slack".into(),
+                name: "Ops Slack".into(),
+                channel: "slack".into(),
+                url,
+                enabled: true,
+                ..Default::default()
+            }],
+            ..AppSettings::default()
+        },
+        now,
+    )
+    .unwrap();
+
+    let bridge_alert = dir.join("bridge-alert.sh");
+    std::fs::write(
+        &bridge_alert,
+        r#"cat >/dev/null
+printf '%s\n' '{"type":"text","text":"发现非计划 CCU 下跌，无维护公告。\n\n<!-- faro:alert=high -->\n<!-- faro:alert_title=非计划 CCU 异常 -->"}'
+"#,
+    )
+    .unwrap();
+    let bridge_none = dir.join("bridge-none.sh");
+    std::fs::write(
+        &bridge_none,
+        r#"cat >/dev/null
+printf '%s\n' '{"type":"text","text":"查到计划内维护公告，无需告警。\n\n<!-- faro:alert=none -->"}'
+"#,
+    )
+    .unwrap();
+
+    let cfg = BotConfig {
+        alert_enabled: true,
+        memory_enabled: false,
+        ..BotConfig::default()
+    };
+    let make_spec = |bridge: &std::path::Path| BotSpec {
+        sources: vec![SourceSpec {
+            id: "agent".into(),
+            adapter: "agent".into(),
+            params: json!({
+                "instruction": "校验公告",
+                "bridge_command": "/bin/sh",
+                "bridge_script": bridge,
+            }),
+            ..SourceSpec::default()
+        }],
+        routes: vec![RouteSpec {
+            min_severity: Severity::High,
+            channels: vec!["dt_slack".into()],
+            mode: "alerts".into(),
+            ..RouteSpec::default()
+        }],
+        ..BotSpec::default()
+    };
+
+    // 1) alert=none -> 0 findings, 0 deliveries
+    db.upsert_bot_with_spec(
+        "ai_verify",
+        "AI 校验",
+        "",
+        "agent_task",
+        true,
+        &cfg,
+        Some(&make_spec(&bridge_none)),
+        now,
+    )
+    .unwrap();
+    let r_quiet = run_bot(&db, &paths, "ai_verify", &BotRunOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(r_quiet.status, "ok");
+    assert_eq!(r_quiet.focus_count, 0);
+    assert!(r_quiet.deliveries.is_empty());
+
+    // 2) alert=high -> 1 high finding (Provenance::Agent) delivered to Slack in alerts mode!
+    db.upsert_bot_with_spec(
+        "ai_verify",
+        "AI 校验",
+        "",
+        "agent_task",
+        true,
+        &cfg,
+        Some(&make_spec(&bridge_alert)),
+        now,
+    )
+    .unwrap();
+    let r_alert = run_bot(&db, &paths, "ai_verify", &BotRunOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(r_alert.status, "ok");
+    assert_eq!(r_alert.focus_count, 1);
+    assert_eq!(r_alert.deliveries.len(), 1);
+    assert_eq!(r_alert.deliveries[0].status, "sent");
+    let body_text = r_alert.output.payload["observations"][0]["payload"]["text"]
+        .as_str()
+        .unwrap();
+    assert!(!body_text.contains("faro:alert"));
+
+    let bodies = server.await.unwrap();
+    assert_eq!(bodies.len(), 1);
+    assert!(bodies[0].contains("非计划 CCU 异常"));
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn db_cleanup_legacy_v3_drops_tools_and_strips_retired_json_fields() {
+    let dir = temp_dir("cleanup_legacy_v3");
+    let db_path = dir.join("legacy.db");
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE settings (key TEXT PRIMARY KEY, value_json TEXT NOT NULL, updated_at TEXT NOT NULL);
+             CREATE TABLE bots (id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', bot_type TEXT NOT NULL DEFAULT 'cli_task', enabled INTEGER NOT NULL DEFAULT 1, config_json TEXT NOT NULL DEFAULT '{}', spec_json TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, last_run_at TEXT, last_status TEXT, last_focus_count INTEGER NOT NULL DEFAULT 0, last_secondary_count INTEGER NOT NULL DEFAULT 0, last_error TEXT);
+             CREATE TABLE tools (id TEXT PRIMARY KEY, name TEXT NOT NULL, env_json TEXT NOT NULL DEFAULT '[]');
+             INSERT INTO tools VALUES ('old_tool', 'Old', '[]');
+             INSERT INTO bots(id, name, bot_type, config_json, created_at, updated_at) VALUES ('b1', 'Bot 1', 'cli_task', '{\"tool_ids\":[\"old_tool\"],\"llm_enabled\":true,\"llm_api_key\":\"secret\",\"webhook_feishu\":\"https://x\",\"avatar\":\"owl\"}', '2026-12-01', '2026-12-01');
+             INSERT INTO settings VALUES ('app_settings', '{\"model_connections\":[],\"llm_api_key\":\"k\",\"webhook_feishu\":\"u\",\"max_runs_per_bot\":50}', '2026-12-01');",
+        )
+        .unwrap();
+    }
+    let db = Database::open(&db_path).unwrap();
+    assert_eq!(db.list_bots().unwrap().len(), 1);
+    assert_eq!(db.get_settings().unwrap().max_runs_per_bot, 50);
+
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let tools_exists: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='tools'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(tools_exists, 0);
+    let raw_cfg: String = conn
+        .query_row("SELECT config_json FROM bots WHERE id='b1'", [], |r| r.get(0))
+        .unwrap();
+    assert!(!raw_cfg.contains("tool_ids"));
+    assert!(!raw_cfg.contains("llm_enabled"));
+    assert!(!raw_cfg.contains("webhook_feishu"));
+    let raw_settings: String = conn
+        .query_row(
+            "SELECT value_json FROM settings WHERE key='app_settings'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(!raw_settings.contains("model_connections"));
+    assert!(!raw_settings.contains("llm_api_key"));
 
     let _ = std::fs::remove_dir_all(dir);
 }

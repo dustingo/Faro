@@ -60,7 +60,6 @@ pub async fn observe(
     let ctx = AdapterCtx {
         execution: &bot.config.execution,
         bot_id: &bot.id,
-        tool_ids: &bot.config.tool_ids,
         run_dir: &run_dir,
         settings: &settings,
         http: &http,
@@ -397,8 +396,76 @@ fn judge_with_history(
                 findings.push(f);
             }
         }
+        if let Some(f) = synthesize_agent_alert_finding(current) {
+            findings.push(f);
+        }
     }
     findings
+}
+
+fn synthesize_agent_alert_finding(obs: &Observation) -> Option<Finding> {
+    if obs.kind != "agent_text" {
+        return None;
+    }
+    if obs.payload.get("failed").and_then(|v| v.as_f64()) == Some(1.0) {
+        return None;
+    }
+    let sev_raw = obs
+        .payload
+        .get("alert_severity")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    if matches!(
+        sev_raw.to_ascii_lowercase().as_str(),
+        "none" | "ok" | "normal" | "false" | "off" | "0"
+    ) {
+        return None;
+    }
+    let severity = Severity::parse(sev_raw);
+    let text = str_field(&obs.payload, "text").unwrap_or("");
+    let title = str_field(&obs.payload, "alert_title")
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            text.lines()
+                .map(|l| l.trim().trim_start_matches('#').trim())
+                .find(|l| !l.is_empty())
+                .map(|l| clip_text(l, 120))
+                .unwrap_or_else(|| "AI 异常告警".to_string())
+        });
+    let summary = if text.is_empty() {
+        title.clone()
+    } else {
+        clip_text(text, 4000)
+    };
+    Some(Finding {
+        id: sha256_hex(&format!(
+            "{}\u{1}agent_alert\u{1}{}\u{1}{}",
+            obs.bot_id,
+            obs.subject,
+            severity.as_str()
+        ))[..32]
+            .to_string(),
+        bot_id: obs.bot_id.clone(),
+        kind: obs.kind.clone(),
+        subject: obs.subject.clone(),
+        severity,
+        title,
+        summary,
+        url: None,
+        attributes: json!({
+            "metric": "agent_alert",
+            "alert_severity": severity.as_str(),
+            "adapter": obs.adapter,
+            "source_id": obs.source_id,
+        }),
+        confidence: 0.85,
+        provenance: Provenance::Agent,
+        state: "new".to_string(),
+        fingerprint: obs.fingerprint.clone(),
+        first_seen_at: obs.observed_at.clone(),
+        last_seen_at: obs.observed_at.clone(),
+    })
 }
 
 fn format_metric_num(v: f64) -> String {
@@ -653,24 +720,6 @@ fn describe(obs: &Observation, pred: &Predicate) -> String {
                 cond
             }
         }
-        "upstream_finding" => {
-            let from_bot = str_field(p, "from_bot").unwrap_or("上游 Bot");
-            let up_title = str_field(p, "title").unwrap_or("");
-            let up_summary = str_field(p, "summary").unwrap_or("");
-            let mut head = if up_title.is_empty() {
-                format!("上游「{from_bot}」")
-            } else {
-                format!("上游「{from_bot}」：{up_title}")
-            };
-            if !up_summary.is_empty() {
-                head.push_str(&format!(" — {}", clip_text(up_summary, 400)));
-            }
-            if pred.metric != "failed" {
-                format!("{head}（{cond}）")
-            } else {
-                head
-            }
-        }
         _ => {
             let mut parts = Vec::new();
             if !obs.subject.trim().is_empty() {
@@ -776,19 +825,6 @@ fn build_normal_report_items(observations: &[Observation]) -> (String, Vec<Notif
                     observed_at: Some(obs.observed_at.clone()),
                 }
             }
-            "upstream_finding" => {
-                let from_bot = str_field(p, "from_bot").unwrap_or("上游 Bot");
-                let up_title = str_field(p, "title").unwrap_or("上游结论");
-                let up_summary = str_field(p, "summary").unwrap_or("已完成");
-                NotificationItem {
-                    severity: Severity::Info,
-                    title: up_title.to_string(),
-                    subject: String::new(),
-                    summary: format!("上游「{from_bot}」：{}", clip_text(up_summary, 400)),
-                    url: str_field(p, "url").map(str::to_string),
-                    observed_at: Some(obs.observed_at.clone()),
-                }
-            }
             _ => {
                 let title = if obs.subject.trim().is_empty() {
                     "巡检结果".to_string()
@@ -862,15 +898,10 @@ pub async fn notify(
     let mut by_channel = std::collections::BTreeMap::<String, Vec<&RouteSpec>>::new();
     for route in routes {
         for raw_ch in &route.channels {
-            let trimmed = raw_ch.trim();
-            if trimmed.is_empty() {
+            let channel = crate::notifiers::normalize_channel_id(raw_ch);
+            if channel.is_empty() {
                 continue;
             }
-            let lower = trimmed.to_ascii_lowercase();
-            let channel = match lower.as_str() {
-                "file" | "feishu" | "dingtalk" | "wecom" | "generic" | "tuitui" => lower,
-                _ => trimmed.to_string(),
-            };
             by_channel.entry(channel).or_default().push(route);
         }
     }
@@ -1038,68 +1069,6 @@ fn is_in_cooldown(
 }
 
 // ============================================================================
-// Event trigger — A's findings fire B
-// ============================================================================
-
-/// Bots that should run because `upstream_bot` just produced qualifying findings.
-///
-/// The link is declared in the *downstream* Bot's spec:
-/// `sources[].adapter = "bot-findings"` plus `params.trigger_on_findings = true`.
-/// Nothing is pushed from A to B at runtime — A stays unaware, which is what
-/// keeps the graph acyclic and replayable.
-pub fn downstream_of(
-    db: &Database,
-    upstream_bot: &str,
-    findings: &[Finding],
-) -> Result<Vec<String>> {
-    if findings.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut out = Vec::new();
-    for bot in db.list_bots()? {
-        if !bot.enabled || bot.id == upstream_bot {
-            continue;
-        }
-        let spec = bot.effective_spec();
-        for s in &spec.sources {
-            if s.adapter != "bot-findings" || !s.enabled {
-                continue;
-            }
-            let target = if !s.target.trim().is_empty() {
-                s.target.trim().to_string()
-            } else {
-                s.params
-                    .get("from_bot")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string()
-            };
-            if target != upstream_bot {
-                continue;
-            }
-            if !s
-                .params
-                .get("trigger_on_findings")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false)
-            {
-                continue;
-            }
-            let min_sev = Severity::parse(
-                s.params
-                    .get("min_severity")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("high"),
-            );
-            if findings.iter().any(|f| f.severity >= min_sev) && !out.contains(&bot.id) {
-                out.push(bot.id.clone());
-            }
-        }
-    }
-    Ok(out)
-}
-
-// ============================================================================
 // Orchestration
 // ============================================================================
 
@@ -1158,7 +1127,8 @@ pub async fn run(
         .map(str::to_string)
         .filter(|s| !s.trim().is_empty());
     let is_agent_unchanged = agent_delta.as_deref() == Some("unchanged");
-    let skip_notify_for_unchanged = is_agent_unchanged && bot.config.quiet_when_unchanged;
+    let skip_notify_for_unchanged =
+        is_agent_unchanged && bot.config.quiet_when_unchanged && findings.is_empty();
 
     // --- 3. notify
     emit_progress(
@@ -1465,28 +1435,6 @@ mod tests {
             }),
         );
         assert!(describe(&agent_err, &failed_pred).contains("Agent 执行异常：CLI 退出码 1"));
-
-        let upstream = obs(
-            "upstream_finding",
-            "upstream_bot::svc",
-            json!({
-                "from_bot": "基础巡检",
-                "title": "节点宕机",
-                "summary": "连续 3 次探测超时",
-                "severity_rank": 3.0,
-                "failed": 0.0
-            }),
-        );
-        let up_pred = Predicate {
-            metric: "severity_rank".to_string(),
-            op: CompareOp::Gte,
-            value: 3.0,
-            severity: Severity::High,
-            require_windows: 1,
-            title_template: "上游高危联动".to_string(),
-        };
-        let up_desc = describe(&upstream, &up_pred);
-        assert!(up_desc.contains("上游「基础巡检」：节点宕机 — 连续 3 次探测超时"));
     }
 
     #[test]

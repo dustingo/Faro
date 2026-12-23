@@ -12,7 +12,6 @@ use serde_json::json;
 use std::process::Stdio;
 
 use super::{Adapter, AdapterCtx, BoxFuture};
-use crate::bots::agent_task::build_tool_manifest;
 use crate::models::{AgentTaskParams, RawObservation, SourceSpec};
 use crate::pipeline::emit_progress;
 
@@ -65,58 +64,41 @@ impl Adapter for AgentAdapter {
                 anyhow::bail!("agent adapter 未配置任务指令");
             }
 
-            // 选了运行时，就按运行时走；没选才回落到模型连接（旧的 API 路径）。
-            // 两条路的凭据要求完全不同，所以分开判断，不要混成一个 provider 检查。
             let runtime = ctx.settings.agent_runtime.clone();
-            match &runtime {
-                Some(rt)
-                    if ap.bridge_script.trim().is_empty()
-                        && !crate::agent_cli::supports_execution(&rt.cli_id) =>
+            if let Some(rt) = &runtime {
+                if ap.bridge_script.trim().is_empty()
+                    && !crate::agent_cli::supports_execution(&rt.cli_id)
                 {
                     anyhow::bail!("运行时「{}」尚未接入后台执行", rt.cli_id);
                 }
-                Some(_) => {}
-                None => {
-                    let provider = ctx.settings.model_provider.trim().to_ascii_lowercase();
-                    if !provider.is_empty() && provider != "anthropic" {
-                        anyhow::bail!(
-                            "当前模型连接的 provider 是 `{provider}`，Agent 运行时只认 Anthropic 凭据；请在该 Bot 的「本机模型」选择 CLI，或使用 Anthropic 模型连接"
-                        );
-                    }
-                }
             }
 
-            // Only Tools the Bot is bound to *and* the source explicitly allows.
-            let mut bound = ctx.db.resolve_bot_tools(ctx.tool_ids)?;
-            if let Some(ids) = source.params.get("tool_ids").and_then(|v| v.as_array()) {
-                bound.retain(|tool| ids.iter().any(|id| id.as_str() == Some(&tool.id)));
-            }
-            let manifest = build_tool_manifest(&bound);
             let paths = runtime_paths(ctx);
             let system_prompt =
                 crate::config::load_agent_system_prompt(paths.prompts_dir.as_deref());
+            let (memory_enabled, alert_enabled) = ctx
+                .db
+                .get_bot(ctx.bot_id)
+                .ok()
+                .flatten()
+                .map(|b| (b.config.memory_enabled, b.config.alert_enabled))
+                .unwrap_or((true, false));
 
             if ap.bridge_script.trim().is_empty() {
                 let Some(rt) = runtime.as_ref() else {
                     anyhow::bail!("未选择本机 CLI，请在 Bot 的「本机模型」中选择可用的原生 CLI");
                 };
-                let memory_enabled = ctx
-                    .db
-                    .get_bot(ctx.bot_id)
-                    .ok()
-                    .flatten()
-                    .map(|b| b.config.memory_enabled)
-                    .unwrap_or(true);
                 let prev_memory = if memory_enabled {
                     ctx.db.get_bot_memory(ctx.bot_id).ok().flatten()
                 } else {
                     None
                 };
-                let effective_instruction = crate::memory::build_agent_memory_instruction(
+                let effective_instruction = crate::memory::build_agent_instruction(
                     &instruction,
                     prev_memory.as_ref(),
                     ctx.chain_context,
                     memory_enabled,
+                    alert_enabled,
                 );
                 let resolved_env = ctx.execution.resolve_environment_with(&rt.env).await?;
                 let session_dir = crate::agent_cli::pi_sessions_dir(&paths.data_dir);
@@ -142,22 +124,26 @@ impl Adapter for AgentAdapter {
                 return match res {
                     Ok(out) => {
                         let clean_raw = crate::privacy::output(&out.text, secret_refs.iter().copied());
-                        let parsed = if memory_enabled {
-                            crate::memory::parse_agent_memory_output(&clean_raw)
+                        let parsed = crate::memory::parse_agent_memory_output(&clean_raw);
+                        let delta = if memory_enabled {
+                            parsed.delta
                         } else {
-                            crate::memory::ParsedAgentMemory {
-                                clean_markdown: clean_raw,
-                                delta: "changed".to_string(),
-                                next_memory: String::new(),
-                            }
+                            "changed".to_string()
+                        };
+                        let next_memory = if memory_enabled {
+                            parsed.next_memory
+                        } else {
+                            String::new()
                         };
                         Ok(vec![RawObservation::new(
                             "agent_report",
                             "agent_text",
                             json!({
                                 "text": parsed.clean_markdown,
-                                "delta": parsed.delta,
-                                "next_memory": parsed.next_memory,
+                                "delta": delta,
+                                "next_memory": next_memory,
+                                "alert_severity": parsed.alert_severity.map(|s| s.as_str()),
+                                "alert_title": parsed.alert_title,
                                 "error": serde_json::Value::Null,
                                 "tools_available": 0,
                                 "session": out.session,
@@ -201,7 +187,6 @@ impl Adapter for AgentAdapter {
                 "instruction": instruction,
                 "system_prompt": system_prompt,
                 "agent_runtime": runtime,
-                "tools": manifest,
                 "cwd": cwd.display().to_string(),
                 "max_turns": 0,
                 "timeout_seconds": agent_timeout(ap.timeout_seconds),
@@ -216,26 +201,11 @@ impl Adapter for AgentAdapter {
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped());
 
-                // API 兜底路径才需要 key；选本机 CLI 时用的是这个 CLI 自己的登录态，
-                // 硬塞一个 ANTHROPIC_API_KEY 反而可能盖掉它。
                 let using_cli = runtime.as_ref().is_some_and(|r| !r.cli_id.is_empty());
                 if using_cli {
                     let path = std::env::var("PATH").unwrap_or_default();
                     let home = std::env::var("HOME").unwrap_or_default();
                     cmd.env("PATH", crate::agent_cli::augmented_path(&path, &home));
-                }
-                if !using_cli && !ctx.settings.llm_api_key.trim().is_empty() {
-                    cmd.env("ANTHROPIC_API_KEY", ctx.settings.llm_api_key.trim());
-                }
-                let provider = ctx.settings.model_provider.trim().to_ascii_lowercase();
-                if !using_cli
-                    && provider == "anthropic"
-                    && !ctx.settings.llm_base_url.trim().is_empty()
-                {
-                    cmd.env(
-                        "ANTHROPIC_BASE_URL",
-                        ctx.settings.llm_base_url.trim().trim_end_matches('/'),
-                    );
                 }
 
                 let (mut child, mut process) = crate::child_process::ChildProcess::spawn(&mut cmd)
@@ -375,16 +345,19 @@ impl Adapter for AgentAdapter {
                     ));
                 }
 
+                let parsed = crate::memory::parse_agent_memory_output(text.trim());
                 Ok(vec![RawObservation::new(
                     "agent_report",
                     "agent_text",
                     json!({
-                        "text": text.trim(),
+                        "text": parsed.clean_markdown,
+                        "delta": parsed.delta,
+                        "next_memory": if memory_enabled { parsed.next_memory } else { String::new() },
+                        "alert_severity": parsed.alert_severity.map(|s| s.as_str()),
+                        "alert_title": parsed.alert_title,
                         "error": agent_error,
-                        "tools_available": manifest.len(),
+                        "tools_available": 0,
                         "session": session_info,
-                        // Agent output is inherently low confidence — a rule layer
-                        // downstream should treat it as such.
                         "failed": if agent_error.is_some() { 1.0 } else { 0.0 },
                     }),
                 )])

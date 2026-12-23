@@ -20,8 +20,7 @@ mod pty;
 #[allow(dead_code)]
 mod rail_sort;
 mod state;
-#[allow(dead_code)]
-mod animal_sprites;
+mod avatars;
 mod terminal;
 mod terminal_help;
 #[allow(dead_code)]

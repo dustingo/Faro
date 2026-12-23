@@ -61,7 +61,10 @@ pub fn text(input: &str) -> String {
         r#"(?i)(\b(?:authorization\s*:\s*(?:bearer|basic)|bearer)\s+)[^\s,;"']+"#,
         r#"(?i)(\b(?:[\w-]*token|[\w-]*password|[\w-]*secret|[\w-]*api[_-]?key|webhook[_a-z]*|authorization)["']?\s*[:=]\s*["']?)[^"'\s&,;}]+"#,
         r#"(?i)(https?://)[^/\s@]+:[^/\s@]+@"#,
-        r#"(?i)(/(?:webhook|hooks?|open-apis/bot/v2/hook)/)[^?\s"'&<>]+"#,
+        r#"(?i)(/(?:webhooks?|hooks?|open-apis/bot/v2/hook|api/webhooks)/)[^?\s"'&<>]+"#,
+        r#"(?i)(hooks\.slack\.com/services/)[^?\s"'&<>]+"#,
+        r#"(?i)(/bot)[0-9]+:[A-Za-z0-9_-]+"#,
+        r#"(?i)(api\.day\.app/)[^/?\s"'&<>]+"#,
         r#"(?i)([?&](?:key|sig|signature|code|auth)=)[^&\s"']+"#,
     ].into_iter().map(|p|regex::Regex::new(p).unwrap()).collect());
     let mut s = std::borrow::Cow::Borrowed(input);
@@ -191,7 +194,6 @@ pub fn migrate(db: &Connection) -> Result<()> {
         ("settings", "value_json", "key", "key='app_settings'"),
         ("bots", "config_json", "id", "1"),
         ("bots", "spec_json", "id", "spec_json IS NOT NULL"),
-        ("tools", "env_json", "id", "1"),
     ] {
         let mut stmt = db.prepare(&format!("SELECT {id},{col} FROM {table} WHERE {condition}"))?;
         let rows = stmt

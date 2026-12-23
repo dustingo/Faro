@@ -38,10 +38,28 @@ pub const DELIVERY_CHANNELS: &[DeliveryChannelMeta] = &[
         placeholder: "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...",
     },
     DeliveryChannelMeta {
-        id: "generic",
-        label: "通用 Webhook",
-        label_en: "Generic Webhook",
-        placeholder: "https://your-service.example.com/webhook",
+        id: "slack",
+        label: "Slack",
+        label_en: "Slack",
+        placeholder: "https://hooks.slack.com/services/T.../B.../...",
+    },
+    DeliveryChannelMeta {
+        id: "discord",
+        label: "Discord",
+        label_en: "Discord",
+        placeholder: "https://discord.com/api/webhooks/...",
+    },
+    DeliveryChannelMeta {
+        id: "telegram",
+        label: "Telegram",
+        label_en: "Telegram",
+        placeholder: "Chat ID（例如 -1001234567890）",
+    },
+    DeliveryChannelMeta {
+        id: "bark",
+        label: "Bark（iOS 推送）",
+        label_en: "Bark (iOS Push)",
+        placeholder: "https://api.day.app/<device_key>",
     },
     DeliveryChannelMeta {
         id: "tuitui",
@@ -49,13 +67,19 @@ pub const DELIVERY_CHANNELS: &[DeliveryChannelMeta] = &[
         label_en: "Tuitui Bot",
         placeholder: "账号、UID 或群组 ID",
     },
+    DeliveryChannelMeta {
+        id: "generic",
+        label: "通用 Webhook",
+        label_en: "Generic Webhook",
+        placeholder: "https://your-service.example.com/webhook",
+    },
 ];
 
 fn channel_meta(channel: &str) -> &'static DeliveryChannelMeta {
     DELIVERY_CHANNELS
         .iter()
         .find(|c| c.id == channel)
-        .unwrap_or(&DELIVERY_CHANNELS[3])
+        .unwrap_or_else(|| DELIVERY_CHANNELS.last().expect("non-empty channels"))
 }
 
 fn channel_label(lang: UiLanguage, ch: &DeliveryChannelMeta) -> String {
@@ -278,6 +302,43 @@ impl AppState {
                 .child(div().flex_1().min_w(px(110.)).child(app_secret))
                 .child(div().w(px(92.)).child(kind_select))
                 .child(div().flex_1().min_w(px(130.)).child(target_input));
+        } else if target.channel == "telegram" {
+            let bot_token = self.input_widget(
+                &key("app_secret"),
+                &target.app_secret,
+                "Bot Token (123456:ABC...)",
+                true,
+                34.,
+                window,
+                cx,
+            );
+            let chat_id = self.input_widget(
+                &key("target"),
+                &target.target,
+                meta.placeholder,
+                false,
+                34.,
+                window,
+                cx,
+            );
+            let api_base = self.input_widget(
+                &key("url"),
+                &target.url,
+                &t_en(
+                    lang,
+                    "可选 API 域名（默认 api.telegram.org）",
+                    "Optional API base URL (default api.telegram.org)",
+                ),
+                false,
+                34.,
+                window,
+                cx,
+            );
+            row = row
+                .child(div().flex_1().min_w(px(110.)).child(name_input))
+                .child(div().flex_1().min_w(px(150.)).child(bot_token))
+                .child(div().flex_1().min_w(px(120.)).child(chat_id))
+                .child(div().flex_1().min_w(px(150.)).child(api_base));
         } else {
             let url_input = self.input_widget(
                 &key("url"),

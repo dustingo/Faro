@@ -20,10 +20,8 @@ use crate::views::model_picker::model_selector_field;
 
 pub const ADAPTER_CATALOG: &[(&str, &str)] = &[
     ("http-probe", "HTTP 探测"),
-    ("cli", "CLI 脚本 / 工具"),
+    ("cli", "CLI 脚本"),
     ("agent", "Agent"),
-    ("bot-findings", "上游 Bot"),
-    ("test", "自检源"),
 ];
 
 fn adapter_label(id: &str) -> &str {
@@ -46,21 +44,17 @@ fn adapter_metrics(adapter: &str) -> &'static [(&'static str, &'static str)] {
             ("exit_code", "退出码"),
             ("duration_ms", "执行耗时 (ms)"),
         ],
-        "bot-findings" => &[
-            ("severity_rank", "上游严重级别 (0~4)"),
-            ("confidence", "置信度 (0~1)"),
-        ],
         _ => &[],
     }
 }
 
 pub fn resolve_avatar_id(avatar: &str) -> String {
-    let species = crate::animal_sprites::resolve_animal_species(if avatar.trim().is_empty() {
+    let crew = crate::avatars::resolve_crew_avatar(if avatar.trim().is_empty() {
         None
     } else {
         Some(avatar)
     });
-    species.id.to_string()
+    crew.id.to_string()
 }
 
 impl AppState {
@@ -137,13 +131,8 @@ impl AppState {
             config.execution = exec;
         }
         let mut spec = draft.spec.clone().unwrap_or_else(|| spec_of(&bot));
-        let legacy = spec.sources.iter().any(|s| s.adapter == "legacy");
         for (i, source) in spec.sources.iter_mut().enumerate() {
-            let kind = if source.adapter == "legacy" {
-                normalize_bot_type(&bot.bot_type).to_string()
-            } else {
-                source.adapter.clone()
-            };
+            let kind = source.adapter.clone();
             let src_prefix = format!("{prefix}src:{i}:");
             if self.inputs.contains_key(&format!("{src_prefix}target")) {
                 source.target = self.input_value(&format!("{src_prefix}target"), cx).trim().to_string();
@@ -173,18 +162,7 @@ impl AppState {
                 }
                 continue;
             }
-            let is_script = kind == "cli"
-                && (source
-                    .params
-                    .get("script_command")
-                    .and_then(|v| v.as_str())
-                    .is_some()
-                    || source
-                        .params
-                        .get("steps")
-                        .and_then(|v| v.as_array())
-                        .map(|a| a.is_empty())
-                        .unwrap_or(true));
+            let is_script = kind == "cli";
             if is_script {
                 if self.inputs.contains_key(&format!("{src_prefix}param:script_command")) {
                     let cmd = self
@@ -236,7 +214,7 @@ impl AppState {
         }
         // predicates
         let is_agent = bot_uses_agent(&bot, &spec);
-        if !is_agent && !legacy {
+        if !is_agent {
             let mut new_preds = Vec::new();
             for (i, p) in spec.judge.predicates.iter().cloned().enumerate() {
                 let pred_prefix = format!("{prefix}pred:{i}:");
@@ -313,9 +291,6 @@ impl AppState {
             cx.notify();
             return;
         }
-        if let Some(legacy_source) = spec.sources.iter().find(|s| s.adapter == "legacy").cloned() {
-            config.params = legacy_source.params;
-        }
         config.avatar = draft.avatar.clone();
         self.pending_bot_update = Some(BotUpdateContext::InspectorSave);
         self.bridge.update_bot(CreateBotRequest {
@@ -355,7 +330,6 @@ impl AppState {
         let draft = self.edit_draft.clone().unwrap();
         let bot_cfg = draft.config.clone().unwrap_or_else(|| bot.config.clone());
         let spec = draft.spec.clone().unwrap_or_else(|| spec_of(&bot));
-        let legacy = spec.sources.iter().any(|s| s.adapter == "legacy");
         let selected_avatar = if draft.avatar.is_empty() {
             resolve_avatar_id(&bot_cfg.avatar)
         } else {
@@ -475,39 +449,37 @@ impl AppState {
                                 format!("{} ({})", t(lang, "数据源"), spec.sources.len())
                             }),
                     )
-                    .when(!legacy, |this| {
+                    .child({
                         let bot_id_add = bot_id.clone();
-                        this.child(
-                            ui::button(
-                                "btn-add-source",
-                                t_en(lang, "添加数据源", "Add source"),
-                                &pal,
-                                ui::BtnKind::Ghost,
-                                false,
-                            )
-                            .h(px(26.))
-                            .px(px(8.))
-                            .child(icons::icon("plus", 12., pal.ink_secondary))
-                            .on_click(cx.listener(move |this, _ev, _window, cx| {
-                                this.sync_edit_draft_from_inputs(&bot_id_add, cx);
-                                let suffix = crate::models::now_ms();
-                                if let Some(d) = this.edit_draft.as_mut() {
-                                    if let Some(s) = d.spec.as_mut() {
-                                        s.sources.push(SourceSpec {
-                                            id: format!("src_{suffix}"),
-                                            adapter: "http-probe".to_string(),
-                                            target: String::new(),
-                                            enabled: true,
-                                            every_seconds: 300,
-                                            window_seconds: 3600,
-                                            auth_ref: String::new(),
-                                            params: serde_json::json!({}),
-                                        });
-                                    }
-                                }
-                                cx.notify();
-                            })),
+                        ui::button(
+                            "btn-add-source",
+                            t_en(lang, "添加数据源", "Add source"),
+                            &pal,
+                            ui::BtnKind::Ghost,
+                            false,
                         )
+                        .h(px(26.))
+                        .px(px(8.))
+                        .child(icons::icon("plus", 12., pal.ink_secondary))
+                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                            this.sync_edit_draft_from_inputs(&bot_id_add, cx);
+                            let suffix = crate::models::now_ms();
+                            if let Some(d) = this.edit_draft.as_mut() {
+                                if let Some(s) = d.spec.as_mut() {
+                                    s.sources.push(SourceSpec {
+                                        id: format!("src_{suffix}"),
+                                        adapter: "http-probe".to_string(),
+                                        target: String::new(),
+                                        enabled: true,
+                                        every_seconds: 300,
+                                        window_seconds: 3600,
+                                        auth_ref: String::new(),
+                                        params: serde_json::json!({}),
+                                    });
+                                }
+                            }
+                            cx.notify();
+                        }))
                     }),
             );
         if spec.sources.is_empty() {
@@ -522,12 +494,7 @@ impl AppState {
         }
         let sources_snapshot = spec.sources.clone();
         for (i, source) in sources_snapshot.iter().enumerate() {
-            let builtin = source.adapter == "legacy";
-            let kind = if builtin {
-                normalize_bot_type(&bot.bot_type).to_string()
-            } else {
-                source.adapter.clone()
-            };
+            let kind = source.adapter.clone();
             let params = source.params.clone();
             let src_prefix = format!("{prefix}src:{i}:");
             let mut card = div()
@@ -543,16 +510,7 @@ impl AppState {
                 .bg(pal.well_bg);
 
             let mut head = div().flex().items_center().gap(px(6.));
-            if builtin {
-                head = head.child(
-                    div()
-                        .flex_1()
-                        .text_size(px(13.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(pal.ink)
-                        .child(crate::icons::bot_type_label(lang, &bot.bot_type)),
-                );
-            } else {
+            {
                 let adapter = source.adapter.clone();
                 let bot_id_ad = bot_id.clone();
                 let label = adapter_label(&source.adapter);
@@ -562,7 +520,6 @@ impl AppState {
                     move || {
                         ADAPTER_CATALOG
                             .iter()
-                            .filter(|(id, _)| *id != "test")
                             .map(|(id, label)| {
                                 let id_s = id.to_string();
                                 let bot_id = bot_id_ad.clone();
@@ -611,7 +568,7 @@ impl AppState {
                     cx.notify();
                 })),
             );
-            if !builtin {
+            {
                 let bot_id_del = bot_id.clone();
                 head = head.child(
                     ui::icon_button(
@@ -651,106 +608,23 @@ impl AppState {
                         cx,
                     ),
                 ));
-            } else if source.adapter == "bot-findings" {
-                let upstreams: Vec<BotRecord> = self
-                    .bots
-                    .iter()
-                    .filter(|b| b.id != bot.id)
-                    .cloned()
-                    .collect();
-                let label = if source.target.is_empty() {
-                    t_en(lang, "选择要读取的 Bot", "Select a Bot").to_string()
-                } else {
-                    upstreams
-                        .iter()
-                        .find(|b| b.id == source.target)
-                        .map(|b| b.name.clone())
-                        .unwrap_or_else(|| format!("{}（已删除）", source.target))
-                };
-                let target_sel = self.select_control(
-                    SharedString::from(format!("{src_prefix}target")),
-                    label,
-                    move || {
-                        let mut opts: Vec<crate::state::DropdownOption> = vec![crate::state::DropdownOption {
-                            value: String::new(),
-                            label: t_en(lang, "选择要读取的 Bot", "Select a Bot").to_string(),
-                            on_select: std::rc::Rc::new(move |this: &mut AppState, cx| {
-                                if let Some(d) = this.edit_draft.as_mut() {
-                                    if let Some(s) = d.spec.as_mut() {
-                                        if let Some(src) = s.sources.get_mut(i) {
-                                            src.target.clear();
-                                        }
-                                    }
-                                }
-                                cx.notify();
-                            }),
-                        }];
-                        for b in &upstreams {
-                            let bid = b.id.clone();
-                            opts.push(crate::state::DropdownOption {
-                                value: bid.clone(),
-                                label: b.name.clone(),
-                                on_select: std::rc::Rc::new(move |this: &mut AppState, cx| {
-                                    if let Some(d) = this.edit_draft.as_mut() {
-                                        if let Some(s) = d.spec.as_mut() {
-                                            if let Some(src) = s.sources.get_mut(i) {
-                                                src.target = bid.clone();
-                                            }
-                                        }
-                                    }
-                                    cx.notify();
-                                }),
-                            });
-                        }
-                        opts
-                    },
+            }
+            card = card.child(ui::field_wrap(
+                t_en(lang, "检查间隔（秒）", "Check interval (seconds)"),
+                &pal,
+                self.input_widget(
+                    &format!("{src_prefix}every"),
+                    &source.every_seconds.to_string(),
+                    "300",
+                    false,
+                    32.,
+                    window,
                     cx,
-                );
-                card = card.child(ui::field_wrap(
-                    t_en(lang, "上游 Bot", "Upstream Bot"),
-                    &pal,
-                    target_sel,
-                ));
-            }
-            if !builtin {
-                card = card.child(ui::field_wrap(
-                    t_en(lang, "检查间隔（秒）", "Check interval (seconds)"),
-                    &pal,
-                    self.input_widget(
-                        &format!("{src_prefix}every"),
-                        &source.every_seconds.to_string(),
-                        "300",
-                        false,
-                        32.,
-                        window,
-                        cx,
-                    ),
-                ));
-                if source.adapter == "bot-findings" {
-                    card = card.child(ui::field_wrap(
-                        t_en(lang, "只读取最近多少秒内的结论", "Only read findings within seconds"),
-                        &pal,
-                        self.input_widget(
-                            &format!("{src_prefix}window"),
-                            &source.window_seconds.to_string(),
-                            "3600",
-                            false,
-                            32.,
-                            window,
-                            cx,
-                        ),
-                    ));
-                }
-            }
+                ),
+            ));
 
             let fields = fields_by_source(&kind);
-            let is_script = kind == "cli"
-                && (params.get("script_command").and_then(|v| v.as_str()).is_some()
-                    || params
-                        .get("steps")
-                        .and_then(|v| v.as_array())
-                        .map(|a| a.is_empty())
-                        .unwrap_or(true));
+            let is_script = kind == "cli";
             if is_script {
                 let cmd = params
                     .get("script_command")
@@ -910,158 +784,6 @@ impl AppState {
                                 ));
                             }
                         }
-                    }
-                }
-                if kind == "cli" {
-                    card = card.child(
-                        div()
-                            .p(px(5.))
-                            .px(px(8.))
-                            .rounded(px(6.))
-                            .bg(pal.amber_tint)
-                            .text_size(px(12.))
-                            .text_color(pal.amber)
-                            .child("没有已注册的 CLI 工具。请通过 CLI（faro tools）注册，或改用直接脚本命令。"),
-                    );
-                    let steps = params
-                        .get("steps")
-                        .and_then(|v| v.as_array())
-                        .cloned()
-                        .unwrap_or_default();
-                    for (n, step) in steps.iter().enumerate() {
-                        let step_prefix = format!("{src_prefix}step:{n}:");
-                        let tool_id = step
-                            .get("tool_id")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string();
-                        let step_args = step
-                            .get("args")
-                            .and_then(|v| v.as_array())
-                            .map(|arr| {
-                                arr.iter()
-                                    .filter_map(|v| v.as_str().map(str::to_string))
-                                    .collect::<Vec<_>>()
-                                    .join("\n")
-                            })
-                            .unwrap_or_default();
-                        let timeout = step
-                            .get("timeout_seconds")
-                            .and_then(|v| v.as_i64())
-                            .map(|v| v.to_string())
-                            .unwrap_or_default();
-                        let accept_nonzero = step
-                            .get("accept_nonzero")
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(false);
-                        let bot_id_step = bot_id.clone();
-                        card = card.child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(6.))
-                                .p(px(8.))
-                                .rounded(px(8.))
-                                .border_1()
-                                .border_color(pal.hairline)
-                                .child(
-                                    div()
-                                        .text_size(px(12.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(pal.ink_secondary)
-                                        .child(format!("第 {} 步：{}", n + 1, tool_id)),
-                                )
-                                .child(ui::field_wrap(
-                                    t_en(lang, "追加参数（每行一个）", "Additional arguments (one per line)"),
-                                    &pal,
-                                    self.textarea_widget(
-                                        &format!("{step_prefix}args"),
-                                        &step_args,
-                                        "",
-                                        2,
-                                        window,
-                                        cx,
-                                    ),
-                                ))
-                                .child(ui::field_wrap(
-                                    t_en(lang, "超时秒数（留空用工具设置）", "Timeout (leave blank for tool setting)"),
-                                    &pal,
-                                    self.input_widget(
-                                        &format!("{step_prefix}timeout"),
-                                        &timeout,
-                                        "",
-                                        false,
-                                        32.,
-                                        window,
-                                        cx,
-                                    ),
-                                ))
-                                .child(
-                                    ui::checkbox_control(
-                                        SharedString::from(format!("{step_prefix}nonzero")),
-                                        accept_nonzero,
-                                        &pal,
-                                        t_en(lang, "允许非零退出码", "Allow non-zero exit code"),
-                                    )
-                                    .on_click(cx.listener(move |this, _ev, _window, cx| {
-                                        if let Some(d) = this.edit_draft.as_mut() {
-                                            if let Some(s) = d.spec.as_mut() {
-                                                if let Some(src) = s.sources.get_mut(i) {
-                                                    if let Some(steps) = src
-                                                        .params
-                                                        .get_mut("steps")
-                                                        .and_then(|v| v.as_array_mut())
-                                                    {
-                                                        if let Some(st) = steps.get_mut(n) {
-                                                            if let Some(obj) = st.as_object_mut() {
-                                                                obj.insert(
-                                                                    "accept_nonzero".into(),
-                                                                    serde_json::Value::Bool(!accept_nonzero),
-                                                                );
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        let _ = &bot_id_step;
-                                        cx.notify();
-                                    })),
-                                )
-                                .child(
-                                    ui::button(
-                                        SharedString::from(format!("{step_prefix}del")),
-                                        format!(
-                                            "{} {}",
-                                            t_en(lang, "删除第", "Delete step"),
-                                            n + 1
-                                        ),
-                                        &pal,
-                                        ui::BtnKind::Ghost,
-                                        false,
-                                    )
-                                    .h(px(26.))
-                                    .px(px(8.))
-                                    .on_click(cx.listener(move |this, _ev, _window, cx| {
-                                        if let Some(d) = this.edit_draft.as_mut() {
-                                            if let Some(s) = d.spec.as_mut() {
-                                                if let Some(src) = s.sources.get_mut(i) {
-                                                    if let Some(steps) = src
-                                                        .params
-                                                        .get_mut("steps")
-                                                        .and_then(|v| v.as_array_mut())
-                                                    {
-                                                        if n < steps.len() {
-                                                            steps.remove(n);
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        cx.notify();
-                                    })),
-                                ),
-                        );
                     }
                 }
             } else {
@@ -1374,12 +1096,14 @@ impl AppState {
             }
             body = body.child(chain_section);
 
-            // memory
+            // memory & AI alert verdict
             if has_agent_source {
                 let mem_enabled = bot_cfg.memory_enabled;
                 let quiet = bot_cfg.quiet_when_unchanged;
+                let alert_on = bot_cfg.alert_enabled;
                 let bot_id_mem = bot_id.clone();
                 let bot_id_q = bot_id.clone();
+                let bot_id_alert = bot_id.clone();
                 let memory = self.bot_memory_cache.get(&bot_id).cloned().flatten();
                 let mut mem_section = div()
                     .flex()
@@ -1394,7 +1118,55 @@ impl AppState {
                             .text_size(px(13.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(pal.ink_muted)
-                            .child(t(lang, "跨次记忆与增量对比")),
+                            .child(t_en(
+                                lang,
+                                "AI 告警判定与跨次记忆",
+                                "AI alerts & cross-run memory",
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .text_color(pal.ink)
+                                            .child(t_en(
+                                                lang,
+                                                "允许 AI 自主判定告警级别",
+                                                "Allow AI to emit alert severity",
+                                            )),
+                                    )
+                                    .child(ui::hint_text(
+                                        t_en(
+                                            lang,
+                                            "开启后 AI 可按严重度输出告警，直接配合「仅异常告警」模式与冷却去重。",
+                                            "Lets AI emit structured alert severity for only-alerts delivery and cooldowns.",
+                                        ),
+                                        &pal,
+                                    )),
+                            )
+                            .child(
+                                ui::switch_control("edit-agent-alert-enabled", alert_on, &pal)
+                                    .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                        if let Some(d) = this.edit_draft.as_mut() {
+                                            if d.bot_id == bot_id_alert {
+                                                if let Some(c) = d.config.as_mut() {
+                                                    c.alert_enabled = !alert_on;
+                                                }
+                                            }
+                                        }
+                                        cx.notify();
+                                    })),
+                            ),
                     )
                     .child(
                         div()
@@ -1507,10 +1279,7 @@ impl AppState {
 
             // execution fields
             let has_exec_source = spec.sources.iter().any(|s| {
-                s.adapter == "agent"
-                    || (s.adapter == "cli"
-                        && s.params.get("script_command").and_then(|v| v.as_str()).is_some())
-                    || s.adapter == "legacy"
+                s.adapter == "agent" || s.adapter == "cli"
             });
             if has_exec_source {
                 let exec_ui = execution_fields_ui(
@@ -1532,12 +1301,16 @@ impl AppState {
 
             // avatar picker
             let mut avatar_grid = div().flex().flex_wrap().gap(px(8.));
-            for species in crate::animal_sprites::ANIMAL_SPECIES {
-                let sid = species.id.to_string();
+            for crew in crate::avatars::CREW_AVATARS {
+                let sid = crew.id.to_string();
                 let active = selected_avatar == sid;
-                let label = species.label.to_string();
+                let label = if lang == UiLanguage::En {
+                    crew.label_en
+                } else {
+                    crew.label
+                };
                 let bot_id_av = bot_id.clone();
-                avatar_grid = avatar_grid.child(
+                avatar_grid = avatar_grid.child(ui::with_tooltip(
                     div()
                         .id(SharedString::from(format!("avatar-{}", sid)))
                         .w(px(58.))
@@ -1559,17 +1332,17 @@ impl AppState {
                         .justify_center()
                         .cursor_pointer()
                         .hover(move |s| s.bg(pal.hover_bg))
-                        .child(ui::avatar(Some(species.id), 36.))
+                        .child(ui::avatar(Some(crew.id), 36.))
                         .on_click(cx.listener(move |this, _ev, _window, cx| {
                             if let Some(d) = this.edit_draft.as_mut() {
                                 if d.bot_id == bot_id_av {
                                     d.avatar = sid.clone();
                                 }
                             }
-                            let _ = &label;
                             cx.notify();
                         })),
-                );
+                    label,
+                ));
             }
             body = body.child(
                 div()
@@ -1591,7 +1364,7 @@ impl AppState {
             );
 
             // judge predicates
-            if !legacy && !has_agent_source {
+            if !has_agent_source {
                 body = body.child(self.render_predicates_section(&bot_id, &spec, &pal, window, cx));
             }
 

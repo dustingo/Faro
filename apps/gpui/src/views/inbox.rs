@@ -77,16 +77,27 @@ pub struct InboxDerived {
     rev: u64,
     lang: UiLanguage,
     filter: usize,
+    bot_filter: Option<String>,
     pub filtered: Rc<Vec<RunEntry>>,
     pub rows: Rc<Vec<RunListRow>>,
     pub item_sizes: Rc<Vec<gpui::Size<gpui::Pixels>>>,
     pub names: Rc<HashMap<String, String>>,
+    pub unread_in_scope: usize,
 }
 
 pub fn inbox_derived(app: &mut AppState) -> Rc<InboxDerived> {
     let filter = app.inbox_filter.min(3);
+    let bot_filter = app
+        .inbox_bot_filter
+        .as_ref()
+        .filter(|id| app.bots.iter().any(|b| b.id == **id))
+        .cloned();
     if let Some(cached) = &app.inbox_cache {
-        if cached.rev == app.data_rev && cached.lang == app.language && cached.filter == filter {
+        if cached.rev == app.data_rev
+            && cached.lang == app.language
+            && cached.filter == filter
+            && cached.bot_filter == bot_filter
+        {
             return cached.clone();
         }
     }
@@ -98,9 +109,15 @@ pub fn inbox_derived(app: &mut AppState) -> Rc<InboxDerived> {
                 .or_else(|| app.latest_runs.get(&item.bot_id).map(|r| r.id))
         })
         .collect();
+    let unread_in_scope = app
+        .entries
+        .iter()
+        .filter(|r| !r.read && bot_filter.as_deref().is_none_or(|b| b == r.bot_id))
+        .count();
     let filtered: Vec<RunEntry> = app
         .entries
         .iter()
+        .filter(|r| bot_filter.as_deref().is_none_or(|b| b == r.bot_id))
         .filter(|r| match filter {
             0 => true,
             1 => !r.read,
@@ -129,10 +146,12 @@ pub fn inbox_derived(app: &mut AppState) -> Rc<InboxDerived> {
         rev: app.data_rev,
         lang: app.language,
         filter,
+        bot_filter,
         filtered,
         rows,
         item_sizes,
         names,
+        unread_in_scope,
     });
     app.inbox_cache = Some(derived.clone());
     derived
@@ -209,6 +228,67 @@ pub fn render_inbox(
         );
     }
 
+    let unread_in_scope = derived.unread_in_scope;
+    let bot_filter_now = derived.bot_filter.clone();
+    let bot_filter_label = bot_filter_now
+        .as_deref()
+        .and_then(|id| derived.names.get(id).cloned())
+        .unwrap_or_else(|| t_en(lang, "全部 Bot", "All Bots").to_string());
+    let bots_for_filter: Vec<(String, String)> = app
+        .bots
+        .iter()
+        .map(|b| (b.id.clone(), b.name.clone()))
+        .collect();
+    let bot_select = app.select_control(
+        "inbox-bot-filter",
+        bot_filter_label,
+        move || {
+            let mut opts = vec![crate::state::DropdownOption {
+                value: String::new(),
+                label: t_en(lang, "全部 Bot", "All Bots").to_string(),
+                on_select: Rc::new(|this: &mut AppState, cx| {
+                    this.inbox_bot_filter = None;
+                    this.inbox_selected_index = None;
+                    this.inbox_scroll
+                        .scroll_to_item(0, gpui::ScrollStrategy::Top);
+                    cx.notify();
+                }),
+            }];
+            for (bid, bname) in &bots_for_filter {
+                let id_c = bid.clone();
+                opts.push(crate::state::DropdownOption {
+                    value: bid.clone(),
+                    label: bname.clone(),
+                    on_select: Rc::new(move |this: &mut AppState, cx| {
+                        this.inbox_bot_filter = Some(id_c.clone());
+                        this.inbox_selected_index = None;
+                        this.inbox_scroll
+                            .scroll_to_item(0, gpui::ScrollStrategy::Top);
+                        cx.notify();
+                    }),
+                });
+            }
+            opts
+        },
+        cx,
+    );
+
+    let mark_all_scope = bot_filter_now.clone();
+    let mark_all_btn = ui::button(
+        "inbox-mark-all-read",
+        t_en(lang, "全部已读", "Mark all read"),
+        &pal,
+        ui::BtnKind::Ghost,
+        unread_in_scope == 0,
+    )
+    .h(px(30.))
+    .px(px(10.))
+    .on_click(cx.listener(move |this, _ev, _window, cx| {
+        if unread_in_scope > 0 {
+            this.mark_all_runs_read(mark_all_scope.clone(), cx);
+        }
+    }));
+
     let tools = div()
         .flex()
         .items_center()
@@ -221,6 +301,7 @@ pub fn render_inbox(
                 .items_center()
                 .gap(px(10.))
                 .child(segmented)
+                .child(div().w(px(164.)).child(bot_select))
                 .child(
                     div()
                         .text_size(px(12.5))
@@ -229,19 +310,26 @@ pub fn render_inbox(
                 ),
         )
         .child(
-            ui::button(
-                "inbox-refresh",
-                t_en(lang, "刷新", "Refresh"),
-                &pal,
-                ui::BtnKind::Ghost,
-                false,
-            )
-            .h(px(30.))
-            .px(px(10.))
-            .on_click(cx.listener(|this, _ev, _window, _cx| {
-                this.bridge.bootstrap();
-                this.bridge.refresh_entries();
-            })),
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .child(mark_all_btn)
+                .child(
+                    ui::button(
+                        "inbox-refresh",
+                        t_en(lang, "刷新", "Refresh"),
+                        &pal,
+                        ui::BtnKind::Ghost,
+                        false,
+                    )
+                    .h(px(30.))
+                    .px(px(10.))
+                    .on_click(cx.listener(|this, _ev, _window, _cx| {
+                        this.bridge.bootstrap();
+                        this.bridge.refresh_entries();
+                    })),
+                ),
         );
 
     let rows = render_run_rows_cached(

@@ -25,25 +25,29 @@ fn cli_failure_messages_are_actionable_and_clean() {
 #[cfg(unix)]
 #[tokio::test]
 async fn pipes_are_bounded_and_redacted_and_keep_late_metrics() {
-    use faro_core::{tools::invoke_tool, ToolRecord};
+    use faro_core::tools::{invoke_command, CommandSpec};
     let dir = tempfile::tempdir().unwrap();
-    let tool = ToolRecord {
+    let make_spec = |script: &str| CommandSpec {
         id: "check".into(),
         name: "Probe".into(),
         command: "/bin/sh".into(),
-        enabled: true,
-        allow_exec: true,
+        args: vec!["-c".into(), script.into()],
         env: vec![("API_TOKEN".into(), "hidden-text-value".into())],
         ..Default::default()
     };
-    let run = |script: &str| vec!["-c".into(), script.into()];
-    let inv=invoke_tool(&tool,&run("echo $API_TOKEN; echo $API_TOKEN >&2; /usr/bin/head -c 3200000 /dev/zero; printf '\\nFARO_METRIC count=8\\n'"),dir.path(),Some(8),false,128).await;
+    let inv = invoke_command(
+        &make_spec("echo $API_TOKEN; echo $API_TOKEN >&2; /usr/bin/head -c 3200000 /dev/zero; printf '\\nFARO_METRIC count=8\\n'"),
+        dir.path(),
+        Some(8),
+        false,
+        128,
+    )
+    .await;
     assert!(inv.ok() && inv.truncated);
     assert!(!inv.stdout.contains("hidden-text-value") && !inv.stderr.contains("hidden-text-value"));
     assert_eq!(inv.custom_metrics, vec![("count".to_string(), 8.0)]);
-    let timed = invoke_tool(
-        &tool,
-        &run("echo checkpoint; echo slow >&2; sleep 6"),
+    let timed = invoke_command(
+        &make_spec("echo checkpoint; echo slow >&2; sleep 6"),
         dir.path(),
         Some(1),
         false,

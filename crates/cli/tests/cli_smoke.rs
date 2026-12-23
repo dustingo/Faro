@@ -145,6 +145,83 @@ fn cli_end_to_end_bot_schedule_and_error_exit_codes() {
     assert!(cfg.status.success());
     let _: serde_json::Value = serde_json::from_slice(&cfg.stdout).expect("valid config JSON");
 
+    // Inspect runs via `faro runs list` and `faro runs show`
+    let runs_list = faro_bin()
+        .args([
+            "--data-dir",
+            &data_dir,
+            "runs",
+            "list",
+            "--bot",
+            "hello",
+            "--json",
+        ])
+        .output()
+        .expect("runs list");
+    assert!(runs_list.status.success());
+    let runs_arr: serde_json::Value =
+        serde_json::from_slice(&runs_list.stdout).expect("valid runs list JSON");
+    let run_id = runs_arr[0]["id"].as_i64().expect("run id");
+
+    let run_show = faro_bin()
+        .args([
+            "--data-dir",
+            &data_dir,
+            "runs",
+            "show",
+            &run_id.to_string(),
+            "--json",
+        ])
+        .output()
+        .expect("runs show");
+    assert!(run_show.status.success());
+    let shown: serde_json::Value =
+        serde_json::from_slice(&run_show.stdout).expect("valid run show JSON");
+    assert_eq!(shown["id"], run_id);
+
+    // Export and import bots cleanly into a second isolated data dir
+    let export_file = dir.0.join("exported.json");
+    let export_out = faro_bin()
+        .args([
+            "--data-dir",
+            &data_dir,
+            "bots",
+            "export",
+            "hello",
+            "--with-schedules",
+            "-o",
+            export_file.to_str().unwrap(),
+        ])
+        .output()
+        .expect("bots export");
+    assert!(
+        export_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&export_out.stderr)
+    );
+    let dir2 = TempDir::new("e2e_import");
+    let data_dir2 = dir2.0.to_string_lossy().to_string();
+    let import_out = faro_bin()
+        .args([
+            "--data-dir",
+            &data_dir2,
+            "bots",
+            "import",
+            export_file.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("bots import");
+    assert!(
+        import_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&import_out.stderr)
+    );
+    let import_json: serde_json::Value =
+        serde_json::from_slice(&import_out.stdout).expect("valid import JSON");
+    assert_eq!(import_json["imported_bot_ids"][0], "hello");
+    assert_eq!(import_json["imported_schedule_ids"][0], "morning");
+
     // Deleting a non-existent bot fails with non-zero exit code
     let missing = faro_bin()
         .args(["--data-dir", &data_dir, "bots", "delete", "does_not_exist"])

@@ -1,28 +1,10 @@
-pub mod agent_task;
-
-use crate::config::{AppSettings, ModelConnection, RuntimePaths};
+use crate::config::{AppSettings, RuntimePaths};
 use crate::db::Database;
 use crate::http::HttpClient;
 use crate::models::{BotRecord, BotRunRecord};
 use crate::pipeline::{emit_progress, ensure_initialized, BotRunOptions};
 use anyhow::Result;
 use sha2::{Digest, Sha256};
-
-/// Bot 实际要用的那条模型连接。
-pub fn resolve_model_connection<'a>(
-    global: &'a AppSettings,
-    bot: &BotRecord,
-) -> Option<&'a ModelConnection> {
-    let mut wanted = bot.config.model_connection_id.trim();
-    if wanted.is_empty() {
-        wanted = global.default_connection_id.trim();
-    }
-    global
-        .model_connections
-        .iter()
-        .find(|c| !wanted.is_empty() && c.id == wanted)
-        .or_else(|| global.model_connections.first())
-}
 
 /// 这个 Bot 实际要用的 Agent 运行时。
 pub fn resolve_agent_runtime<'a>(
@@ -42,44 +24,12 @@ pub fn resolve_agent_runtime<'a>(
 
 pub fn effective_settings_for_bot(global: &AppSettings, bot: &BotRecord) -> AppSettings {
     let mut s = global.clone();
-    let connection = resolve_model_connection(global, bot);
-    let mut llm_on = false;
-    if let Some(conn) = connection {
-        if !conn.base_url.trim().is_empty() {
-            s.llm_base_url = conn.base_url.trim().trim_end_matches('/').to_string();
-        }
-        if !conn.api_key.trim().is_empty() {
-            s.llm_api_key = conn.api_key.trim().to_string();
-        }
-        if !conn.model.trim().is_empty() {
-            s.llm_model = conn.model.trim().to_string();
-        }
-        s.model_provider = conn.provider.trim().to_string();
-        llm_on = true;
-    } else {
-        if !bot.config.llm_base_url.trim().is_empty() {
-            s.llm_base_url = bot.config.llm_base_url.clone();
-        }
-        if !bot.config.llm_api_key.trim().is_empty() {
-            s.llm_api_key = bot.config.llm_api_key.clone();
-        }
-        if !bot.config.llm_model.trim().is_empty() {
-            s.llm_model = bot.config.llm_model.clone();
-        }
-    }
-
-    s.llm_enabled = llm_on || bot.config.llm_enabled || global.llm_enabled;
-    s.llm_timeout_seconds = bot.config.llm_timeout_seconds.max(5);
     s.notify_enabled = bot.config.notify_enabled;
     s.notify_channels = if bot.config.notify_channels.is_empty() {
         vec!["file".to_string()]
     } else {
         bot.config.notify_channels.clone()
     };
-    s.webhook_feishu = bot.config.webhook_feishu.clone();
-    s.webhook_dingtalk = bot.config.webhook_dingtalk.clone();
-    s.webhook_wecom = bot.config.webhook_wecom.clone();
-    s.webhook_generic = bot.config.webhook_generic.clone();
     s.agent_runtime = bot.config.agent_runtime.clone().or_else(|| {
         let uses_agent = bot.bot_type == "agent_task"
             || bot

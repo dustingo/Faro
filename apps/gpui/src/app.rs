@@ -142,6 +142,10 @@ impl AppState {
             cx.notify();
             return;
         }
+        if self.import_modal.is_some() {
+            self.close_import_bots_modal(cx);
+            return;
+        }
         if self.create_draft.is_some() {
             self.close_create_bot(cx);
             return;
@@ -247,6 +251,7 @@ impl AppState {
         if !matches!(self.launch_phase, LaunchPhase::Done)
             || self.palette.is_some()
             || self.create_draft.is_some()
+            || self.import_modal.is_some()
             || self.schedule_modal.is_some()
             || self.confirm_dialog.is_some()
             || self.compare.is_some()
@@ -742,6 +747,7 @@ impl Render for AppState {
         // Overlays (rendered after main layout so they stack on top)
         let settings_overlay = self.render_settings_overlay(window, cx);
         let create_overlay = self.render_create_bot_modal(window, cx);
+        let import_overlay = self.render_import_bots_modal(window, cx);
         let schedule_overlay = views::schedules::render_schedule_modal(self, window, cx);
         let confirm_overlay = self.render_confirm_dialog(window, cx);
         let compare_overlay = self.render_compare_overlay(window, cx);
@@ -1024,6 +1030,9 @@ impl Render for AppState {
             outlet = outlet.child(el);
         }
         if let Some(el) = history_overlay {
+            outlet = outlet.child(el);
+        }
+        if let Some(el) = import_overlay {
             outlet = outlet.child(el);
         }
         if let Some(el) = context_overlay {

@@ -379,13 +379,24 @@ pub fn render_rail(
                 })),
         )
         .child(
-            ui::with_tooltip(
-                ui::icon_button("rail-new-bot", "plus", 19., &pal, Some(pal.ink_secondary))
-                    .on_click(cx.listener(|this, _ev, _window, cx| {
-                        this.open_create_bot_modal_request(cx);
-                    })),
-                t_en(lang, "新建 Bot (⌘N)", "New Bot (⌘N)"),
-            ),
+            div()
+                .flex()
+                .items_center()
+                .gap(px(2.))
+                .child(ui::with_tooltip(
+                    ui::icon_button("rail-import-bot", "import", 15., &pal, Some(pal.ink_secondary))
+                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                            this.open_import_bots_modal(cx);
+                        })),
+                    t_en(lang, "导入 Bot 配置", "Import Bot config"),
+                ))
+                .child(ui::with_tooltip(
+                    ui::icon_button("rail-new-bot", "plus", 19., &pal, Some(pal.ink_secondary))
+                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                            this.open_create_bot_modal_request(cx);
+                        })),
+                    t_en(lang, "新建 Bot (⌘N)", "New Bot (⌘N)"),
+                )),
         );
 
     let bots_scroll = div()

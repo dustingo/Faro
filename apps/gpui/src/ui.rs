@@ -1,13 +1,11 @@
-use std::collections::HashMap;
-use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
     canvas, div, img, point, px, relative, Animation, AnimationExt, AnyElement, App, Context,
     CursorStyle, Div, ElementId, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, PathBuilder, RenderImage, Rgba, SharedString, Stateful,
-    StatefulInteractiveElement, Styled, Window,
+    ParentElement, PathBuilder, Rgba, SharedString, Stateful, StatefulInteractiveElement, Styled,
+    Window,
 };
 use gpui_component::input::{Input, Textarea};
 use gpui_component::scroll::ScrollableElement;
@@ -207,38 +205,6 @@ pub fn divider(p: &Palette) -> Div {
     div().h(px(1.)).w_full().bg(p.hairline)
 }
 
-static AVATAR_IMAGES: LazyLock<HashMap<&'static str, Arc<RenderImage>>> = LazyLock::new(|| {
-    const SCALE: usize = 8;
-    let mut map = HashMap::new();
-    for species in crate::animal_sprites::ANIMAL_SPECIES {
-        let (w, h, rgba) = crate::animal_sprites::render_animal_avatar_rgba(Some(species.id));
-        let wu = w as usize;
-        let hu = h as usize;
-        let sw = wu * SCALE;
-        let sh = hu * SCALE;
-        let mut upscaled = vec![0u8; sw * sh * 4];
-        for y in 0..hu {
-            for x in 0..wu {
-                let src = (y * wu + x) * 4;
-                let pixel = &rgba[src..src + 4];
-                for dy in 0..SCALE {
-                    let row_start = (y * SCALE + dy) * sw;
-                    for dx in 0..SCALE {
-                        let dst = (row_start + x * SCALE + dx) * 4;
-                        upscaled[dst..dst + 4].copy_from_slice(pixel);
-                    }
-                }
-            }
-        }
-        if let Some(image) =
-            crate::assets::rgba_into_render_image(sw as u32, sh as u32, upscaled)
-        {
-            map.insert(species.id, image);
-        }
-    }
-    map
-});
-
 /// Animated circular spinner using GPUI's PathBuilder and AnimationExt.
 pub fn spinner(id: impl Into<ElementId>, size_px: f32, track: Rgba, arc: Rgba) -> AnyElement {
     let elem_id = id.into();
@@ -317,18 +283,18 @@ pub fn spinner(id: impl Into<ElementId>, size_px: f32, track: Rgba, arc: Rgba) -
         .into_any_element()
 }
 
-/// Crisp pixel-art animal avatar rendered as a GPU-rounded RenderImage.
+/// Minimalist editorial crew portrait rendered as a GPU-rounded RenderImage.
 pub fn avatar(avatar_id: Option<&str>, size_px: f32) -> AnyElement {
-    let species = crate::animal_sprites::resolve_animal_species(avatar_id);
+    let crew = crate::avatars::resolve_crew_avatar(avatar_id);
     let radius = size_px * 0.28;
-    if let Some(image) = AVATAR_IMAGES.get(species.id).cloned() {
+    if let Some(image) = crate::avatars::avatar_render_image(crew.id) {
         img(image)
             .size(px(size_px))
             .rounded(px(radius))
             .flex_shrink_0()
             .into_any_element()
     } else {
-        let bg = crate::theme::parse_color4(species.palette.bg);
+        let bg = crate::theme::rgba_from_hex(crew.bg_hex, crate::theme::clear());
         div()
             .size(px(size_px))
             .rounded(px(radius))

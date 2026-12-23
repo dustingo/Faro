@@ -588,6 +588,21 @@ impl AppState {
             .mark_run(bot_id.to_string(), run_id, None, Some(starred));
     }
 
+    pub fn mark_all_runs_read(&mut self, bot_id: Option<String>, cx: &mut Context<Self>) {
+        let mut changed = 0usize;
+        for e in &mut self.entries {
+            if !e.read && bot_id.as_deref().is_none_or(|b| b == e.bot_id) {
+                e.read = true;
+                changed += 1;
+            }
+        }
+        if changed > 0 {
+            self.touch_data();
+            cx.notify();
+        }
+        self.bridge.mark_all_runs_read(bot_id);
+    }
+
     pub fn toggle_run_read(&mut self, bot_id: &str, run_id: i64, current_read: bool) {
         self.bridge.mark_run(
             bot_id.to_string(),
@@ -919,6 +934,25 @@ impl AppState {
             "clock",
             ContextAction::ManageSchedules,
         ));
+        let in_chain = crate::views::chain_stage::collect_chain_graph(&self.bots, bot).is_some();
+        items.push(ContextMenuItem::action(
+            t_en(self.language, "导出配置（复制 JSON）", "Export config (copy JSON)"),
+            "copy",
+            ContextAction::ExportBot {
+                bot_id: bot.id.clone(),
+                with_chain: false,
+            },
+        ));
+        if in_chain {
+            items.push(ContextMenuItem::action(
+                t_en(self.language, "导出整条联动链", "Export entire chain"),
+                "copy",
+                ContextAction::ExportBot {
+                    bot_id: bot.id.clone(),
+                    with_chain: true,
+                },
+            ));
+        }
         if let Some(run) = run.clone() {
             items.push(ContextMenuItem::divider());
             let run_count = self.entries.iter().filter(|e| e.bot_id == bot.id).count();
@@ -1004,6 +1038,9 @@ impl AppState {
                 }
             }
             ContextAction::OpenBotSchedule(id) => self.open_bot_schedule(&id, cx),
+            ContextAction::ExportBot { bot_id, with_chain } => {
+                self.bridge.export_bots_json(vec![bot_id], with_chain, true);
+            }
             ContextAction::ToggleBotEnabled { bot_id, enabled } => {
                 if let Some(bot) = self.bots.iter().find(|b| b.id == bot_id).cloned() {
                     self.toggle_bot_enabled(&bot, enabled, cx);

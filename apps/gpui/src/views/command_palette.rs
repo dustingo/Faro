@@ -17,6 +17,7 @@ enum PaletteChoice {
     Inbox,
     Overview,
     NewBot,
+    ImportBots,
     Automations,
     Settings,
     ShowBot(String),
@@ -40,6 +41,11 @@ fn base_choices(app: &AppState, query: &str) -> Vec<(String, PaletteChoice, Stri
             "⌘4".into(),
         ),
         (t(lang, "新建 Bot"), PaletteChoice::NewBot, "⌘N".into()),
+        (
+            t_en(lang, "导入 Bot 配置", "Import Bot config"),
+            PaletteChoice::ImportBots,
+            String::new(),
+        ),
     ];
     out.extend([
         (
@@ -178,6 +184,7 @@ impl AppState {
             PaletteChoice::Inbox => self.navigate(CenterMode::Inbox, cx),
             PaletteChoice::Overview => self.navigate(CenterMode::Overview, cx),
             PaletteChoice::NewBot => self.open_create_bot_modal_request(cx),
+            PaletteChoice::ImportBots => self.open_import_bots_modal(cx),
             PaletteChoice::Automations => self.navigate(CenterMode::Automations, cx),
             PaletteChoice::Settings => self.navigate(CenterMode::Settings, cx),
             PaletteChoice::ShowBot(id) => self.show_bot(&id, None, cx),

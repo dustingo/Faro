@@ -25,7 +25,6 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub struct AdapterCtx<'a> {
     pub execution: &'a crate::execution::Execution,
     pub bot_id: &'a str,
-    pub tool_ids: &'a [String],
     pub run_dir: &'a std::path::Path,
     pub settings: &'a AppSettings,
     pub http: &'a HttpClient,
@@ -55,9 +54,9 @@ pub trait Adapter: Send + Sync {
 // ---------------------------------------------------------------------------
 
 pub mod agent;
-pub mod bot_findings;
 pub mod cli;
 pub mod http_probe;
+#[cfg(any(test, feature = "test-adapter"))]
 pub mod test_source;
 
 /// Resolve an adapter by registry key.
@@ -66,9 +65,8 @@ pub fn resolve(id: &str) -> Option<Box<dyn Adapter>> {
         "http-probe" => Some(Box::new(http_probe::HttpProbeAdapter)),
         "cli" => Some(Box::new(cli::CliAdapter)),
         "agent" => Some(Box::new(agent::AgentAdapter)),
+        #[cfg(any(test, feature = "test-adapter"))]
         "test" => Some(Box::new(test_source::TestAdapter)),
-        "bot-findings" => Some(Box::new(bot_findings::BotFindingsAdapter)),
-        // `legacy` is handled before we ever get here — see runtime.
         _ => None,
     }
 }
@@ -77,9 +75,7 @@ pub fn resolve(id: &str) -> Option<Box<dyn Adapter>> {
 pub fn catalog() -> Vec<(&'static str, &'static str)> {
     vec![
         ("http-probe", "探测 HTTP 端点的状态码与延迟"),
-        ("cli", "执行已注册的 CLI 工具"),
-        ("agent", "交由 Agent 运行时调研"),
-        ("test", "内置自检数据源，用于验证规则"),
-        ("bot-findings", "读取另一个 Bot 的近期结论（黑板通信）"),
+        ("cli", "执行本机脚本或命令"),
+        ("agent", "交由本机 AI CLI 执行"),
     ]
 }

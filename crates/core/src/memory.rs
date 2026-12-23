@@ -1,17 +1,19 @@
-//! Agent cross-run memory & incremental diff support.
+//! Agent cross-run memory, structured alert verdicts, and upstream chain context.
 //!
 //! Supports two distinct context layouts:
 //! - **Standalone Agent Bot**: injects its own rolling baseline memory so it reports
 //!   what changed since the previous run and emits `changed` / `unchanged`.
-//! - **Chained Downstream Agent Bot**: injects two orthogonal axes separately:
-//!   1. Trigger Delta (the incremental payload from the triggering upstream run),
-//!   2. Downstream Incident Memory (what this Agent already investigated/reported before).
+//! - **Chained Downstream Bot**: carries redacted upstream metadata, findings,
+//!   custom metrics, and text/stdout/stderr for both AI Bots (prompt injection)
+//!   and Script Bots (`FARO_UPSTREAM_*` env vars & temp context files).
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
-use crate::models::BotMemoryRecord;
+use crate::models::{BotMemoryRecord, Severity};
 
 pub const MAX_MEMORY_CHARS: usize = 4000;
 const FALLBACK_MEMORY_CHARS: usize = 1200;
@@ -28,6 +30,16 @@ pub struct ChainTriggerContext {
     pub upstream_summary: String,
     pub delta_markdown: String,
     pub item_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub upstream_findings: Vec<Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub upstream_metrics: BTreeMap<String, f64>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub upstream_stdout: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub upstream_stderr: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub upstream_text: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,6 +47,11 @@ pub struct ParsedAgentMemory {
     pub clean_markdown: String,
     pub delta: String,
     pub next_memory: String,
+    /// Optional explicit alert severity emitted via `<!-- faro:alert=... -->`.
+    /// `None` means no alert marker was emitted or `none` was explicitly chosen.
+    pub alert_severity: Option<Severity>,
+    /// Optional explicit alert title emitted via `<!-- faro:alert_title=... -->`.
+    pub alert_title: Option<String>,
 }
 
 pub fn truncate_chars(text: &str, max_chars: usize) -> String {
@@ -46,13 +63,24 @@ pub fn truncate_chars(text: &str, max_chars: usize) -> String {
     format!("{prefix}…")
 }
 
-/// Build the full instruction handed to an Agent Bot, injecting cross-run memory
-/// and/or upstream chain trigger delta when applicable.
+/// Build the full instruction handed to an Agent Bot, injecting cross-run memory,
+/// upstream chain trigger delta, and optional structured alert verdict instructions.
 pub fn build_agent_memory_instruction(
     base_instruction: &str,
     memory: Option<&BotMemoryRecord>,
     chain_ctx: Option<&ChainTriggerContext>,
     memory_enabled: bool,
+) -> String {
+    build_agent_instruction(base_instruction, memory, chain_ctx, memory_enabled, false)
+}
+
+/// Full instruction builder supporting both memory markers and optional AI alert markers.
+pub fn build_agent_instruction(
+    base_instruction: &str,
+    memory: Option<&BotMemoryRecord>,
+    chain_ctx: Option<&ChainTriggerContext>,
+    memory_enabled: bool,
+    alert_enabled: bool,
 ) -> String {
     let mem_block = memory
         .filter(|_| memory_enabled)
@@ -108,38 +136,72 @@ pub fn build_agent_memory_instruction(
         sections.push(base_instruction.trim().to_string());
     }
 
-    if memory_enabled {
-        sections.push(
+    if memory_enabled || alert_enabled {
+        let mut footer_lines: Vec<&str> = Vec::new();
+        let mut notes: Vec<&str> = Vec::new();
+        if alert_enabled {
+            footer_lines.push("<!-- faro:alert=none -->");
+            footer_lines.push("<!-- faro:alert_title=可选：一句话告警标题 -->");
+            notes.push(
+                "- 告警判定：`<!-- faro:alert=none|info|low|medium|high|critical -->`。若一切正常或已确认属预期/计划内情况无需打扰，填 `none`；若需要触发告警推送，按严重度填 `info` / `low` / `medium` / `high` / `critical`，并可在下一行补充 `<!-- faro:alert_title=... -->`。",
+            );
+        }
+        if memory_enabled {
+            footer_lines.push("<!-- faro:delta=changed -->");
+            footer_lines.push("<!-- faro:memory -->");
+            footer_lines.push(
+                "(不超过 600 字的滚动记忆摘要：当前已知事实、已汇报条目与待跟踪状态，供下次运行增量对比)",
+            );
+            footer_lines.push("<!-- /faro:memory -->");
+            notes.push(
+                "- 变化标记：若本次相比上次记忆没有任何新增发现或需关注的变动，把 `faro:delta` 改为 `<!-- faro:delta=unchanged -->`。",
+            );
+        }
+        sections.push(format!(
             "---\n\
-             请在完整 Markdown 回答的**最末尾**追加以下机器可读标记（用户界面会自动隐藏这些注释）：\n\
+             请在完整 Markdown 回答的**最末尾**追加以下机器可读标记（用户界面和通知正文会自动隐藏这些注释）：\n\
              ```markdown\n\
-             <!-- faro:delta=changed -->\n\
-             <!-- faro:memory -->\n\
-             (不超过 600 字的滚动记忆摘要：当前已知事实、已汇报条目与待跟踪状态，供下次运行增量对比)\n\
-             <!-- /faro:memory -->\n\
+             {}\n\
              ```\n\
-             若本次相比上次记忆没有任何新增发现或需关注的变动，请把第一行改为 `<!-- faro:delta=unchanged -->`。"
-                .to_string(),
-        );
+             {}",
+            footer_lines.join("\n"),
+            notes.join("\n")
+        ));
     }
 
     sections.join("\n\n")
 }
 
-/// Parse optional `<!-- faro:delta=... -->` and `<!-- faro:memory -->...<!-- /faro:memory -->`
-/// markers from raw Agent Markdown output. Missing or malformed markers safely fall back to
-/// `"changed"` + truncated Markdown so alerts are never silently dropped.
+/// Parse optional `<!-- faro:delta=... -->`, `<!-- faro:alert=... -->`,
+/// `<!-- faro:alert_title=... -->`, and `<!-- faro:memory -->...<!-- /faro:memory -->`
+/// markers from raw Agent Markdown output.
+///
+/// Missing or malformed `delta` markers safely fall back to `"changed"` so alerts
+/// are never silently dropped.
 pub fn parse_agent_memory_output(raw: &str) -> ParsedAgentMemory {
     let mut delta = "changed".to_string();
+    let mut alert_severity: Option<Severity> = None;
+    let mut alert_title: Option<String> = None;
     let mut cleaned = String::with_capacity(raw.len());
     let mut memory_buf = String::new();
     let mut in_memory_block = false;
     let mut found_memory_block = false;
 
     for line in raw.lines() {
-        let lower = line.trim().to_ascii_lowercase();
+        let trimmed = line.trim();
+        let lower = trimmed.to_ascii_lowercase();
         if let Some(d) = extract_delta_marker(&lower) {
             delta = d.to_string();
+            continue;
+        }
+        if let Some(sev_opt) = extract_alert_marker(&lower) {
+            alert_severity = sev_opt;
+            continue;
+        }
+        if let Some(title) = extract_alert_title_marker(trimmed) {
+            if !title.is_empty() {
+                alert_title = Some(title);
+            }
             continue;
         }
         if lower.contains("<!-- faro:memory -->") || lower.contains("<!--faro:memory-->") {
@@ -173,6 +235,8 @@ pub fn parse_agent_memory_output(raw: &str) -> ParsedAgentMemory {
         clean_markdown,
         delta,
         next_memory,
+        alert_severity,
+        alert_title,
     }
 }
 
@@ -187,6 +251,48 @@ fn extract_delta_marker(lower_trimmed_line: &str) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+/// Returns `Some(Some(sev))` for explicit alert severity, `Some(None)` for explicit
+/// `none`/`ok`/`normal`, or `None` if this line is not a `faro:alert` marker.
+fn extract_alert_marker(lower_trimmed_line: &str) -> Option<Option<Severity>> {
+    if !lower_trimmed_line.starts_with("<!--") || !lower_trimmed_line.ends_with("-->") {
+        return None;
+    }
+    let inner = lower_trimmed_line
+        .trim_start_matches("<!--")
+        .trim_end_matches("-->")
+        .trim();
+    let val = inner
+        .strip_prefix("faro:alert=")
+        .or_else(|| inner.strip_prefix("faro:severity="))?
+        .trim();
+    match val {
+        "none" | "ok" | "normal" | "false" | "off" | "0" => Some(None),
+        "critical" | "crit" | "严重" => Some(Some(Severity::Critical)),
+        "high" | "高" | "高危" => Some(Some(Severity::High)),
+        "medium" | "moderate" | "warn" | "warning" | "中" | "中危" => Some(Some(Severity::Medium)),
+        "low" | "低" | "低危" => Some(Some(Severity::Low)),
+        "info" | "提示" => Some(Some(Severity::Info)),
+        _ => None,
+    }
+}
+
+fn extract_alert_title_marker(trimmed_line: &str) -> Option<String> {
+    if !trimmed_line.starts_with("<!--") || !trimmed_line.ends_with("-->") {
+        return None;
+    }
+    let inner = trimmed_line
+        .trim_start_matches("<!--")
+        .trim_end_matches("-->")
+        .trim();
+    let lower = inner.to_ascii_lowercase();
+    if !lower.starts_with("faro:alert_title=") {
+        return None;
+    }
+    let prefix_len = "faro:alert_title=".len();
+    let title = inner[prefix_len..].trim();
+    Some(truncate_chars(title, 160))
 }
 
 /// If the Agent wrapped the footer markers inside a trailing ```markdown ... ``` block,
@@ -226,6 +332,25 @@ mod tests {
         assert_eq!(parsed.delta, "unchanged");
         assert_eq!(parsed.clean_markdown, "# 日报\n\n- 今日无新增漏洞。");
         assert_eq!(parsed.next_memory, "已确认 CVE-2026-0001 已汇报。");
+        assert_eq!(parsed.alert_severity, None);
+    }
+
+    #[test]
+    fn parses_alert_severity_and_title_markers_cleanly() {
+        let raw = "当前无维护公告，疑似非计划 CCU 下跌。\n\n```markdown\n<!-- faro:alert=high -->\n<!-- faro:alert_title=非计划 CCU 下跌（无维护公告） -->\n<!-- faro:delta=changed -->\n```\n";
+        let parsed = parse_agent_memory_output(raw);
+        assert_eq!(parsed.alert_severity, Some(Severity::High));
+        assert_eq!(
+            parsed.alert_title.as_deref(),
+            Some("非计划 CCU 下跌（无维护公告）")
+        );
+        assert_eq!(parsed.delta, "changed");
+        assert_eq!(parsed.clean_markdown, "当前无维护公告，疑似非计划 CCU 下跌。");
+
+        let quiet = "查到 10:00-12:00 计划内维护公告。\n\n<!-- faro:alert=none -->\n";
+        let parsed_quiet = parse_agent_memory_output(quiet);
+        assert_eq!(parsed_quiet.alert_severity, None);
+        assert_eq!(parsed_quiet.clean_markdown, "查到 10:00-12:00 计划内维护公告。");
     }
 
     #[test]
@@ -252,6 +377,10 @@ mod tests {
         assert!(standalone.contains("上次运行记忆（更新于 2026-12-10T09:00:00+08:00）"));
         assert!(standalone.contains("faro:delta"));
 
+        let with_alert = build_agent_instruction("校验公告", None, None, false, true);
+        assert!(with_alert.contains("faro:alert=none"));
+        assert!(!with_alert.contains("faro:delta"));
+
         let ctx = ChainTriggerContext {
             upstream_bot_id: "b1".into(),
             upstream_bot_name: "HTTP 哨兵".into(),
@@ -263,6 +392,7 @@ mod tests {
             upstream_summary: "1 项异常".into(),
             delta_markdown: "- /health 返回 502".into(),
             item_count: 1,
+            ..Default::default()
         };
         let chained = build_agent_memory_instruction("排查根因", Some(&mem), Some(&ctx), true);
         assert!(chained.contains("## 1. 本次上游触发事件（仅增量信号）"));

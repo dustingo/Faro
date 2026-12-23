@@ -435,11 +435,10 @@ impl AppState {
         }
 
         let ai = draft.mode == CreateMode::Ai;
-        let avatar = crate::animal_sprites::ANIMAL_SPECIES
+        let avatar = crate::avatars::CREW_AVATARS
             .first()
-            .map(|s| s.id.to_string())
+            .map(|a| a.id.to_string())
             .unwrap_or_default();
-        let settings = self.settings.clone();
         let config = BotConfig {
             execution,
             params: if ai {
@@ -448,30 +447,13 @@ impl AppState {
                 serde_json::json!({
                     "script_command": "",
                     "script_args": [],
-                    "max_output_chars": 20000,
-                    "stop_on_failure": true
+                    "max_output_chars": 20000
                 })
             },
             avatar,
-            llm_enabled: ai,
-            llm_base_url: settings
-                .as_ref()
-                .map(|s| s.llm_base_url.clone())
-                .unwrap_or_default(),
-            llm_api_key: String::new(),
-            llm_model: settings
-                .as_ref()
-                .map(|s| s.llm_model.clone())
-                .unwrap_or_default(),
-            llm_timeout_seconds: 45,
-            model_connection_id: String::new(),
             inherit_agent_runtime: false,
             notify_enabled: false,
             notify_channels: vec!["file".to_string()],
-            webhook_feishu: String::new(),
-            webhook_dingtalk: String::new(),
-            webhook_wecom: String::new(),
-            webhook_generic: String::new(),
             ..Default::default()
         };
         let mut spec = empty_spec();
@@ -1347,6 +1329,224 @@ impl AppState {
                     cx.listener(|this, _ev, _window, cx| {
                         this.confirm_dialog = None;
                         cx.notify();
+                    }),
+                )
+                .into_any_element(),
+        )
+    }
+
+    pub fn open_import_bots_modal(&mut self, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        self.dropdown = None;
+        self.remove_inputs_with_prefix("import:");
+        self.import_modal = Some(ImportModalState::default());
+        cx.notify();
+    }
+
+    pub fn close_import_bots_modal(&mut self, cx: &mut Context<Self>) {
+        self.import_modal = None;
+        self.remove_inputs_with_prefix("import:");
+        cx.notify();
+    }
+
+    pub fn submit_import_bots(&mut self, cx: &mut Context<Self>) {
+        let Some((pending, overwrite)) = self
+            .import_modal
+            .as_ref()
+            .map(|s| (s.pending, s.overwrite))
+        else {
+            return;
+        };
+        if pending {
+            return;
+        }
+        let raw = self.input_value("import:json", cx);
+        if raw.trim().is_empty() {
+            if let Some(state) = self.import_modal.as_mut() {
+                state.error = t_en(
+                    self.language,
+                    "请先粘贴导出的 Bot 配置 JSON",
+                    "Paste exported Bot configuration JSON first",
+                )
+                .to_string();
+            }
+            cx.notify();
+            return;
+        }
+        if let Some(state) = self.import_modal.as_mut() {
+            state.error.clear();
+            state.pending = true;
+        }
+        self.bridge.import_bots_json(raw, overwrite);
+        cx.notify();
+    }
+
+    pub fn render_import_bots_modal(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let state = self.import_modal.clone()?;
+        let pal = *theme::palette(self.theme);
+        let lang = self.language;
+        let vw = window.viewport_size().width.as_f32();
+        let vh = window.viewport_size().height.as_f32();
+        let sheet_w = 560.0_f32.min(vw * 0.92);
+        let max_body_h = (vh - 32.0 - 140.0).max(220.0);
+
+        let header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .px(px(22.))
+            .pt(px(18.))
+            .pb(px(12.))
+            .border_b_1()
+            .border_color(pal.hairline)
+            .child(
+                div()
+                    .text_size(px(19.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(pal.ink)
+                    .child(t_en(lang, "导入 Bot 配置", "Import Bot Config")),
+            )
+            .child(
+                ui::icon_button("import-close", "x", 16., &pal, Some(pal.ink_secondary)).on_click(
+                    cx.listener(|this, _ev, _window, cx| {
+                        this.close_import_bots_modal(cx);
+                    }),
+                ),
+            );
+
+        let overwrite = state.overwrite;
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .px(px(22.))
+            .py(px(16.))
+            .max_h(px(max_body_h))
+            .child(ui::hint_text(
+                t_en(
+                    lang,
+                    "粘贴由 Faro 导出的 JSON（faro-bots-v1）。若存在同名 ID，默认自动重命名并保持联动链完整；明文敏感环境变量需在导入后按本机环境补配。",
+                    "Paste JSON exported by Faro (faro-bots-v1). Conflicting IDs are renamed automatically while keeping chains intact.",
+                ),
+                &pal,
+            ))
+            .child(ui::field_wrap(
+                t_en(lang, "配置 JSON", "Configuration JSON"),
+                &pal,
+                self.textarea_widget(
+                    "import:json",
+                    "",
+                    "{\n  \"schema\": \"faro-bots-v1\",\n  \"bots\": [...]\n}",
+                    10,
+                    window,
+                    cx,
+                ),
+            ))
+            .child(
+                ui::checkbox_control(
+                    "import-overwrite",
+                    overwrite,
+                    &pal,
+                    t_en(
+                        lang,
+                        "同名 ID 时覆盖已有 Bot（不勾选则自动重命名）",
+                        "Overwrite existing Bots with the same ID",
+                    ),
+                )
+                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                    if let Some(m) = this.import_modal.as_mut() {
+                        m.overwrite = !overwrite;
+                    }
+                    cx.notify();
+                })),
+            );
+
+        if !state.error.is_empty() {
+            body = body.child(
+                div()
+                    .p(px(10.))
+                    .rounded(px(8.))
+                    .bg(pal.crit_tint)
+                    .text_size(px(12.5))
+                    .text_color(pal.crit)
+                    .child(state.error.clone()),
+            );
+        }
+
+        let footer = div()
+            .flex()
+            .items_center()
+            .justify_end()
+            .gap(px(8.))
+            .px(px(22.))
+            .py(px(14.))
+            .border_t_1()
+            .border_color(pal.hairline)
+            .child(
+                ui::button(
+                    "import-cancel",
+                    t(lang, "取消"),
+                    &pal,
+                    ui::BtnKind::Normal,
+                    state.pending,
+                )
+                .on_click(cx.listener(|this, _ev, _window, cx| {
+                    this.close_import_bots_modal(cx);
+                })),
+            )
+            .child(
+                ui::button(
+                    "import-submit",
+                    if state.pending {
+                        t_en(lang, "导入中…", "Importing…")
+                    } else {
+                        t_en(lang, "导入配置", "Import")
+                    },
+                    &pal,
+                    ui::BtnKind::Primary,
+                    state.pending,
+                )
+                .on_click(cx.listener(|this, _ev, _window, cx| {
+                    this.submit_import_bots(cx);
+                })),
+            );
+
+        let sheet = div()
+            .id("import-bots-sheet")
+            .w(px(sheet_w))
+            .rounded(px(20.))
+            .border_1()
+            .border_color(pal.sheet_border)
+            .bg(pal.sheet_bg)
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _window, cx| {
+                cx.stop_propagation();
+            })
+            .child(header)
+            .child(body.overflow_y_scrollbar().id("import-bots-body"))
+            .child(footer);
+
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .bg(pal.backdrop_bg)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(ui::animate_modal_card("modal-anim-import", sheet.into_any_element()))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _ev, _window, cx| {
+                        this.close_import_bots_modal(cx);
                     }),
                 )
                 .into_any_element(),

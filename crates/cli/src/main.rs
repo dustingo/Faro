@@ -2,8 +2,9 @@ use anyhow::{bail, Result};
 use clap::{Args, Parser, Subcommand};
 use faro_core::config::{format_local_sec, local_now, RuntimePaths};
 use faro_core::db::Database;
-use faro_core::models::{BotConfig, ToolRecord};
+use faro_core::models::BotConfig;
 use faro_core::pipeline::{ensure_initialized, run_bot, BotRunOptions};
+use faro_core::portability::{export_bots, import_bots, BotExportBundle};
 use faro_core::scheduler::{
     current_scheduler_state, list_schedules_with_next, run_schedule_now, run_scheduler_loop,
     SchedulerController,
@@ -35,20 +36,20 @@ enum Commands {
     },
     /// 立即运行指定 Bot
     Run(RunArgs),
-    /// 管理功能 Bot（创建、查看、手动运行、删除）
+    /// 管理功能 Bot（创建、查看、手动运行、导出导入、删除）
     Bots {
         #[command(subcommand)]
         action: BotsAction,
+    },
+    /// 查看历史运行记录与详细输出
+    Runs {
+        #[command(subcommand)]
+        action: RunsAction,
     },
     /// 管理多目标定时/计划任务（绑定 1..N 个 Bot）
     Schedules {
         #[command(subcommand)]
         action: SchedulesAction,
-    },
-    /// 管理可复用工具注册表（CLI / MCP / Skill），供 Bot 引用
-    Tools {
-        #[command(subcommand)]
-        action: ToolsAction,
     },
     /// 查看或更新配置（定时时间、通知渠道、代理等）
     Config {
@@ -93,16 +94,9 @@ enum BotsAction {
         /// 类型专属 JSON 参数 (可选)
         #[arg(long)]
         params: Option<String>,
-        /// 逗号分隔的工具 ID，绑定到该 Bot
-        #[arg(long, default_value = "")]
-        tools: String,
     },
     Run {
         id: String,
-        #[arg(long)]
-        hours: Option<i64>,
-        #[arg(long)]
-        all_high: bool,
         #[arg(long)]
         dry_run: bool,
         #[arg(long)]
@@ -110,6 +104,57 @@ enum BotsAction {
     },
     Delete {
         id: String,
+    },
+    /// 导出 Bot 配置为可迁移 JSON（自动脱敏明文密钥，保留 ${VAR} 与 op:// 引用）
+    Export {
+        /// 指定要导出的 Bot ID（留空导出全部）
+        ids: Vec<String>,
+        /// 同时包含关联的上下游联动链
+        #[arg(long)]
+        with_chain: bool,
+        /// 同时包含关联的定时计划
+        #[arg(long)]
+        with_schedules: bool,
+        /// 输出文件路径（留空输出到 stdout）
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+    /// 从 JSON 文件导入 Bot 配置
+    Import {
+        /// 导入文件路径
+        file: PathBuf,
+        /// 若 Bot ID 已存在则覆盖（默认自动重命名并保持链内引用）
+        #[arg(long)]
+        overwrite: bool,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum RunsAction {
+    /// 列出近期运行记录
+    List {
+        /// 仅查看指定 Bot
+        #[arg(long)]
+        bot: Option<String>,
+        /// 按状态筛选：ok | partial | failed
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 查看单条运行记录详情（含 stdout/stderr、Markdown 报告、投递结果）
+    Show {
+        /// 运行记录 ID
+        id: i64,
+        /// 可选校验所属 Bot ID
+        #[arg(long)]
+        bot: Option<String>,
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -152,55 +197,6 @@ enum SchedulesAction {
 }
 
 #[derive(Subcommand, Debug)]
-enum ToolsAction {
-    List {
-        #[arg(long)]
-        json: bool,
-    },
-    /// 注册或更新一个工具
-    Add {
-        #[arg(long)]
-        id: String,
-        #[arg(long)]
-        name: String,
-        /// cli | mcp | skill
-        #[arg(long, default_value = "cli")]
-        kind: String,
-        #[arg(long, default_value = "")]
-        description: String,
-        /// cli: 可执行文件路径；mcp: server 命令；skill: 含 SKILL.md 的目录
-        #[arg(long)]
-        command: String,
-        /// 固定前置参数（可重复）
-        #[arg(long = "arg")]
-        args: Vec<String>,
-        #[arg(long, default_value = "")]
-        working_dir: String,
-        /// 环境变量 KEY=VALUE（可重复）
-        #[arg(long = "env")]
-        env: Vec<String>,
-        #[arg(long, default_value_t = 120)]
-        timeout: u64,
-        /// 必须显式授权才允许执行
-        #[arg(long)]
-        allow_exec: bool,
-        /// 独占：只允许一个 Bot 绑定，避免互相影响
-        #[arg(long)]
-        exclusive: bool,
-    },
-    Remove {
-        id: String,
-    },
-    /// 试运行一次工具（不写入数据库）
-    Test {
-        id: String,
-        #[arg(long = "arg")]
-        args: Vec<String>,
-    },
-}
-
-#[derive(Subcommand, Debug)]
-#[allow(clippy::large_enum_variant)]
 enum ConfigAction {
     Show {
         #[arg(long)]
@@ -213,30 +209,10 @@ enum ConfigAction {
         #[arg(long)]
         schedule_time: Option<String>,
         #[arg(long)]
-        lookback_hours: Option<i64>,
-        #[arg(long)]
-        all_high: Option<bool>,
-        #[arg(long)]
         notify_enabled: Option<bool>,
-        /// 逗号分隔渠道列表，如 file,feishu,dingtalk,wecom,generic
+        /// 逗号分隔渠道或投递目标 ID，如 file,feishu,slack
         #[arg(long)]
         notify_channels: Option<String>,
-        #[arg(long)]
-        webhook_feishu: Option<String>,
-        #[arg(long)]
-        webhook_dingtalk: Option<String>,
-        #[arg(long)]
-        webhook_wecom: Option<String>,
-        #[arg(long)]
-        webhook_generic: Option<String>,
-        #[arg(long)]
-        llm_enabled: Option<bool>,
-        #[arg(long)]
-        llm_base_url: Option<String>,
-        #[arg(long)]
-        llm_api_key: Option<String>,
-        #[arg(long)]
-        llm_model: Option<String>,
         #[arg(long)]
         egress_proxy: Option<String>,
         #[arg(long)]
@@ -253,6 +229,78 @@ fn check_bot_run_status(run: &faro_core::BotRunRecord) -> Result<()> {
         );
     }
     Ok(())
+}
+
+fn print_run_detail(run: &faro_core::BotRunRecord) {
+    println!(
+        "Run #{} · bot={} · status={} · trigger={}",
+        run.id, run.bot_id, run.status, run.trigger_type
+    );
+    println!(
+        "时间: {} → {} · 重点={} · 次要={}",
+        run.started_at, run.finished_at, run.focus_count, run.secondary_count
+    );
+    if let Some(pid) = run.parent_run_id {
+        println!(
+            "联动来源: parent_bot={} parent_run=#{} root_run=#{} depth={}",
+            run.parent_bot_id.as_deref().unwrap_or("-"),
+            pid,
+            run.root_run_id.unwrap_or(pid),
+            run.chain_depth
+        );
+    }
+    if let Some(err) = run.error.as_deref().filter(|s| !s.trim().is_empty()) {
+        println!("错误: {}", faro_core::privacy::text(err));
+    }
+    if let Some(obs_list) = run
+        .output
+        .payload
+        .get("observations")
+        .and_then(|v| v.as_array())
+    {
+        for obs in obs_list {
+            let Some(p) = obs.get("payload") else {
+                continue;
+            };
+            if let Some(text) = p
+                .get("text")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+            {
+                println!("\n--- AI 输出 ---\n{}", faro_core::privacy::text(text));
+            }
+            if let Some(stdout) = p
+                .get("stdout")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+            {
+                println!("\n--- stdout ---\n{}", faro_core::privacy::text(stdout));
+            }
+            if let Some(stderr) = p
+                .get("stderr")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+            {
+                println!("\n--- stderr ---\n{}", faro_core::privacy::text(stderr));
+            }
+        }
+    } else if !run.output.markdown.trim().is_empty() {
+        println!(
+            "\n--- 报告 ---\n{}",
+            faro_core::privacy::text(&run.output.markdown)
+        );
+    }
+    if !run.deliveries.is_empty() {
+        println!("\n--- 投递结果 ---");
+        for d in &run.deliveries {
+            println!(
+                "  - {}: [{}] {}",
+                d.channel_id,
+                d.status,
+                faro_core::privacy::text(&d.detail)
+            );
+        }
+    }
 }
 
 #[tokio::main]
@@ -285,7 +333,7 @@ async fn main() -> Result<()> {
             );
             for s in &schedules {
                 println!(
-                    "  - [{}] {} {} (+08:00) -> bots=[{}] | 下次: {}",
+                    "  - [{}] {} {} ({}) -> bots=[{}] | 下次: {}",
                     if s.enabled { "ON" } else { "OFF" },
                     s.name,
                     if s.recurrence.is_empty() {
@@ -293,6 +341,7 @@ async fn main() -> Result<()> {
                     } else {
                         s.recurrence.clone()
                     },
+                    faro_core::config::local_tz_label(),
                     s.bot_ids.join(", "),
                     s.next_run_at
                 );
@@ -389,37 +438,22 @@ async fn main() -> Result<()> {
                     description,
                     bot_type,
                     params,
-                    tools,
                 } => {
                     let params_val = if let Some(raw_p) = params {
                         serde_json::from_str(&raw_p)?
                     } else {
                         serde_json::json!({})
                     };
-                    let tool_ids: Vec<String> = tools
-                        .split(',')
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                        .collect();
                     let cfg = BotConfig {
                         params: params_val,
-                        tool_ids,
                         ..BotConfig::default()
                     };
                     let bot =
                         db.upsert_bot(&id, &name, &description, &bot_type, true, &cfg, &now_iso)?;
                     println!("已创建 Bot: {} [{}] ({})", bot.id, bot.bot_type, bot.name);
                 }
-                BotsAction::Run {
-                    id,
-                    hours,
-                    all_high,
-                    dry_run,
-                    json,
-                } => {
+                BotsAction::Run { id, dry_run, json } => {
                     let opts = BotRunOptions {
-                        lookback_hours: hours,
-                        all_high: if all_high { Some(true) } else { None },
                         dry_run,
                         trigger_type: "cli".to_string(),
                         ..BotRunOptions::default()
@@ -438,8 +472,120 @@ async fn main() -> Result<()> {
                     }
                     println!("已删除 Bot: {id}");
                 }
+                BotsAction::Export {
+                    ids,
+                    with_chain,
+                    with_schedules,
+                    output,
+                } => {
+                    let outcome = export_bots(&db, &ids, with_chain, with_schedules)?;
+                    let json = serde_json::to_string_pretty(&outcome.bundle)?;
+                    if let Some(path) = output {
+                        if let Some(parent) = path.parent() {
+                            if !parent.as_os_str().is_empty() {
+                                std::fs::create_dir_all(parent)?;
+                            }
+                        }
+                        std::fs::write(&path, format!("{json}\n"))?;
+                        faro_core::privacy::enforce_private_file(&path);
+                        println!(
+                            "已导出 {} 个 Bot（{} 条定时计划）至 {}",
+                            outcome.bundle.bots.len(),
+                            outcome.bundle.schedules.len(),
+                            path.display()
+                        );
+                        if !outcome.sanitized_env_keys.is_empty() {
+                            eprintln!(
+                                "提示：已将 {} 项明文敏感环境变量替换为 ${{KEY}} 占位符。",
+                                outcome.sanitized_env_keys.len()
+                            );
+                        }
+                    } else {
+                        println!("{json}");
+                    }
+                }
+                BotsAction::Import {
+                    file,
+                    overwrite,
+                    json,
+                } => {
+                    let raw = std::fs::read_to_string(&file)?;
+                    let bundle: BotExportBundle = serde_json::from_str(&raw)?;
+                    let outcome = import_bots(&db, &bundle, overwrite)?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&outcome)?);
+                    } else {
+                        println!(
+                            "已导入 {} 个 Bot：{}",
+                            outcome.imported_bot_ids.len(),
+                            outcome.imported_bot_ids.join(", ")
+                        );
+                        if !outcome.imported_schedule_ids.is_empty() {
+                            println!(
+                                "已导入 {} 条定时计划：{}",
+                                outcome.imported_schedule_ids.len(),
+                                outcome.imported_schedule_ids.join(", ")
+                            );
+                        }
+                        for (old_id, new_id) in &outcome.id_remaps {
+                            println!("  - ID 冲突重命名：{old_id} -> {new_id}");
+                        }
+                        for w in &outcome.warnings {
+                            eprintln!("警告：{w}");
+                        }
+                    }
+                }
             }
         }
+        Commands::Runs { action } => match action {
+            RunsAction::List {
+                bot,
+                status,
+                limit,
+                json,
+            } => {
+                let runs = db.list_runs_filtered(bot.as_deref(), status.as_deref(), limit)?;
+                if json {
+                    println!("{}", faro_core::privacy::display_json(&runs)?);
+                } else {
+                    println!(
+                        "{:<8} {:<22} {:<9} {:<10} {:<20} 摘要",
+                        "ID", "Bot", "状态", "触发", "完成时间"
+                    );
+                    for r in runs {
+                        let summary = r
+                            .error
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or(&r.output.summary);
+                        let clipped: String = summary.chars().take(60).collect();
+                        println!(
+                            "{:<8} {:<22} {:<9} {:<10} {:<20} {}",
+                            r.id,
+                            r.bot_id,
+                            r.status,
+                            r.trigger_type,
+                            r.finished_at.get(0..19).unwrap_or(&r.finished_at),
+                            faro_core::privacy::text(&clipped)
+                        );
+                    }
+                }
+            }
+            RunsAction::Show { id, bot, json } => {
+                let run = match bot.as_deref() {
+                    Some(bid) => db.get_bot_run(bid, id)?,
+                    None => db.get_run_by_id(id)?,
+                };
+                let Some(run) = run else {
+                    bail!("未找到运行记录 #{id}");
+                };
+                if json {
+                    println!("{}", faro_core::privacy::display_json(&run)?);
+                } else {
+                    print_run_detail(&run);
+                }
+            }
+        },
         Commands::Schedules { action } => {
             let now_iso = format_local_sec(local_now());
             match action {
@@ -550,129 +696,16 @@ async fn main() -> Result<()> {
                 }
             }
         }
-        Commands::Tools { action } => {
-            let now_iso = format_local_sec(local_now());
-            match action {
-                ToolsAction::List { json } => {
-                    let list = db.list_tools()?;
-                    if json {
-                        println!("{}", faro_core::privacy::display_json(&list)?);
-                    } else {
-                        println!(
-                            "{:<18} {:<22} {:<7} {:<6} {:<6} 命令",
-                            "ID", "名称", "类型", "启用", "授权"
-                        );
-                        for t in list {
-                            println!(
-                                "{:<18} {:<22} {:<7} {:<6} {:<6} {}",
-                                t.id,
-                                t.name,
-                                t.kind,
-                                if t.enabled { "是" } else { "否" },
-                                if t.allow_exec { "是" } else { "否" },
-                                t.command
-                            );
-                        }
-                    }
-                }
-                ToolsAction::Add {
-                    id,
-                    name,
-                    kind,
-                    description,
-                    command,
-                    args,
-                    working_dir,
-                    env,
-                    timeout,
-                    allow_exec,
-                    exclusive,
-                } => {
-                    let env_pairs: Vec<(String, String)> = env
-                        .iter()
-                        .filter_map(|kv| {
-                            kv.split_once('=')
-                                .map(|(k, v)| (k.trim().to_string(), v.to_string()))
-                        })
-                        .collect();
-                    let tool = ToolRecord {
-                        id: id.clone(),
-                        name,
-                        kind,
-                        description,
-                        enabled: true,
-                        command,
-                        args_template: args,
-                        working_dir,
-                        env: env_pairs,
-                        timeout_seconds: timeout,
-                        allow_exec,
-                        exclusive,
-                        ..ToolRecord::default()
-                    };
-                    faro_core::tools::validate_tool(&tool)?;
-                    let saved = db.upsert_tool(&tool, &now_iso)?;
-                    println!("已保存工具: {} [{}] ({})", saved.id, saved.kind, saved.name);
-                    if !saved.allow_exec {
-                        println!(
-                            "提示: 该工具尚未开启执行许可（allow_exec），Bot 运行时会被拦截。"
-                        );
-                    }
-                }
-                ToolsAction::Remove { id } => {
-                    if !db.delete_tool(&id)? {
-                        bail!("未找到工具: {id}");
-                    }
-                    let touched = db.detach_tool_from_bots(&id, &now_iso)?;
-                    println!("已删除工具: {id}（已从 {touched} 个 Bot 解除绑定）");
-                }
-                ToolsAction::Test { id, args } => {
-                    let tool = db
-                        .get_tool(&id)?
-                        .ok_or_else(|| anyhow::anyhow!("未找到工具: {id}"))?;
-                    let run_dir = paths.data_dir.join("runs").join("_tool_test");
-                    let inv =
-                        faro_core::tools::invoke_tool(&tool, &args, &run_dir, None, false, 20000)
-                            .await;
-                    println!(
-                        "状态: {} · 退出码: {:?} · 耗时: {}ms",
-                        inv.status, inv.exit_code, inv.duration_ms
-                    );
-                    if let Some(e) = &inv.error {
-                        println!("错误: {e}");
-                    }
-                    if !inv.stdout.trim().is_empty() {
-                        println!("--- stdout ---\n{}", inv.stdout.trim_end());
-                    }
-                    if !inv.stderr.trim().is_empty() {
-                        println!("--- stderr ---\n{}", inv.stderr.trim_end());
-                    }
-                }
-            }
-        }
         Commands::Config { action } => match action {
             ConfigAction::Show { json: _ } => {
-                let mut settings = db.get_settings()?;
-                if !settings.llm_api_key.is_empty() {
-                    settings.llm_api_key = "***REDACTED***".to_string();
-                }
+                let settings = db.get_settings()?;
                 println!("{}", faro_core::privacy::display_json(&settings)?);
             }
             ConfigAction::Set {
                 schedule_enabled,
                 schedule_time,
-                lookback_hours,
-                all_high,
                 notify_enabled,
                 notify_channels,
-                webhook_feishu,
-                webhook_dingtalk,
-                webhook_wecom,
-                webhook_generic,
-                llm_enabled,
-                llm_base_url,
-                llm_api_key,
-                llm_model,
                 egress_proxy,
                 allow_private_network,
             } => {
@@ -693,12 +726,6 @@ async fn main() -> Result<()> {
                     settings.schedule_hour = h;
                     settings.schedule_minute = m;
                 }
-                if let Some(v) = lookback_hours {
-                    settings.lookback_hours = v.max(1);
-                }
-                if let Some(v) = all_high {
-                    settings.all_high = v;
-                }
                 if let Some(v) = notify_enabled {
                     settings.notify_enabled = v;
                 }
@@ -708,30 +735,6 @@ async fn main() -> Result<()> {
                         .map(|s| s.trim().to_string())
                         .filter(|s| !s.is_empty())
                         .collect();
-                }
-                if let Some(v) = webhook_feishu {
-                    settings.webhook_feishu = v;
-                }
-                if let Some(v) = webhook_dingtalk {
-                    settings.webhook_dingtalk = v;
-                }
-                if let Some(v) = webhook_wecom {
-                    settings.webhook_wecom = v;
-                }
-                if let Some(v) = webhook_generic {
-                    settings.webhook_generic = v;
-                }
-                if let Some(v) = llm_enabled {
-                    settings.llm_enabled = v;
-                }
-                if let Some(v) = llm_base_url {
-                    settings.llm_base_url = v;
-                }
-                if let Some(v) = llm_api_key {
-                    settings.llm_api_key = v;
-                }
-                if let Some(v) = llm_model {
-                    settings.llm_model = v;
                 }
                 if let Some(v) = egress_proxy {
                     settings.egress_proxy_url = v;
@@ -812,9 +815,52 @@ mod tests {
             }
         ));
 
+        let runs_list =
+            Cli::try_parse_from(["faro", "runs", "list", "--bot", "hello", "--status", "failed"])
+                .unwrap();
+        assert!(matches!(
+            runs_list.command,
+            Commands::Runs {
+                action: RunsAction::List { .. }
+            }
+        ));
+
+        let runs_show = Cli::try_parse_from(["faro", "runs", "show", "42", "--json"]).unwrap();
+        assert!(matches!(
+            runs_show.command,
+            Commands::Runs {
+                action: RunsAction::Show {
+                    id: 42,
+                    json: true,
+                    ..
+                }
+            }
+        ));
+
+        let export = Cli::try_parse_from([
+            "faro",
+            "bots",
+            "export",
+            "hello",
+            "--with-chain",
+            "-o",
+            "bundle.json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            export.command,
+            Commands::Bots {
+                action: BotsAction::Export {
+                    with_chain: true,
+                    ..
+                }
+            }
+        ));
+
         let status = Cli::try_parse_from(["faro", "status", "--json"]).unwrap();
         assert!(matches!(status.command, Commands::Status { json: true }));
 
+        assert!(Cli::try_parse_from(["faro", "tools", "list"]).is_err());
         assert!(Cli::try_parse_from(["faro", "nonexistent"]).is_err());
     }
 

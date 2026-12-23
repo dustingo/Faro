@@ -198,6 +198,7 @@ pub fn build_chain_context(
         parts.push(format!("### 异常信息\n{err}"));
     }
 
+    let mut upstream_findings = Vec::new();
     if let Some(findings) = upstream_run
         .output
         .payload
@@ -213,6 +214,9 @@ pub fn build_chain_context(
                 let title = f.get("title").and_then(|v| v.as_str()).unwrap_or("");
                 let summary = f.get("summary").and_then(|v| v.as_str()).unwrap_or("");
                 lines.push(format!("- **[{sev}]** `{subj}` {title} — {summary}"));
+                let mut cloned = f.clone();
+                crate::privacy::redact(&mut cloned);
+                upstream_findings.push(cloned);
             }
             parts.push(format!(
                 "### 本次新增/高危结论 ({})\n{}",
@@ -222,53 +226,80 @@ pub fn build_chain_context(
         }
     }
 
-    // If no structured findings were attached (e.g. legacy agent_task, cli_task, or agent_text),
+    let first_payload = upstream_run
+        .output
+        .payload
+        .get("observations")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|obs| obs.get("payload"));
+
+    let mut upstream_metrics = std::collections::BTreeMap::new();
+    if let Some(obs_list) = upstream_run
+        .output
+        .payload
+        .get("observations")
+        .and_then(|v| v.as_array())
+    {
+        for obs in obs_list {
+            if let Some(p) = obs.get("payload") {
+                if let Some(keys) = p.get("custom_metrics").and_then(|v| v.as_array()) {
+                    for key in keys.iter().filter_map(|k| k.as_str()) {
+                        if let Some(val) = p.get(key).and_then(|v| v.as_f64()) {
+                            if val.is_finite() {
+                                upstream_metrics.insert(key.to_string(), val);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let upstream_text = first_payload
+        .and_then(|p| p.get("text"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| truncate_chars(&crate::privacy::text(s), 8000))
+        .unwrap_or_default();
+    let upstream_stdout = first_payload
+        .and_then(|p| p.get("stdout"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| truncate_chars(&crate::privacy::text(s), 8000))
+        .unwrap_or_default();
+    let upstream_stderr = first_payload
+        .and_then(|p| p.get("stderr"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| truncate_chars(&crate::privacy::text(s), 4000))
+        .unwrap_or_default();
+
+    // If no structured findings were attached (e.g. agent_task or cli_task),
     // extract concise agent text, script stdout/stderr, or output markdown.
     if parts.is_empty() {
-        let first_payload = upstream_run
-            .output
-            .payload
-            .get("observations")
-            .and_then(|v| v.as_array())
-            .and_then(|arr| arr.first())
-            .and_then(|obs| obs.get("payload"));
-
-        let agent_text = first_payload
-            .and_then(|p| p.get("text"))
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.trim().is_empty())
-            .map(str::to_string);
-
-        let script_output = first_payload.and_then(|p| {
-            let stdout = p
-                .get("stdout")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim();
-            let stderr = p
-                .get("stderr")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim();
-            match (stdout.is_empty(), stderr.is_empty()) {
-                (true, true) => None,
-                (false, true) => Some(format!("### 脚本标准输出\n```\n{stdout}\n```")),
-                (true, false) => Some(format!("### 脚本错误输出\n```\n{stderr}\n```")),
-                (false, false) => Some(format!(
-                    "### 脚本标准输出\n```\n{stdout}\n```\n\n### 脚本错误输出\n```\n{stderr}\n```"
-                )),
-            }
-        });
+        let agent_text = (!upstream_text.is_empty()).then(|| upstream_text.clone());
+        let script_output = match (upstream_stdout.is_empty(), upstream_stderr.is_empty()) {
+            (true, true) => None,
+            (false, true) => Some(format!("### 脚本标准输出\n```\n{upstream_stdout}\n```")),
+            (true, false) => Some(format!("### 脚本错误输出\n```\n{upstream_stderr}\n```")),
+            (false, false) => Some(format!(
+                "### 脚本标准输出\n```\n{upstream_stdout}\n```\n\n### 脚本错误输出\n```\n{upstream_stderr}\n```"
+            )),
+        };
 
         let fallback = agent_text
             .or(script_output)
-            .unwrap_or_else(|| upstream_run.output.markdown.clone());
+            .unwrap_or_else(|| crate::privacy::text(&upstream_run.output.markdown));
         if !fallback.trim().is_empty() {
             parts.push(truncate_chars(&fallback, DELTA_MAX_CHARS));
         }
     }
 
-    let delta_markdown = truncate_chars(&parts.join("\n\n"), DELTA_MAX_CHARS);
+    let delta_markdown = truncate_chars(&crate::privacy::text(&parts.join("\n\n")), DELTA_MAX_CHARS);
 
     ChainTriggerContext {
         upstream_bot_id: upstream_bot.id.clone(),
@@ -278,9 +309,14 @@ pub fn build_chain_context(
         depth,
         trigger_reason: reason.to_string(),
         upstream_status: upstream_run.status.clone(),
-        upstream_summary: upstream_run.output.summary.clone(),
+        upstream_summary: crate::privacy::text(&upstream_run.output.summary),
         delta_markdown,
         item_count: item_count.max(1),
+        upstream_findings,
+        upstream_metrics,
+        upstream_stdout,
+        upstream_stderr,
+        upstream_text,
     }
 }
 
