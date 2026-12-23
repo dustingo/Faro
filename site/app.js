@@ -316,8 +316,8 @@ const FLOW_SCENARIOS = {
 
 const INSTALL_SNIPPETS = {
   dmg: {
-    label: "macOS Apple Silicon · GitHub Releases (v0.3.0-beta.2)",
-    code: `# 1. Download Faro-0.3.0-beta.2-arm64.dmg & .sha256 from:\n#    https://github.com/dustingo/Faro/releases\n# 2. Verify SHA-256 checksum:\nshasum -a 256 -c Faro-0.3.0-beta.2-arm64.dmg.sha256\n# 3. Open the DMG and drag Faro.app to /Applications`,
+    label: "macOS Apple Silicon · GitHub Releases (v0.3.0-beta.3)",
+    code: `# 1. Download Faro-0.3.0-beta.3-arm64.dmg & .sha256 from:\n#    https://github.com/dustingo/Faro/releases\n# 2. Verify SHA-256 checksum:\nshasum -a 256 -c Faro-0.3.0-beta.3-arm64.dmg.sha256\n# 3. Open the DMG and drag Faro.app to /Applications`,
   },
   desktop: {
     label: "macOS Apple Silicon · faro_gpui",
