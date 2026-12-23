@@ -1338,7 +1338,8 @@ pub async fn execute_cli(req: CliExecRequest<'_>) -> anyhow::Result<CliExecResul
         .unwrap_or_default();
     let full_path = augmented_path(&path, &home);
     let binary = if !req.runtime.command.trim().is_empty() {
-        PathBuf::from(req.runtime.command.trim())
+        let cmd = req.runtime.command.trim();
+        resolve_runtime_command(cmd, &full_path).unwrap_or_else(|| PathBuf::from(cmd))
     } else {
         AGENT_CLIS
             .iter()

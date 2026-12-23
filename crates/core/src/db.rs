@@ -808,6 +808,7 @@ impl Database {
         spec: Option<&BotSpec>,
         now_iso: &str,
     ) -> Result<BotRecord> {
+        crate::config::validate_safe_path_segment("Bot ID", id)?;
         config.execution.validate()?;
         let conn = self.connect()?;
         let cfg_json = encode(
@@ -853,6 +854,17 @@ impl Database {
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             collect_pi_sessions_for_query(rows)
         };
+        tx.execute(
+            "DELETE FROM finding_deliveries WHERE finding_id IN (SELECT id FROM findings WHERE bot_id = ?)",
+            params![bot_id],
+        )?;
+        tx.execute("DELETE FROM findings WHERE bot_id = ?", params![bot_id])?;
+        tx.execute("DELETE FROM observations WHERE bot_id = ?", params![bot_id])?;
+        tx.execute("DELETE FROM source_health WHERE bot_id = ?", params![bot_id])?;
+        tx.execute(
+            "DELETE FROM scheduled_bot_attempts WHERE bot_id = ?",
+            params![bot_id],
+        )?;
         tx.execute("DELETE FROM bot_runs WHERE bot_id = ?", params![bot_id])?;
         let changed = tx.execute("DELETE FROM bots WHERE id = ?", params![bot_id])?;
         if changed > 0 {

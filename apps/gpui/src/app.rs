@@ -135,6 +135,12 @@ impl AppState {
             self.close_model_picker(cx);
             return;
         }
+        if self.history_modal_open {
+            self.history_modal_open = false;
+            self.pending_focus_root = true;
+            cx.notify();
+            return;
+        }
         if self.schedule_modal.is_some() {
             self.schedule_modal = None;
             self.remove_inputs_with_prefix("schedule:");

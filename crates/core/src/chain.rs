@@ -68,9 +68,14 @@ fn now_hms() -> String {
     local_now().format("%H:%M:%S").to_string()
 }
 
-/// Validate a Bot's `chain_trigger` configuration: no self-link, upstream exists,
-/// no cycle, and depth <= MAX_CHAIN_DEPTH.
-pub fn validate_chain_trigger(db: &Database, bot_id: &str, trigger: &ChainTrigger) -> Result<()> {
+/// Validate a Bot's `chain_trigger` configuration against an in-memory map of
+/// `bot_id -> chain_trigger`: no self-link, upstream exists, no cycle, and
+/// depth <= MAX_CHAIN_DEPTH.
+pub fn validate_chain_trigger_in_map(
+    bot_triggers: &std::collections::HashMap<String, Option<ChainTrigger>>,
+    bot_id: &str,
+    trigger: &ChainTrigger,
+) -> Result<()> {
     if !trigger.enabled {
         return Ok(());
     }
@@ -82,11 +87,7 @@ pub fn validate_chain_trigger(db: &Database, bot_id: &str, trigger: &ChainTrigge
         anyhow::bail!("Bot 不能把自身配置为上游触发源");
     }
 
-    let bots = db.list_bots()?;
-    let bot_map: std::collections::HashMap<String, BotRecord> =
-        bots.into_iter().map(|b| (b.id.clone(), b)).collect();
-
-    if !bot_map.contains_key(upstream_id) {
+    if !bot_triggers.contains_key(upstream_id) {
         anyhow::bail!("指定的上游 Bot '{upstream_id}' 不存在");
     }
 
@@ -102,15 +103,29 @@ pub fn validate_chain_trigger(db: &Database, bot_id: &str, trigger: &ChainTrigge
         if depth > MAX_CHAIN_DEPTH {
             anyhow::bail!("协作链路深度不能超过 {MAX_CHAIN_DEPTH} 层");
         }
-        cursor = bot_map
+        cursor = bot_triggers
             .get(&cur_id)
-            .and_then(|b| b.config.chain_trigger.as_ref())
+            .and_then(|t| t.as_ref())
             .filter(|t| t.enabled && !t.upstream_bot_id.trim().is_empty())
             .map(|t| t.upstream_bot_id.trim().to_string());
         depth = depth.saturating_add(1);
     }
 
     Ok(())
+}
+
+/// Validate a Bot's `chain_trigger` configuration: no self-link, upstream exists,
+/// no cycle, and depth <= MAX_CHAIN_DEPTH.
+pub fn validate_chain_trigger(db: &Database, bot_id: &str, trigger: &ChainTrigger) -> Result<()> {
+    if !trigger.enabled {
+        return Ok(());
+    }
+    let bots = db.list_bots()?;
+    let bot_triggers: std::collections::HashMap<String, Option<ChainTrigger>> = bots
+        .into_iter()
+        .map(|b| (b.id, b.config.chain_trigger))
+        .collect();
+    validate_chain_trigger_in_map(&bot_triggers, bot_id, trigger)
 }
 
 /// Evaluate whether an upstream run satisfies a downstream trigger condition.

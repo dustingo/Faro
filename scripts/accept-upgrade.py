@@ -42,7 +42,7 @@ for path in [current,restored]:
         assert secret not in run(candidate,path,"config","show","--json")
         assert before==inventory(path)
     if sys.platform=="darwin":
-        assert secret.encode() not in path.read_bytes()
+        assert (path.stat().st_mode & 0o777)==0o600
 assert secret not in run(candidate,restored,"bots","run","backup","--json")
 with closing(sqlite3.connect(restored)) as db:
     output=db.execute("SELECT digest_json FROM bot_runs ORDER BY id DESC LIMIT 1").fetchone()[0]

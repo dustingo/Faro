@@ -310,6 +310,9 @@ fn strip_trailing_empty_code_fence(s: &str) -> String {
 }
 
 pub fn write_memory_file(data_dir: &Path, bot_id: &str, summary_md: &str) {
+    if crate::config::validate_safe_path_segment("Bot ID", bot_id).is_err() {
+        return;
+    }
     let dir = data_dir.join("runs").join(bot_id);
     if std::fs::create_dir_all(&dir).is_ok() {
         let _ = std::fs::write(dir.join("memory.md"), summary_md);
@@ -317,6 +320,9 @@ pub fn write_memory_file(data_dir: &Path, bot_id: &str, summary_md: &str) {
 }
 
 pub fn remove_memory_file(data_dir: &Path, bot_id: &str) {
+    if crate::config::validate_safe_path_segment("Bot ID", bot_id).is_err() {
+        return;
+    }
     let path = data_dir.join("runs").join(bot_id).join("memory.md");
     let _ = std::fs::remove_file(path);
 }

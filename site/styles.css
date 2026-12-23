@@ -221,8 +221,8 @@ select {
   height: 40px;
   padding: 0 18px;
   border-radius: 10px;
-  border: 1px solid var(--border);
-  background: var(--panel);
+  border: 1px solid var(--hairline);
+  background: var(--surface);
   color: var(--ink);
   font-size: var(--fs-sm);
   font-weight: 500;
@@ -230,7 +230,7 @@ select {
 }
 
 .cta-secondary:hover {
-  border-color: var(--border-strong);
+  border-color: var(--hairline-strong);
   transform: translateY(-1px);
 }
 

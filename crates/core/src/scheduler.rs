@@ -41,6 +41,8 @@ impl CancelToken {
             return;
         }
         let notified = self.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         if self.is_cancelled() {
             return;
         }

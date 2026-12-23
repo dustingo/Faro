@@ -273,7 +273,7 @@ impl AppState {
                                 value: value.to_string(),
                                 label: label.to_string(),
                                 on_select: std::rc::Rc::new(move |this: &mut AppState, cx| {
-                                    if let Some(draft) = this.settings_draft.as_mut() {
+                                    if let Some(draft) = this.ensure_settings_draft() {
                                         if let Some(t) = draft.delivery_targets.iter_mut().find(|t| t.id == tid) {
                                             t.target_kind = value.to_string();
                                         }
@@ -381,7 +381,7 @@ impl AppState {
                 Some(pal.ink_muted),
             )
             .on_click(cx.listener(move |this, _ev, _window, cx| {
-                if let Some(draft) = this.settings_draft.as_mut() {
+                if let Some(draft) = this.ensure_settings_draft() {
                     draft.delivery_targets.retain(|t| t.id != id_del);
                 }
                 this.remove_inputs_with_prefix(&format!("settings:dt:{}:", id_del));
@@ -806,6 +806,8 @@ impl AppState {
             let options = target_options.clone();
             let current_label = if selected.is_empty() {
                 t_en(lang, "不推送外部渠道", "No external channel").to_string()
+            } else if selected == "__pick__" {
+                t_en(lang, "选择投递目标…", "Select target…").to_string()
             } else if let Some(t) = targets.iter().find(|t| &t.id == selected) {
                 format!(
                     "{} · {}{}",
@@ -954,16 +956,24 @@ impl AppState {
                         .px(px(8.))
                         .child(icons::icon("plus", 11., pal.ink_secondary))
                         .on_click(cx.listener(move |this, _ev, _window, cx| {
+                            let all_targets = this
+                                .settings
+                                .as_ref()
+                                .map(|s| s.delivery_targets.clone())
+                                .unwrap_or_default();
                             if let Some(d) = this.edit_draft.as_mut().filter(|d| d.bot_id == bot_id_add) {
                                 let mut chans: Vec<String> = if legacy_add {
                                     d.config.get_or_insert_with(|| bot_add.config.clone()).notify_channels.clone()
                                 } else {
                                     d.spec.get_or_insert_with(|| spec_add.clone()).routes.first().map(|r| r.channels.clone()).unwrap_or_default()
                                 };
-                                if !chans.iter().any(|c| c == "file") {
-                                    chans.insert(0, "file".into());
-                                }
-                                chans.push("__pick__".into());
+                                let next_target = all_targets
+                                    .iter()
+                                    .find(|t| t.enabled && !chans.iter().any(|c| c == &t.id))
+                                    .or_else(|| all_targets.iter().find(|t| !chans.iter().any(|c| c == &t.id)))
+                                    .map(|t| t.id.clone())
+                                    .unwrap_or_else(|| "__pick__".into());
+                                chans.push(next_target);
                                 if legacy_add {
                                     d.config.as_mut().unwrap().notify_channels = chans;
                                 } else {
@@ -1058,8 +1068,9 @@ fn set_bot_delivery_channels(
     } else {
         external.push(chosen);
     }
-    external.retain(|c| !c.is_empty());
-    external.dedup();
+    external.retain(|c| !c.is_empty() && c != "__pick__");
+    let mut seen = std::collections::HashSet::new();
+    external.retain(|c| seen.insert(c.clone()));
     let _ = external_base;
     kept.extend(external);
     if kept.is_empty() {

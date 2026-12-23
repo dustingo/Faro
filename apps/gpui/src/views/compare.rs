@@ -146,6 +146,9 @@ impl AppState {
             compare.failure = None;
             compare.diff.clear();
             compare.trends = None;
+            compare.trends_open = false;
+            compare.trends_loading = false;
+            compare.trend_request = 0;
             compare.ai = None;
             cx.notify();
             return;
@@ -159,6 +162,9 @@ impl AppState {
         compare.contents = None;
         compare.diff.clear();
         compare.trends = None;
+        compare.trends_open = false;
+        compare.trends_loading = false;
+        compare.trend_request = 0;
         compare.ai = None;
         let request_id = self.next_request_id;
         self.next_request_id += 1;
@@ -1316,7 +1322,7 @@ impl AppState {
         };
         let lang = self.language;
         match compare.ai.as_ref().map(|a| a.stage) {
-            None => {
+            None | Some(3) | Some(4) => {
                 self.ensure_agent_clis_loaded();
                 let clis = self.agent_clis.clone().unwrap_or_default();
                 let runtime = self
@@ -1347,9 +1353,18 @@ impl AppState {
                 }
             }
             Some(1) => {
-                let ai = compare.ai.clone().unwrap();
+                let mut ai = compare.ai.clone().unwrap();
                 if ai.cli_id.is_empty() {
-                    return;
+                    if let Some(first_cli) = self.agent_clis.as_ref().and_then(|v| v.first()) {
+                        ai.cli_id = first_cli.id.clone();
+                        if let Some(c) = self.compare.as_mut() {
+                            if let Some(state_ai) = c.ai.as_mut() {
+                                state_ai.cli_id = ai.cli_id.clone();
+                            }
+                        }
+                    } else {
+                        return;
+                    }
                 }
                 let excerpts: Vec<serde_json::Value> = [(&rec_a, &content_a), (&rec_b, &content_b)]
                     .into_iter()

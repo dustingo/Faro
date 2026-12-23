@@ -88,7 +88,7 @@ impl Adapter for HttpProbeAdapter {
                         "status_code": status_code,
                         "latency_ms": started.elapsed().as_millis() as i64,
                         "failed": if ok { 0.0 } else { 1.0 },
-                        "status_ok": if ok { 0.0 } else { 1.0 },
+                        "status_ok": if ok { 1.0 } else { 0.0 },
                         "error": error,
                         "checked_at": ctx.now.to_rfc3339(),
                     }),

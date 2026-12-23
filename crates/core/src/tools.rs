@@ -165,8 +165,7 @@ impl<'a> LiveStreamEmitter<'a> {
         let Some(cb) = self.progress else {
             return;
         };
-        let clean = crate::privacy::output(&snippet, self.secrets.iter().copied());
-        let clean_trimmed = clean.trim();
+        let clean_trimmed = snippet.trim();
         if clean_trimmed.is_empty() {
             return;
         }
@@ -190,7 +189,8 @@ impl<'a> LiveStreamEmitter<'a> {
         if trimmed.is_empty() || trimmed.starts_with("FARO_METRIC ") {
             return;
         }
-        let snippet = clip_snippet(trimmed, Self::MAX_LINE_CHARS);
+        let redacted = crate::privacy::output(trimmed, self.secrets.iter().copied());
+        let snippet = clip_snippet(redacted.trim(), Self::MAX_LINE_CHARS);
         let due = self
             .last_emit
             .is_none_or(|t| t.elapsed() >= Self::MIN_EMIT_INTERVAL);
@@ -509,5 +509,23 @@ mod tests {
         assert!(captured
             .iter()
             .any(|(_, msg, detail)| detail.as_deref() == Some("stderr") && msg == "err line"));
+    }
+
+    #[test]
+    fn live_stream_emitter_redacts_secret_crossing_truncation_boundary() {
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = events.clone();
+        let cb = crate::pipeline::ProgressCallback::new(move |ev| {
+            sink.lock().unwrap().push(ev.message);
+        });
+        let secret = "SECRET_BOUNDARY_TOKEN_1234567890_ABCDEFGHIJ";
+        let line = format!("{} {}", "a".repeat(225), secret);
+        let secrets = [secret];
+        let mut emitter = LiveStreamEmitter::new(Some(&cb), "bot", false, &secrets);
+        emitter.push_line(line.as_bytes());
+        let captured = events.lock().unwrap();
+        assert_eq!(captured.len(), 1);
+        assert!(!captured[0].contains("SECRET_BOUNDARY_TOKEN"));
+        assert!(captured[0].contains("[REDACTED]"));
     }
 }

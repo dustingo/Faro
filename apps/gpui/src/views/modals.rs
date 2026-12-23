@@ -19,6 +19,7 @@ impl AppState {
     pub fn open_create_bot_modal_request(&mut self, cx: &mut Context<Self>) {
         self.ensure_agent_clis_loaded();
         self.inspector_collapsed = true;
+        self.exec_edits.remove("create:exec");
         self.remove_inputs_with_prefix("create:");
         self.create_draft = Some(CreateDraft::new_empty());
         cx.notify();
@@ -32,6 +33,7 @@ impl AppState {
         let (name, command, args) = script_command_for_dropped_file(path);
         self.ensure_agent_clis_loaded();
         self.inspector_collapsed = true;
+        self.exec_edits.remove("create:exec");
         self.remove_inputs_with_prefix("create:");
         let mut draft = CreateDraft::new_empty();
         draft.mode = CreateMode::Script;
@@ -59,7 +61,6 @@ impl AppState {
             .unwrap_or(false);
         let simple = spec.sources.len() == 1
             && (ai || script)
-            && !self.task_drafts.contains_key(&bot.id)
             && !(ai && bot.config.agent_runtime.is_none() && bot.config.inherit_agent_runtime);
         if !simple {
             self.open_bot_inspector(&bot.id, cx);
@@ -110,6 +111,7 @@ impl AppState {
                 error: String::new(),
             }
         });
+        self.exec_edits.remove("create:exec");
         self.remove_inputs_with_prefix("create:");
         self.create_draft = Some(draft);
         cx.notify();
@@ -177,75 +179,83 @@ impl AppState {
     }
 
     pub fn close_create_bot(&mut self, cx: &mut Context<Self>) {
+        self.close_create_bot_inner(true, cx);
+    }
+
+    fn close_create_bot_inner(&mut self, save_draft: bool, cx: &mut Context<Self>) {
         let Some(draft) = self.create_draft.clone() else {
             return;
         };
         if draft.pending {
             return;
         }
-        self.sync_create_draft_fields(cx);
-        let Some(draft) = self.create_draft.clone() else {
-            return;
-        };
-        if let Some(editing) = draft.editing.clone() {
-            let existing = self.bots.iter().find(|b| b.id == editing).cloned();
-            let params = existing
-                .as_ref()
-                .and_then(|b| spec_of(b).sources.first().cloned())
-                .map(|s| s.params);
-            let dirty = existing.is_none()
-                || draft.name != existing.as_ref().map(|b| b.name.clone()).unwrap_or_default()
-                || draft.instruction
-                    != params
-                        .as_ref()
-                        .and_then(|p| p.get("instruction"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                || draft.command
-                    != params
-                        .as_ref()
-                        .and_then(|p| p.get("script_command"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                || draft.args
-                    != params
-                        .as_ref()
-                        .and_then(|p| p.get("script_args"))
-                        .and_then(|v| v.as_array())
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|v| v.as_str().map(str::to_string))
-                                .collect::<Vec<_>>()
-                                .join("\n")
-                        })
-                        .unwrap_or_default()
-                || serde_json::to_string(&draft.execution).ok()
-                    != existing
-                        .as_ref()
-                        .and_then(|b| serde_json::to_string(&b.config.execution).ok())
-                || draft.runtime.as_ref().map(|r| &r.cli_id)
-                    != existing
-                        .as_ref()
-                        .and_then(|b| b.config.agent_runtime.as_ref().map(|r| &r.cli_id))
-                || draft.runtime.as_ref().map(|r| &r.model)
-                    != existing
-                        .as_ref()
-                        .and_then(|b| b.config.agent_runtime.as_ref().map(|r| &r.model));
-            if dirty {
-                let mut stored = draft.clone();
-                stored.error.clear();
-                self.task_drafts.insert(editing, stored);
-            } else {
-                self.task_drafts.remove(&editing);
+        if save_draft {
+            self.sync_create_draft_fields(cx);
+            let Some(draft) = self.create_draft.clone() else {
+                return;
+            };
+            if let Some(editing) = draft.editing.clone() {
+                let existing = self.bots.iter().find(|b| b.id == editing).cloned();
+                let params = existing
+                    .as_ref()
+                    .and_then(|b| spec_of(b).sources.first().cloned())
+                    .map(|s| s.params);
+                let dirty = existing.is_none()
+                    || draft.name != existing.as_ref().map(|b| b.name.clone()).unwrap_or_default()
+                    || draft.instruction
+                        != params
+                            .as_ref()
+                            .and_then(|p| p.get("instruction"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                    || draft.command
+                        != params
+                            .as_ref()
+                            .and_then(|p| p.get("script_command"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                    || draft.args
+                        != params
+                            .as_ref()
+                            .and_then(|p| p.get("script_args"))
+                            .and_then(|v| v.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|v| v.as_str().map(str::to_string))
+                                    .collect::<Vec<_>>()
+                                    .join("\n")
+                            })
+                            .unwrap_or_default()
+                    || serde_json::to_string(&draft.execution).ok()
+                        != existing
+                            .as_ref()
+                            .and_then(|b| serde_json::to_string(&b.config.execution).ok())
+                    || draft.runtime.as_ref().map(|r| &r.cli_id)
+                        != existing
+                            .as_ref()
+                            .and_then(|b| b.config.agent_runtime.as_ref().map(|r| &r.cli_id))
+                    || draft.runtime.as_ref().map(|r| &r.model)
+                        != existing
+                            .as_ref()
+                            .and_then(|b| b.config.agent_runtime.as_ref().map(|r| &r.model));
+                if dirty {
+                    let mut stored = draft.clone();
+                    stored.error.clear();
+                    self.task_drafts.insert(editing, stored);
+                } else {
+                    self.task_drafts.remove(&editing);
+                }
             }
         }
         self.create_draft = None;
+        self.exec_edits.remove("create:exec");
         self.remove_inputs_with_prefix("create:");
         self.pending_focus_root = true;
         cx.notify();
     }
 
     pub fn try_echo_fill(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_create_draft_fields(cx);
         let Some(draft) = self.create_draft.clone() else {
             return;
         };
@@ -789,8 +799,8 @@ impl AppState {
                             .child(label)
                             .child(icons::icon("chevronRight", 16., pal.ink_muted))
                             .on_click(cx.listener(move |this, _ev, _window, cx| {
-                                let stored = this.task_drafts.contains_key(&editing);
                                 this.close_create_bot(cx);
+                                let stored = this.task_drafts.contains_key(&editing);
                                 this.open_bot_schedule(&editing, cx);
                                 if stored {
                                     this.toast(t_en(
@@ -984,7 +994,7 @@ impl AppState {
                 .on_click(cx.listener(|this, _ev, _window, cx| {
                     if let Some(editing) = this.create_draft.as_ref().and_then(|d| d.editing.clone()) {
                         this.task_drafts.remove(&editing);
-                        this.close_create_bot(cx);
+                        this.close_create_bot_inner(false, cx);
                     }
                 })),
             );

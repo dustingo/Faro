@@ -31,7 +31,7 @@ for directory in args.fixtures:
         cfg.update(memory_enabled=False,inherit_agent_runtime=False,agent_runtime={"cli_id":name,"command":exe,"model":result.get("model","").replace("default","")})
         with db: db.execute("UPDATE bots SET config_json=? WHERE id=?",(json.dumps(cfg),name))
 assert providers
-now=datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8)))
+now=datetime.datetime.now().astimezone()
 when=(now+datetime.timedelta(seconds=70)).strftime("%Y-%m-%dT%H:%M")
 call("schedules","create","--id","once","--name","QA","--bots",",".join(providers),"--recurrence","once:"+when)
 print("Scheduled",providers,when,flush=True)
@@ -44,7 +44,11 @@ with (target/"daemon.log").open("w") as log:
             time.sleep(1)
     finally:
         process.terminate()
-        process.wait(timeout=10)
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
 summary=[]
 for name,status,trigger,body in db.execute("SELECT bot_id,status,trigger_type,digest_json FROM bot_runs"):
     rows=json.loads(body)["payload"]["observations"]

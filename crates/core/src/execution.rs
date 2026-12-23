@@ -40,7 +40,8 @@ async fn resolve_onepassword_ref(key: &str, reference: &str) -> Result<String> {
         .env("PATH", full_path)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
     let output = tokio::time::timeout(std::time::Duration::from_secs(10), cmd.output())
         .await
         .map_err(|_| anyhow::anyhow!("1Password CLI 读取 {key} 超时（10s），请确认已解锁授权"))?

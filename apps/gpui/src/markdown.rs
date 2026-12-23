@@ -156,16 +156,10 @@ fn parse_metrics(body: &str) -> Option<Vec<MetricItem>> {
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            let sep = if line.contains(':') {
-                ':'
-            } else if line.contains('：') {
-                '：'
-            } else {
+            let Some(index) = line.find([':', '：']) else {
                 continue;
             };
-            let Some(index) = line.find(sep) else {
-                continue;
-            };
+            let sep = line[index..].chars().next().unwrap_or(':');
             let label = strip_bullet_prefix(&line[..index]).trim().to_string();
             let rest = line[index + sep.len_utf8()..].trim();
             let parts: Vec<&str> = rest.split('|').map(str::trim).collect();
@@ -313,19 +307,10 @@ fn parse_chart(body: &str) -> Option<Vec<BarItem>> {
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            let sep_idx = if line.contains(':') {
-                line.find(':')
-            } else {
-                line.find('：')
-            };
-            let Some(sep_idx) = sep_idx else {
+            let Some(sep_idx) = line.find([':', '：']) else {
                 continue;
             };
-            let sep_char = if line[sep_idx..].starts_with(':') {
-                ':'
-            } else {
-                '：'
-            };
+            let sep_char = line[sep_idx..].chars().next().unwrap_or(':');
             let label = strip_bullet_prefix(&line[..sep_idx]).trim().to_string();
             let rest = line[sep_idx + sep_char.len_utf8()..].trim();
             let parts: Vec<&str> = rest.split('|').map(str::trim).collect();
@@ -927,5 +912,21 @@ mod tests {
         }
         assert_eq!(js_parse_float_prefix("  -12.5ms"), Some(-12.5));
         assert_eq!(js_parse_float_prefix("abc"), None);
+    }
+
+    #[test]
+    fn fullwidth_colon_wins_when_it_appears_before_ascii_colon() {
+        let segments = split_markdown_segments("```metrics\n最后同步：14:30 | ok\n节点：10.0.0.1:8080\n```");
+        assert_eq!(segments.len(), 1);
+        match &segments[0] {
+            MarkdownSegment::Metrics(items) => {
+                assert_eq!(items.len(), 2);
+                assert_eq!(items[0].label, "最后同步");
+                assert_eq!(items[0].value, "14:30");
+                assert_eq!(items[1].label, "节点");
+                assert_eq!(items[1].value, "10.0.0.1:8080");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
     }
 }

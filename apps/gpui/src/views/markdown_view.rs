@@ -259,6 +259,11 @@ pub fn markdown_view(
                     .child(
                         TextView::markdown(id, SharedString::from(trimmed.to_string()))
                             .selectable(true)
+                            .on_link_click(|url, _ev, _window, cx| {
+                                if crate::terminal::is_safe_hyperlink_url(url.as_ref()) {
+                                    cx.open_url(url.as_ref());
+                                }
+                            })
                             .w_full(),
                     )
                     .into_any_element()

@@ -100,6 +100,7 @@ impl AppState {
                     self.edit_draft = Some(self.init_edit_draft(&updated_bot));
                 }
                 self.inspector_error.clear();
+                self.exec_edits.remove(&format!("insp:{bot_id}:exec"));
                 self.remove_inputs_with_prefix(&format!("insp:{bot_id}:"));
                 self.toast(t_en(self.language, "已保存 Bot 配置", "Bot configuration saved"));
             }
@@ -107,6 +108,8 @@ impl AppState {
                 let draft = self.create_draft.clone();
                 let bot_id = updated_bot.id.clone();
                 self.create_draft = None;
+                self.task_drafts.remove(&bot_id);
+                self.exec_edits.remove("create:exec");
                 self.remove_inputs_with_prefix("create:");
                 if self.center != (CenterMode::Bot { bot_id: bot_id.clone() }) {
                     self.center = CenterMode::Bot {
@@ -1093,15 +1096,23 @@ impl AppState {
                 self.open_compare(run_id, baseline, cx)
             }
             ContextAction::CopyResult { bot_id, run_id } => {
-                if let Some(run) = self.latest_runs.get(&bot_id).cloned() {
-                    if run.id == run_id {
-                        let content = crate::comparison::content_of(&run);
-                        self.copy_text(
-                            &content.text,
-                            t_en(self.language, "结果已复制", "Result copied"),
-                            cx,
-                        );
-                    }
+                if let Some(run) = self
+                    .selected_snapshot
+                    .clone()
+                    .filter(|r| r.bot_id == bot_id && r.id == run_id)
+                    .or_else(|| {
+                        self.latest_runs
+                            .get(&bot_id)
+                            .filter(|r| r.id == run_id)
+                            .cloned()
+                    })
+                {
+                    let content = crate::comparison::content_of(&run);
+                    self.copy_text(
+                        &content.text,
+                        t_en(self.language, "结果已复制", "Result copied"),
+                        cx,
+                    );
                 } else {
                     self.open_saved(&bot_id, run_id, cx);
                 }
@@ -1115,7 +1126,12 @@ impl AppState {
                     .selected_snapshot
                     .clone()
                     .filter(|r| r.bot_id == bot_id && r.id == run_id)
-                    .or_else(|| self.latest_runs.get(&bot_id).cloned())
+                    .or_else(|| {
+                        self.latest_runs
+                            .get(&bot_id)
+                            .filter(|r| r.id == run_id)
+                            .cloned()
+                    })
                     .unwrap_or_else(|| BotRunRecord {
                         id: run_id,
                         bot_id: bot_id.clone(),
@@ -1152,10 +1168,15 @@ impl AppState {
             }
             ContextAction::CopyRunMarkdown { bot_id, run_id } => {
                 if let Some(run) = self
-                    .latest_runs
-                    .get(&bot_id)
-                    .filter(|r| r.id == run_id)
-                    .cloned()
+                    .selected_snapshot
+                    .clone()
+                    .filter(|r| r.bot_id == bot_id && r.id == run_id)
+                    .or_else(|| {
+                        self.latest_runs
+                            .get(&bot_id)
+                            .filter(|r| r.id == run_id)
+                            .cloned()
+                    })
                 {
                     if run.output.markdown.is_empty() {
                         self.toast(t_en(
@@ -1356,6 +1377,21 @@ impl AppState {
             .to_string();
         self.schedule_error.clear();
         self.remove_inputs_with_prefix("schedule:");
+        let normalized_bot_ids = if s.bot_ids.len() == 1
+            && self.bots.iter().any(|b| b.id == s.bot_ids[0])
+        {
+            s.bot_ids.clone()
+        } else if let Some(first_valid) = s
+            .bot_ids
+            .iter()
+            .find(|id| self.bots.iter().any(|b| &b.id == *id))
+            .cloned()
+            .or_else(|| self.bots.first().map(|b| b.id.clone()))
+        {
+            vec![first_valid]
+        } else {
+            s.bot_ids.clone()
+        };
         self.schedule_modal = Some(ScheduleDraft {
             id: s.id.clone(),
             name: s.name.clone(),
@@ -1364,7 +1400,7 @@ impl AppState {
             hour: s.hour,
             minute: s.minute,
             weekdays: s.weekdays.clone(),
-            bot_ids: s.bot_ids.clone(),
+            bot_ids: normalized_bot_ids,
             for_bot: false,
         });
         cx.notify();

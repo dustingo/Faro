@@ -54,6 +54,8 @@ pub async fn observe(
     let now = local_now();
     let observed_at = format_local_sec(now);
     let digest_date = opts.date.clone().unwrap_or_else(|| local_today_str(now));
+    crate::config::validate_safe_path_segment("Bot ID", &bot.id)?;
+    crate::config::validate_date_str(&digest_date)?;
     let run_dir = paths.data_dir.join("runs").join(&bot.id).join(&digest_date);
     std::fs::create_dir_all(&run_dir)?;
 
@@ -1082,6 +1084,8 @@ pub async fn run(
     let now = local_now();
     let started_at = format_local_sec(now);
     let digest_date = opts.date.clone().unwrap_or_else(|| local_today_str(now));
+    crate::config::validate_safe_path_segment("Bot ID", &bot.id)?;
+    crate::config::validate_date_str(&digest_date)?;
 
     if !spec.is_runnable() {
         anyhow::bail!(

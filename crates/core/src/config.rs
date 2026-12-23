@@ -33,6 +33,39 @@ pub fn local_today_str(now: DateTime<FixedOffset>) -> String {
     now.format("%Y-%m-%d").to_string()
 }
 
+/// Ensure an identifier (e.g. `bot_id`) is a safe single path segment with no traversal
+/// characters, separators, or control bytes.
+pub fn validate_safe_path_segment(label: &str, raw: &str) -> Result<()> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("{label} 不能为空");
+    }
+    if trimmed != raw
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.chars().any(|c| c.is_control())
+    {
+        anyhow::bail!("{label} '{raw}' 包含非法路径字符");
+    }
+    let mut components = Path::new(trimmed).components();
+    match (components.next(), components.next()) {
+        (Some(std::path::Component::Normal(_)), None) => Ok(()),
+        _ => anyhow::bail!("{label} '{raw}' 不是合法的单段路径名"),
+    }
+}
+
+/// Ensure a digest date string is strictly formatted as `YYYY-MM-DD`.
+pub fn validate_date_str(raw: &str) -> Result<()> {
+    if raw.len() != 10 {
+        anyhow::bail!("invalid date '{raw}', expected YYYY-MM-DD");
+    }
+    NaiveDate::parse_from_str(raw, "%Y-%m-%d")
+        .with_context(|| format!("invalid date '{raw}', expected YYYY-MM-DD"))?;
+    Ok(())
+}
+
 /// Human-readable offset label for a timezone (e.g. `UTC+8`, `UTC-5`, `UTC+5:30`, `UTC`).
 pub fn format_tz_label(offset: FixedOffset) -> String {
     let secs = offset.local_minus_utc();
@@ -387,5 +420,21 @@ mod tests {
         assert_eq!(date, "2026-12-21");
         assert_eq!(format_local_sec(end), "2026-12-21T09:00:00-05:00");
         assert_eq!(format_local_sec(start), "2026-12-20T09:00:00-05:00");
+    }
+
+    #[test]
+    fn path_segment_and_date_validation_reject_traversal() {
+        assert!(validate_safe_path_segment("Bot ID", "disk-check_1").is_ok());
+        assert!(validate_safe_path_segment("Bot ID", "").is_err());
+        assert!(validate_safe_path_segment("Bot ID", "..").is_err());
+        assert!(validate_safe_path_segment("Bot ID", "../evil").is_err());
+        assert!(validate_safe_path_segment("Bot ID", "/tmp/evil").is_err());
+        assert!(validate_safe_path_segment("Bot ID", "a\\b").is_err());
+        assert!(validate_safe_path_segment("Bot ID", " ok ").is_err());
+
+        assert!(validate_date_str("2026-12-23").is_ok());
+        assert!(validate_date_str("2026-2-3").is_err());
+        assert!(validate_date_str("../../etc").is_err());
+        assert!(validate_date_str("2026-13-01").is_err());
     }
 }

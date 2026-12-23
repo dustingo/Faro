@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::chain::validate_chain_trigger;
+use crate::models::ChainTrigger;
 use crate::config::{format_local_sec, local_now};
 use crate::db::Database;
 use crate::models::{BotConfig, BotRecord, BotSpec};
@@ -220,6 +220,8 @@ pub fn export_bots(
         .filter(|b| selected_ids.contains(&b.id))
     {
         let mut config = bot.config.clone();
+        config.execution.cwd.clear();
+        config.execution.output_dir.clear();
         sanitize_env_map(&bot.id, &mut config.execution.env, &mut sanitized_env_keys);
         if let Some(rt) = config.agent_runtime.as_mut() {
             rt.command.clear();
@@ -311,8 +313,12 @@ pub fn import_bots(
     }
 
     let ordered = topo_sort_exported(bundle.bots.clone())?;
-    let mut existing_bot_ids: HashSet<String> =
-        db.list_bots()?.into_iter().map(|b| b.id).collect();
+    let existing_bots = db.list_bots()?;
+    let mut existing_bot_ids: HashSet<String> = existing_bots.iter().map(|b| b.id.clone()).collect();
+    let mut simulated_triggers: HashMap<String, Option<ChainTrigger>> = existing_bots
+        .into_iter()
+        .map(|b| (b.id, b.config.chain_trigger))
+        .collect();
     let existing_targets = db.get_settings()?.delivery_targets;
     let now_iso = format_local_sec(local_now());
 
@@ -321,9 +327,7 @@ pub fn import_bots(
 
     for bot in &ordered {
         let orig = bot.id.trim();
-        if orig.is_empty() {
-            bail!("导入包中存在空 Bot ID");
-        }
+        crate::config::validate_safe_path_segment("Bot ID", orig)?;
         let target_id = if !overwrite && existing_bot_ids.contains(orig) {
             let remapped = unique_id(orig, &existing_bot_ids);
             outcome.id_remaps.push((orig.to_string(), remapped.clone()));
@@ -335,24 +339,40 @@ pub fn import_bots(
         id_map.insert(orig.to_string(), target_id);
     }
 
+    // Prepare and pre-validate all bots and schedules before mutating SQLite.
+    let mut prepared_bots = Vec::with_capacity(ordered.len());
     for bot in ordered {
         let target_id = id_map
             .get(bot.id.trim())
             .cloned()
             .unwrap_or_else(|| bot.id.trim().to_string());
         let mut config = bot.config;
+        let cwd = config.execution.cwd.trim().to_string();
+        if !cwd.is_empty() && !std::path::Path::new(&cwd).is_dir() {
+            config.execution.cwd.clear();
+            outcome.warnings.push(format!(
+                "Bot「{}」的工作目录 '{}' 在本机不存在，已自动清空",
+                bot.name, cwd
+            ));
+        }
+        config.execution.validate()?;
         if let Some(trigger) = config.chain_trigger.as_mut().filter(|t| t.enabled) {
             let up = trigger.upstream_bot_id.trim().to_string();
             if let Some(mapped) = id_map.get(&up) {
                 trigger.upstream_bot_id = mapped.clone();
             }
         }
+        simulated_triggers.insert(target_id.clone(), config.chain_trigger.clone());
+        prepared_bots.push((target_id, bot.name, bot.description, bot.bot_type, bot.enabled, config, bot.spec));
+    }
+
+    for (target_id, name, _desc, _bt, _en, config, spec) in &prepared_bots {
         if let Some(trigger) = config.chain_trigger.as_ref() {
-            validate_chain_trigger(db, &target_id, trigger)?;
+            crate::chain::validate_chain_trigger_in_map(&simulated_triggers, target_id, trigger)?;
         }
 
         // Check whether referenced delivery target IDs exist on this device.
-        for route in &bot.spec.routes {
+        for route in &spec.routes {
             for ch in &route.channels {
                 let norm = crate::notifiers::normalize_channel_id(ch);
                 if norm.is_empty() || norm == "file" {
@@ -365,27 +385,16 @@ pub fn import_bots(
                 if !found {
                     outcome.warnings.push(format!(
                         "Bot「{}」引用的投递目标 '{}' 在本机尚未配置，请在设置中补配或重新绑定",
-                        bot.name, ch
+                        name, ch
                     ));
                 }
             }
         }
-
-        db.upsert_bot_with_spec(
-            &target_id,
-            bot.name.trim(),
-            bot.description.trim(),
-            bot.bot_type.trim(),
-            bot.enabled,
-            &config,
-            Some(&bot.spec),
-            &now_iso,
-        )?;
-        outcome.imported_bot_ids.push(target_id);
     }
 
     let mut existing_sch_ids: HashSet<String> =
         db.list_schedules()?.into_iter().map(|s| s.id).collect();
+    let mut prepared_schedules = Vec::new();
     for sch in &bundle.schedules {
         let mapped_bots: Vec<String> = sch
             .bot_ids
@@ -395,12 +404,31 @@ pub fn import_bots(
         if mapped_bots.is_empty() {
             continue;
         }
+        crate::recurrence::validate(&sch.recurrence, sch.hour, sch.minute, &now_iso)?;
         let target_sch_id = if !overwrite && existing_sch_ids.contains(sch.id.trim()) {
             unique_id(sch.id.trim(), &existing_sch_ids)
         } else {
             sch.id.trim().to_string()
         };
         existing_sch_ids.insert(target_sch_id.clone());
+        prepared_schedules.push((target_sch_id, sch, mapped_bots));
+    }
+
+    for (target_id, name, desc, bot_type, enabled, config, spec) in prepared_bots {
+        db.upsert_bot_with_spec(
+            &target_id,
+            name.trim(),
+            desc.trim(),
+            bot_type.trim(),
+            enabled,
+            &config,
+            Some(&spec),
+            &now_iso,
+        )?;
+        outcome.imported_bot_ids.push(target_id);
+    }
+
+    for (target_sch_id, sch, mapped_bots) in prepared_schedules {
         db.upsert_recurring_schedule(
             &target_sch_id,
             sch.name.trim(),

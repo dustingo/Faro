@@ -256,7 +256,9 @@ mod platform {
             let windows = app.windows();
             for i in 0..windows.count() {
                 let win = windows.objectAtIndex(i);
-                win.orderOut(None);
+                if win.canBecomeMainWindow() {
+                    win.orderOut(None);
+                }
             }
         }
     }
@@ -267,7 +269,9 @@ mod platform {
             let windows = app.windows();
             for i in 0..windows.count() {
                 let win = windows.objectAtIndex(i);
-                win.makeKeyAndOrderFront(None);
+                if win.canBecomeMainWindow() {
+                    win.makeKeyAndOrderFront(None);
+                }
             }
             unsafe {
                 let _: () = msg_send![&*app, activateIgnoringOtherApps: true];

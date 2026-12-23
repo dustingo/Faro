@@ -488,16 +488,22 @@ impl AppState {
         }
         match result {
             Ok(payload) => {
-                if dock.status == TerminalStatus::Starting {
+                if dock.status == TerminalStatus::Starting
+                    && dock.session_id.as_deref() == Some(payload.session_id.as_str())
+                {
                     dock.status = TerminalStatus::Running;
                     dock.session_id = Some(payload.session_id);
                     dock.resumed = Some(payload.resumed);
+                } else {
+                    self.bridge.pty_close(&payload.session_id);
                 }
             }
             Err(err) => {
-                dock.status = TerminalStatus::Error;
-                dock.error = err;
-                dock.session_id = None;
+                if dock.status == TerminalStatus::Starting {
+                    dock.status = TerminalStatus::Error;
+                    dock.error = err;
+                    dock.session_id = None;
+                }
             }
         }
     }
@@ -707,6 +713,13 @@ impl AppState {
             )
             .child(icons::icon("chevronDown", 13., pal.ink_muted))
             .on_click(cx.listener(move |this, _ev, _window, cx| {
+                if this
+                    .terminal_dock
+                    .as_ref()
+                    .is_some_and(|d| d.status == TerminalStatus::Starting)
+                {
+                    return;
+                }
                 let anchor = *this.terminal_model_btn_bounds.borrow();
                 this.open_model_picker(
                     crate::state::ModelPickerTarget::TerminalModel { run_id },

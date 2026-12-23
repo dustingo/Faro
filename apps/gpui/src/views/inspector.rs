@@ -206,12 +206,16 @@ impl AppState {
         self.edit_draft = Some(self.init_edit_draft(&bot));
         self.inspector_error.clear();
         self.inspector_collapsed = false;
+        self.exec_edits.remove(&format!("insp:{bot_id}:exec"));
         self.remove_inputs_with_prefix(&format!("insp:{bot_id}:"));
         self.bridge.load_bot_memory(bot_id.to_string());
         cx.notify();
     }
 
     pub fn close_inspector(&mut self, cx: &mut Context<Self>) {
+        if let Some(bot_id) = self.edit_draft.as_ref().map(|d| d.bot_id.clone()) {
+            self.exec_edits.remove(&format!("insp:{bot_id}:exec"));
+        }
         self.inspector_collapsed = true;
         self.edit_draft = None;
         self.inspector_error.clear();
@@ -403,7 +407,11 @@ impl AppState {
             return;
         }
         let mut config = draft.config.unwrap_or_else(|| bot.config.clone());
-        let spec = draft.spec.unwrap_or_else(|| spec_of(&bot));
+        let mut spec = draft.spec.unwrap_or_else(|| spec_of(&bot));
+        config.notify_channels.retain(|c| c != "__pick__");
+        for route in &mut spec.routes {
+            route.channels.retain(|c| c != "__pick__");
+        }
         if !bot_uses_agent(&bot, &spec) && has_incomplete_predicate_metric(&spec.judge.predicates) {
             self.inspector_error = t_en(
                 self.language,
@@ -672,6 +680,9 @@ impl AppState {
                                                 }
                                             }
                                         }
+                                        this.remove_inputs_with_prefix(&format!(
+                                            "insp:{bot_id}:src:{i}:"
+                                        ));
                                         cx.notify();
                                     }),
                                 }
@@ -976,58 +987,60 @@ impl AppState {
             None
         };
         let agent_picker_runtime = agent_runtime_for_picker(self);
-        body = body.child(
-            div()
-                .flex()
-                .flex_col()
-                .pb(px(14.))
-                .mb(px(14.))
-                .border_b_1()
-                .border_color(pal.hairline)
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .mb(px(8.))
-                        .child(
-                            div()
-                                .text_size(px(13.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(pal.ink_muted)
-                                .child(t_en(lang, "本机模型", "Local model")),
-                        )
-                        .child(
-                            ui::button(
-                                "refresh-agent-clis",
-                                t_en(lang, "重新探测", "Detect again"),
-                                &pal,
-                                ui::BtnKind::Ghost,
-                                false,
+        if has_agent_source {
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .pb(px(14.))
+                    .mb(px(14.))
+                    .border_b_1()
+                    .border_color(pal.hairline)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .mb(px(8.))
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.ink_muted)
+                                    .child(t_en(lang, "本机模型", "Local model")),
                             )
-                            .when(self.agent_clis.is_none(), |this| this.opacity(0.5))
-                            .h(px(26.))
-                            .px(px(8.))
-                            .on_click(cx.listener(|this, _ev, _window, cx| {
-                                if this.agent_clis.is_none() {
-                                    return;
-                                }
-                                this.refresh_agent_clis();
-                                cx.notify();
-                            })),
-                        ),
-                )
-                .child(model_selector_field(
-                    self,
-                    "bot-agent",
-                    crate::state::ModelPickerTarget::BotAgent {
-                        bot_id: bot_id.clone(),
-                    },
-                    agent_picker_runtime.as_ref(),
-                    window,
-                    cx,
-                )),
-        );
+                            .child(
+                                ui::button(
+                                    "refresh-agent-clis",
+                                    t_en(lang, "重新探测", "Detect again"),
+                                    &pal,
+                                    ui::BtnKind::Ghost,
+                                    false,
+                                )
+                                .when(self.agent_clis.is_none(), |this| this.opacity(0.5))
+                                .h(px(26.))
+                                .px(px(8.))
+                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                    if this.agent_clis.is_none() {
+                                        return;
+                                    }
+                                    this.refresh_agent_clis();
+                                    cx.notify();
+                                })),
+                            ),
+                    )
+                    .child(model_selector_field(
+                        self,
+                        "bot-agent",
+                        crate::state::ModelPickerTarget::BotAgent {
+                            bot_id: bot_id.clone(),
+                        },
+                        agent_picker_runtime.as_ref(),
+                        window,
+                        cx,
+                    )),
+            );
+        }
 
         // Advanced toggle
         let advanced_open = self.inspector_advanced_open;

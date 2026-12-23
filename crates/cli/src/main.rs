@@ -386,6 +386,9 @@ async fn main() -> Result<()> {
             }
         }
         Commands::Run(args) => {
+            if let Some(ref d) = args.date {
+                faro_core::config::validate_date_str(d)?;
+            }
             let opts = BotRunOptions {
                 date: args.date,
                 dry_run: args.dry_run,
@@ -439,6 +442,7 @@ async fn main() -> Result<()> {
                     bot_type,
                     params,
                 } => {
+                    faro_core::config::validate_safe_path_segment("Bot ID", &id)?;
                     let params_val = if let Some(raw_p) = params {
                         serde_json::from_str(&raw_p)?
                     } else {

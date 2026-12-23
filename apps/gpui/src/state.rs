@@ -335,6 +335,7 @@ pub struct AppState {
     pub palette: Option<PaletteState>,
     pub compare: Option<CompareState>,
     pub inputs: HashMap<String, InputRef>,
+    input_subscriptions: HashMap<String, gpui::Subscription>,
     subscriptions: Vec<gpui::Subscription>,
     pub focus_handle: FocusHandle,
     pub hydrated_run_bots: Vec<String>,
@@ -386,6 +387,7 @@ pub struct AppState {
     pub update_eligibility: faro_core::updater::UpdateEligibility,
     pub update_install: UpdateInstallState,
     pub update_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    pub update_request_id: u64,
     activity_wake_tx: async_channel::Sender<()>,
     toast_wake_tx: async_channel::Sender<()>,
 }
@@ -520,6 +522,7 @@ impl AppState {
             palette: None,
             compare: None,
             inputs: HashMap::new(),
+            input_subscriptions: HashMap::new(),
             subscriptions: Vec::new(),
             focus_handle,
             hydrated_run_bots: Vec::new(),
@@ -571,6 +574,7 @@ impl AppState {
             update_eligibility: faro_core::updater::inspect_current_app(),
             update_install: UpdateInstallState::Idle,
             update_cancel: None,
+            update_request_id: 0,
             activity_wake_tx,
             toast_wake_tx,
         };
@@ -765,6 +769,15 @@ impl AppState {
     }
 
     pub fn start_self_update(&mut self, cx: &mut Context<Self>) {
+        if matches!(
+            self.update_install,
+            UpdateInstallState::Downloading { .. }
+                | UpdateInstallState::Verifying
+                | UpdateInstallState::Extracting
+                | UpdateInstallState::Applying
+        ) {
+            return;
+        }
         if !self.running_bots.is_empty() {
             let count = self.running_bots.len();
             self.toast(if self.language == UiLanguage::En {
@@ -785,6 +798,8 @@ impl AppState {
             return;
         };
         let version = res.latest.clone();
+        self.update_request_id = self.update_request_id.wrapping_add(1);
+        let request_id = self.update_request_id;
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.update_cancel = Some(cancel.clone());
         self.update_install = UpdateInstallState::Downloading {
@@ -793,6 +808,7 @@ impl AppState {
         };
         let (proxy, allow_private, proxy_filters) = self.update_proxy_settings();
         self.bridge.install_update(
+            request_id,
             version,
             asset,
             proxy,
@@ -804,6 +820,7 @@ impl AppState {
     }
 
     pub fn cancel_self_update(&mut self, cx: &mut Context<Self>) {
+        self.update_request_id = self.update_request_id.wrapping_add(1);
         if let Some(cancel) = self.update_cancel.take() {
             cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         }
@@ -1319,8 +1336,11 @@ impl AppState {
                     }
                 }
             }
-            BridgeEvent::UpdateStage(stage) => {
+            BridgeEvent::UpdateStage(request_id, stage) => {
                 effects.sync_tray = false;
+                if request_id != self.update_request_id {
+                    return effects;
+                }
                 self.update_install = match stage {
                     faro_core::updater::UpdateStage::Downloading { received, total } => {
                         UpdateInstallState::Downloading { received, total }
@@ -1330,8 +1350,11 @@ impl AppState {
                     faro_core::updater::UpdateStage::Applying => UpdateInstallState::Applying,
                 };
             }
-            BridgeEvent::UpdateInstallFailed(err) => {
+            BridgeEvent::UpdateInstallFailed(request_id, err) => {
                 effects.sync_tray = false;
+                if request_id != self.update_request_id {
+                    return effects;
+                }
                 self.update_cancel = None;
                 if err.contains("下载已取消") {
                     self.update_install = UpdateInstallState::Idle;
@@ -1339,8 +1362,11 @@ impl AppState {
                     self.update_install = UpdateInstallState::Failed(err);
                 }
             }
-            BridgeEvent::UpdateReadyToRelaunch => {
+            BridgeEvent::UpdateReadyToRelaunch(request_id) => {
                 effects.sync_tray = false;
+                if request_id != self.update_request_id {
+                    return effects;
+                }
                 self.update_cancel = None;
                 self.update_install = UpdateInstallState::Applying;
                 self.prefs.save(&self.paths.data_dir);
@@ -1701,10 +1727,6 @@ impl AppState {
             self.bridge.notify_desktop(message);
         }
         self.sync_tray(cx);
-        if self.prefs.auto_check_updates && !self.startup_update_checked {
-            self.startup_update_checked = true;
-            self.trigger_update_check(true);
-        }
     }
 
     pub fn ensure_run_hydrated(&mut self, bot_id: &str) {
@@ -1762,6 +1784,7 @@ impl AppState {
 
     pub fn remove_inputs_with_prefix(&mut self, prefix: &str) {
         self.inputs.retain(|k, _| !k.starts_with(prefix));
+        self.input_subscriptions.retain(|k, _| !k.starts_with(prefix));
     }
 
     pub fn single_input(
@@ -1791,7 +1814,7 @@ impl AppState {
         let sub = cx.subscribe_in(&state, window, move |this, _entity, ev: &InputEvent, window, cx| {
             this.on_input_event(&key_owned, ev, window, cx);
         });
-        self.subscriptions.push(sub);
+        self.input_subscriptions.insert(key.to_string(), sub);
         self.inputs
             .insert(key.to_string(), InputRef::Single(state.clone()));
         state
@@ -1821,7 +1844,7 @@ impl AppState {
         let sub = cx.subscribe_in(&state, window, move |this, _entity, ev: &InputEvent, window, cx| {
             this.on_input_event(&key_owned, ev, window, cx);
         });
-        self.subscriptions.push(sub);
+        self.input_subscriptions.insert(key.to_string(), sub);
         self.inputs
             .insert(key.to_string(), InputRef::Multi(state.clone()));
         state

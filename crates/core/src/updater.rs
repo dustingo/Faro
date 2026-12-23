@@ -184,6 +184,7 @@ if mv "$STAGED_APP" "$CURRENT_APP"; then
   exit 0
 else
   echo "[faro-update] failed to move staged app into place; rolling back"
+  rm -rf "$CURRENT_APP"
   mv "$BACKUP_APP" "$CURRENT_APP" || true
   /usr/bin/open -n "$CURRENT_APP" || true
   exit 1

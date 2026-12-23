@@ -1063,13 +1063,27 @@ fn build_discord_payload(msg: &NotificationMessage) -> Value {
         }
         description = truncate_chars(&body, 3800, "\n…（更多请查看 Faro 收件箱）");
     } else {
+        const TOTAL_EMBED_BUDGET: usize = 5600;
+        let mut used = title.chars().count()
+            + description.chars().count()
+            + 32; // footer reservation
         for item in msg.items.iter().take(10) {
+            let remaining = TOTAL_EMBED_BUDGET.saturating_sub(used);
+            if remaining < 64 {
+                break;
+            }
             let item_style = item_style_for(msg, item);
             let name = truncate_chars(
                 &format!("{} [{}] {}", item_style.emoji, item_style.label, item.title),
-                250,
+                250.min(remaining / 2),
                 "…",
             );
+            let val_budget = remaining
+                .saturating_sub(name.chars().count())
+                .min(1000);
+            if val_budget < 16 {
+                break;
+            }
             let mut val = String::new();
             if show_subject(item) {
                 val.push_str(&format!("`{}`\n", item.subject.trim()));
@@ -1082,9 +1096,11 @@ fn build_discord_payload(msg: &NotificationMessage) -> Value {
             if let Some(url) = item.url.as_deref().map(str::trim).filter(|u| is_http_url(u)) {
                 val.push_str(&format!("\n[查看详情]({url})"));
             }
+            let final_val = truncate_chars(&val, val_budget, "…");
+            used += name.chars().count() + final_val.chars().count();
             fields.push(json!({
                 "name": name,
-                "value": truncate_chars(&val, 1000, "…"),
+                "value": final_val,
                 "inline": false
             }));
         }
@@ -1125,41 +1141,69 @@ fn build_telegram_payload(chat_id: &str, msg: &NotificationMessage) -> Value {
             )));
         }
     } else {
-        for item in msg.items.iter().take(8) {
+        const TELEGRAM_BUDGET: usize = 3850;
+        const FOOTER_RESERVE: usize = 48;
+        let mut omitted = 0usize;
+        for (idx, item) in msg.items.iter().enumerate() {
+            if idx >= 8 {
+                omitted = msg.items.len() - idx;
+                break;
+            }
             let item_style = item_style_for(msg, item);
-            text.push_str(&format!(
+            let mut block = format!(
                 "\n<b>{} [{}] {}</b>",
                 item_style.emoji,
                 item_style.label,
                 escape_html(&item.title)
-            ));
+            );
             if show_subject(item) {
-                text.push_str(&format!("\n<code>{}</code>", escape_html(item.subject.trim())));
+                block.push_str(&format!("\n<code>{}</code>", escape_html(item.subject.trim())));
+            }
+            let mut link_part = String::new();
+            if let Some(url) = item.url.as_deref().map(str::trim).filter(|u| is_http_url(u)) {
+                link_part = format!("\n<a href=\"{}\">查看详情</a>", escape_html(url));
+            }
+            let current_len = text.chars().count();
+            let base_len = block.chars().count() + link_part.chars().count() + 1;
+            let available = TELEGRAM_BUDGET.saturating_sub(current_len + FOOTER_RESERVE);
+            if base_len > available {
+                omitted = msg.items.len() - idx;
+                break;
             }
             if !item.summary.trim().is_empty() {
-                text.push('\n');
-                text.push_str(&escape_html(&truncate_chars(
-                    item.summary.trim(),
-                    900,
-                    "…",
-                )));
+                let raw_budget = (available - base_len).min(900);
+                if raw_budget > 8 {
+                    let mut summary = truncate_chars(item.summary.trim(), raw_budget, "…");
+                    while !summary.is_empty()
+                        && escape_html(&summary).chars().count() > available - base_len
+                    {
+                        let next_max = summary.chars().count().saturating_sub(16);
+                        if next_max == 0 {
+                            summary.clear();
+                            break;
+                        }
+                        summary = truncate_chars(item.summary.trim(), next_max, "…");
+                    }
+                    if !summary.is_empty() {
+                        block.push('\n');
+                        block.push_str(&escape_html(&summary));
+                    }
+                }
             }
-            if let Some(url) = item.url.as_deref().map(str::trim).filter(|u| is_http_url(u)) {
-                text.push_str(&format!("\n<a href=\"{}\">查看详情</a>", escape_html(url)));
-            }
-            text.push('\n');
+            block.push_str(&link_part);
+            block.push('\n');
+            text.push_str(&block);
         }
-        if msg.items.len() > 8 {
+        if omitted > 0 {
             text.push_str(&format!(
-                "\n<i>其余 {} 条结论请查看 Faro 收件箱</i>",
-                msg.items.len() - 8
+                "\n<i>其余 {omitted} 条结论请查看 Faro 收件箱</i>"
             ));
         }
     }
 
     json!({
         "chat_id": chat_id,
-        "text": truncate_chars(&text, 3900, "\n…"),
+        "text": text,
         "parse_mode": "HTML",
         "disable_web_page_preview": true
     })
@@ -1277,6 +1321,8 @@ pub(crate) async fn deliver_notification(
         let delivery_channel_key = format!("{bot_id}:{ch}");
 
         if ch == "file" {
+            crate::config::validate_safe_path_segment("Bot ID", bot_id)?;
+            crate::config::validate_date_str(digest_date)?;
             let file_path = reports_dir.join(bot_id).join(format!("{digest_date}.md"));
             if dry_run {
                 results.push(DeliveryResult {
@@ -1386,6 +1432,7 @@ pub(crate) async fn deliver_notification(
                 http,
                 db,
                 &ch,
+                &kind,
                 &delivery_channel_key,
                 digest_date,
                 content_hash,
@@ -1486,7 +1533,24 @@ async fn send_telegram(
     }
 
     match http.post_json(&endpoint, &payload, &[], None).await {
-        Ok(_) => {
+        Ok(body) => {
+            if let Err(err) = check_webhook_response("telegram", &body) {
+                let err_str = crate::privacy::output(&err.to_string(), [token]);
+                let _ = db.record_delivery(
+                    digest_date,
+                    &key,
+                    "failed",
+                    content_hash,
+                    &preview,
+                    Some(&err_str),
+                    now_iso,
+                );
+                return Ok(DeliveryResult {
+                    channel_id: channel_id.to_string(),
+                    status: "failed".to_string(),
+                    detail: err_str,
+                });
+            }
             let _ = db.record_delivery(
                 digest_date,
                 &key,
@@ -1715,11 +1779,71 @@ fn resolve_webhook_ready(
     Ok(Ok((kind.to_ascii_lowercase(), url.to_string())))
 }
 
+pub fn check_webhook_response(channel_kind: &str, body: &Value) -> anyhow::Result<()> {
+    let Some(obj) = body.as_object() else {
+        return Ok(());
+    };
+    match channel_kind.trim().to_ascii_lowercase().as_str() {
+        "feishu" => {
+            if let Some(code) = obj.get("code").and_then(Value::as_i64) {
+                if code != 0 {
+                    let msg = obj
+                        .get("msg")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown error");
+                    anyhow::bail!("feishu rejected message (code {code}): {msg}");
+                }
+            }
+            if let Some(code) = obj.get("StatusCode").and_then(Value::as_i64) {
+                if code != 0 {
+                    let msg = obj
+                        .get("StatusMessage")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown error");
+                    anyhow::bail!("feishu rejected message (StatusCode {code}): {msg}");
+                }
+            }
+        }
+        "dingtalk" | "wecom" => {
+            if let Some(code) = obj.get("errcode").and_then(Value::as_i64) {
+                if code != 0 {
+                    let msg = obj
+                        .get("errmsg")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown error");
+                    anyhow::bail!("{channel_kind} rejected message (errcode {code}): {msg}");
+                }
+            }
+        }
+        "bark" => {
+            if let Some(code) = obj.get("code").and_then(Value::as_i64) {
+                if code != 200 {
+                    let msg = obj
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown error");
+                    anyhow::bail!("bark rejected message (code {code}): {msg}");
+                }
+            }
+        }
+        "telegram" if obj.get("ok").and_then(Value::as_bool) == Some(false) => {
+            let desc = obj
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown error");
+            anyhow::bail!("telegram rejected message: {desc}");
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn post_and_record_webhook(
     http: &HttpClient,
     db: &Database,
     channel_id: &str,
+    channel_kind: &str,
     delivery_channel_key: &str,
     digest_date: &str,
     content_hash: &str,
@@ -1738,7 +1862,24 @@ async fn post_and_record_webhook(
     }
 
     match http.post_json(webhook_url, payload, &[], None).await {
-        Ok(_) => {
+        Ok(body) => {
+            if let Err(err) = check_webhook_response(channel_kind, &body) {
+                let err_str = crate::privacy::output(&err.to_string(), [webhook_url]);
+                let _ = db.record_delivery(
+                    digest_date,
+                    delivery_channel_key,
+                    "failed",
+                    content_hash,
+                    &preview,
+                    Some(&err_str),
+                    now_iso,
+                );
+                return DeliveryResult {
+                    channel_id: channel_id.to_string(),
+                    status: "failed".to_string(),
+                    detail: err_str,
+                };
+            }
             let _ = db.record_delivery(
                 digest_date,
                 delivery_channel_key,
@@ -1755,7 +1896,7 @@ async fn post_and_record_webhook(
             }
         }
         Err(err) => {
-            let err_str = err.to_string();
+            let err_str = crate::privacy::output(&err.to_string(), [webhook_url]);
             let _ = db.record_delivery(
                 digest_date,
                 delivery_channel_key,
@@ -2244,5 +2385,70 @@ mod tests {
         assert_eq!(bark["group"], "Faro");
         assert_eq!(bark["level"], "timeSensitive");
         assert_eq!(bark["url"], "https://status.example.com/db");
+    }
+
+    #[test]
+    fn check_webhook_response_catches_business_errors_and_accepts_plain_ok() {
+        assert!(check_webhook_response("slack", &json!("ok")).is_ok());
+        assert!(check_webhook_response("discord", &Value::Null).is_ok());
+        assert!(check_webhook_response("feishu", &json!({"code": 0})).is_ok());
+        assert!(check_webhook_response("feishu", &json!({"code": 19024, "msg": "sign fail"})).is_err());
+        assert!(check_webhook_response("feishu", &json!({"StatusCode": 1, "StatusMessage": "bad"})).is_err());
+        assert!(check_webhook_response("dingtalk", &json!({"errcode": 0})).is_ok());
+        assert!(check_webhook_response("dingtalk", &json!({"errcode": 310000, "errmsg": "keywords"})).is_err());
+        assert!(check_webhook_response("wecom", &json!({"errcode": 93000, "errmsg": "invalid webhook"})).is_err());
+        assert!(check_webhook_response("bark", &json!({"code": 200})).is_ok());
+        assert!(check_webhook_response("bark", &json!({"code": 400, "message": "bad key"})).is_err());
+        assert!(check_webhook_response("telegram", &json!({"ok": true})).is_ok());
+        assert!(check_webhook_response("telegram", &json!({"ok": false, "description": "Forbidden"})).is_err());
+    }
+
+    #[test]
+    fn telegram_and_discord_payloads_stay_within_limits_and_keep_html_balanced() {
+        let items: Vec<Finding> = (0..10)
+            .map(|i| Finding {
+                id: format!("f-{i}"),
+                bot_id: "b".to_string(),
+                kind: "cli".to_string(),
+                subject: format!("node-{i}"),
+                severity: Severity::High,
+                title: format!("Alert {i} <tag> & detail"),
+                summary: "x".repeat(900),
+                url: Some(format!("https://example.com/{i}")),
+                attributes: json!({}),
+                confidence: 1.0,
+                provenance: Provenance::Rule,
+                state: "new".to_string(),
+                fingerprint: format!("fp-{i}"),
+                first_seen_at: "2026-12-23T11:00:00+08:00".to_string(),
+                last_seen_at: "2026-12-23T11:00:00+08:00".to_string(),
+            })
+            .collect();
+        let refs: Vec<&Finding> = items.iter().collect();
+        let msg = NotificationMessage::from_findings(
+            "b",
+            "Monitor",
+            "2026-12-23",
+            "2026-12-23T11:00:00+08:00",
+            &refs,
+        );
+
+        let tg = build_telegram_payload("123", &msg);
+        let tg_text = tg["text"].as_str().unwrap();
+        assert!(tg_text.chars().count() <= 3900);
+        assert_eq!(tg_text.matches("<b>").count(), tg_text.matches("</b>").count());
+        assert_eq!(tg_text.matches("<i>").count(), tg_text.matches("</i>").count());
+        assert_eq!(tg_text.matches("<a ").count(), tg_text.matches("</a>").count());
+
+        let discord = build_discord_payload(&msg);
+        let embed = &discord["embeds"][0];
+        let mut total = embed["title"].as_str().unwrap_or("").chars().count()
+            + embed["description"].as_str().unwrap_or("").chars().count()
+            + embed["footer"]["text"].as_str().unwrap_or("").chars().count();
+        for field in embed["fields"].as_array().unwrap() {
+            total += field["name"].as_str().unwrap_or("").chars().count()
+                + field["value"].as_str().unwrap_or("").chars().count();
+        }
+        assert!(total <= 6000, "discord embed total {total} exceeds 6000");
     }
 }

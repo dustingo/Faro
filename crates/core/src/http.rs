@@ -356,7 +356,13 @@ impl HttpClient {
                 preview
             ));
         }
-        serde_json::from_str(&text).with_context(|| format!("invalid JSON response from {raw_url}"))
+        if text.trim().is_empty() {
+            return Ok(Value::Null);
+        }
+        match serde_json::from_str(&text) {
+            Ok(val) => Ok(val),
+            Err(_) => Ok(Value::String(text)),
+        }
     }
 
     /// Check GitHub Releases (including prereleases, excluding drafts).

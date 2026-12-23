@@ -391,7 +391,7 @@ pub fn render_bot_content(
             .and_then(|v| v.as_array())
             .cloned()
             .unwrap_or_default();
-        for obs in &observations {
+        for (obs_idx, obs) in observations.iter().enumerate() {
             let sample_kind = obs
                 .get("kind")
                 .and_then(|v| v.as_str())
@@ -407,7 +407,7 @@ pub fn render_bot_content(
                                 .child(markdown_view(
                                     app,
                                     text,
-                                    &format!("obs-{}-{}", bot.id, run.id),
+                                    &format!("obs-{}-{}-{obs_idx}", bot.id, run.id),
                                     cx,
                                 ))
                                 .into_any_element(),

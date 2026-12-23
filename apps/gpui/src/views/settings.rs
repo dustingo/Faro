@@ -520,7 +520,7 @@ impl AppState {
                             .h(px(24.))
                             .px(px(8.))
                             .on_click(cx.listener(move |this, _ev, _window, cx| {
-                                if let Some(draft) = this.settings_draft.as_mut() {
+                                if let Some(draft) = this.ensure_settings_draft() {
                                     draft.agent_runtimes.retain(|r| r.id != id_remove);
                                 }
                                 this.remove_inputs_with_prefix(&format!("settings:rt:{}:", id_remove));

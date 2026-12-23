@@ -336,8 +336,9 @@ fn split_env_line(line: &str) -> Vec<String> {
             let rest: String = chars[j..].iter().collect();
             let seg: String = chars[start..i].iter().collect();
             let is_export_next = starts_export_assignment(&rest);
+            let seg_body = strip_export_prefix(seg.trim());
             let is_compact_pair =
-                !seg.chars().any(|c| c.is_whitespace()) && starts_valid_assignment(&rest);
+                !seg_body.chars().any(|c| c.is_whitespace()) && starts_valid_assignment(&rest);
             if seg.contains('=') && (is_export_next || is_compact_pair) {
                 out.push(seg.trim().to_string());
                 start = j;
@@ -531,6 +532,18 @@ mod tests {
         assert_eq!(
             parse_env_text("# comment\n\nA=1\nA=2", false).unwrap(),
             BTreeMap::from([("A".to_string(), "2".to_string())])
+        );
+        assert_eq!(
+            parse_env_text(
+                "export HTTPS_PROXY=http://127.0.0.1:7890 HTTP_PROXY=http://127.0.0.1:7890 NO_PROXY=localhost",
+                true
+            )
+            .unwrap(),
+            BTreeMap::from([
+                ("HTTPS_PROXY".to_string(), "http://127.0.0.1:7890".to_string()),
+                ("HTTP_PROXY".to_string(), "http://127.0.0.1:7890".to_string()),
+                ("NO_PROXY".to_string(), "localhost".to_string()),
+            ])
         );
     }
 

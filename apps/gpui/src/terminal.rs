@@ -395,6 +395,7 @@ impl TerminalSession {
         });
         self.cols = cols;
         self.rows = rows;
+        self.selection = None;
     }
 
     fn mode_flags(&self) -> TermMode {
@@ -404,6 +405,11 @@ impl TerminalSession {
     pub fn copy_selection(&self) -> Option<String> {
         let sel = self.selection?;
         let grid = self.term.grid();
+        let cols = grid.columns();
+        if cols == 0 {
+            return None;
+        }
+        let max_col = cols.saturating_sub(1);
         let (start, end) = if (sel.start.line.0, sel.start.column.0)
             <= (sel.end.line.0, sel.end.column.0)
         {
@@ -411,22 +417,29 @@ impl TerminalSession {
         } else {
             (sel.end, sel.start)
         };
+        let top = grid.topmost_line().0;
+        let bottom = grid.bottommost_line().0;
+        if end.line.0 < top || start.line.0 > bottom {
+            return None;
+        }
+        let clamped_start = start.line.0.max(top);
+        let clamped_end = end.line.0.min(bottom);
         let mut out = String::new();
-        for line_idx in start.line.0..=end.line.0 {
+        for line_idx in clamped_start..=clamped_end {
             let line = Line(line_idx);
             let row = &grid[line];
             let col_start = if line_idx == start.line.0 {
-                start.column.0
+                start.column.0.min(max_col)
             } else {
                 0
             };
             let col_end = if line_idx == end.line.0 {
-                end.column.0
+                end.column.0.min(max_col)
             } else {
-                grid.columns().saturating_sub(1)
+                max_col
             };
             let mut line_text = String::new();
-            for c in col_start..=col_end.min(grid.columns().saturating_sub(1)) {
+            for c in col_start..=col_end {
                 let cell = &row[Column(c)];
                 if cell
                     .flags
@@ -442,7 +455,7 @@ impl TerminalSession {
                 }
             }
             out.push_str(line_text.trim_end());
-            if line_idx != end.line.0 {
+            if line_idx != clamped_end {
                 out.push('\n');
             }
         }
@@ -2601,10 +2614,11 @@ impl EntityInputHandler for AppState {
 
     fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(run_id) = self.terminal_dock.as_ref().map(|d| d.run_id) {
-            if let Some(session) = self.terminal_ui.borrow_mut().session_for_run_mut(run_id) {
+            let mut ui = self.terminal_ui.borrow_mut();
+            if let Some(session) = ui.session_for_run_mut(run_id) {
                 if !session.preedit.is_empty() {
                     session.preedit.clear();
-                    self.terminal_ui.borrow_mut().mark_dirty();
+                    ui.mark_dirty();
                 }
             }
         }
@@ -2620,9 +2634,10 @@ impl EntityInputHandler for AppState {
         cx: &mut Context<Self>,
     ) {
         if let Some(run_id) = self.terminal_dock.as_ref().map(|d| d.run_id) {
-            if let Some(session) = self.terminal_ui.borrow_mut().session_for_run_mut(run_id) {
+            let mut ui = self.terminal_ui.borrow_mut();
+            if let Some(session) = ui.session_for_run_mut(run_id) {
                 session.preedit.clear();
-                self.terminal_ui.borrow_mut().mark_dirty();
+                ui.mark_dirty();
             }
         }
         if !new_text.is_empty() {
@@ -2643,9 +2658,10 @@ impl EntityInputHandler for AppState {
         cx: &mut Context<Self>,
     ) {
         if let Some(run_id) = self.terminal_dock.as_ref().map(|d| d.run_id) {
-            if let Some(session) = self.terminal_ui.borrow_mut().session_for_run_mut(run_id) {
+            let mut ui = self.terminal_ui.borrow_mut();
+            if let Some(session) = ui.session_for_run_mut(run_id) {
                 session.preedit = new_text.to_string();
-                self.terminal_ui.borrow_mut().mark_dirty();
+                ui.mark_dirty();
             }
         }
         window.notify_text_input_changed(&self.terminal_focus);

@@ -135,9 +135,9 @@ pub enum BridgeEvent {
     PtyBytes { session_id: String, bytes: Vec<u8> },
     PtyExit { session_id: String },
     UpdateChecked { silent: bool, result: Result<faro_core::http::ReleaseCheckResult, String> },
-    UpdateStage(faro_core::updater::UpdateStage),
-    UpdateInstallFailed(String),
-    UpdateReadyToRelaunch,
+    UpdateStage(u64, faro_core::updater::UpdateStage),
+    UpdateInstallFailed(u64, String),
+    UpdateReadyToRelaunch(u64),
     Toast(String),
 }
 
@@ -1026,8 +1026,10 @@ impl Bridge {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn install_update(
         &self,
+        request_id: u64,
         version: String,
         asset: faro_core::http::UpdateAsset,
         proxy_url: Option<String>,
@@ -1055,7 +1057,7 @@ impl Bridge {
                     &data_dir,
                     &version,
                     &asset,
-                    cancel,
+                    cancel.clone(),
                     |stage| {
                         let should_emit = match stage {
                             faro_core::updater::UpdateStage::Downloading { received, total } => {
@@ -1070,15 +1072,19 @@ impl Bridge {
                             _ => true,
                         };
                         if should_emit {
-                            let _ = tx_stage.try_send(BridgeEvent::UpdateStage(stage));
+                            let _ = tx_stage.try_send(BridgeEvent::UpdateStage(request_id, stage));
                         }
                     },
                 )
                 .await
                 .map_err(|e| format!("{e:#}"))?;
 
+                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Err("下载已取消".to_string());
+                }
                 let _ = tx
                     .send(BridgeEvent::UpdateStage(
+                        request_id,
                         faro_core::updater::UpdateStage::Applying,
                     ))
                     .await;
@@ -1090,10 +1096,10 @@ impl Bridge {
 
             match res {
                 Ok(()) => {
-                    let _ = tx.send(BridgeEvent::UpdateReadyToRelaunch).await;
+                    let _ = tx.send(BridgeEvent::UpdateReadyToRelaunch(request_id)).await;
                 }
                 Err(err) => {
-                    let _ = tx.send(BridgeEvent::UpdateInstallFailed(err)).await;
+                    let _ = tx.send(BridgeEvent::UpdateInstallFailed(request_id, err)).await;
                 }
             }
         });
