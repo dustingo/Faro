@@ -192,10 +192,17 @@ impl AppState {
             }
         }
         self.mark_bot_stopped(bot_id);
+        clear_pulse_if_phase(&mut self.node_pulse, bot_id, &["sending", "receiving"]);
+        sweep_stale_chain_state(
+            &mut self.active_relays,
+            &mut self.node_pulse,
+            &self.running_bots,
+        );
     }
 
     pub fn handle_progress_event(&mut self, ev: RunProgressEvent, _cx: &mut Context<Self>) {
         if ev.phase == "prepare" && !self.running_bots.contains(&ev.bot_id) {
+            clear_pulse_if_phase(&mut self.node_pulse, &ev.bot_id, &["sending", "done"]);
             self.mark_bot_running(&ev.bot_id, None);
         } else if ev.phase == "finished" && self.running_bots.contains(&ev.bot_id) {
             self.mark_bot_stopped(&ev.bot_id);
@@ -242,24 +249,34 @@ impl AppState {
                 self.run_logs.insert(ev.to_bot_id.clone(), Vec::new());
                 let from_id = ev.from_bot_id.clone();
                 delay(cx, 1450, move |this, cx| {
+                    let mut changed = false;
                     if let Some(cur) = this.active_relays.get_mut(&edge_key) {
                         if cur.ts == now && cur.phase == "relaying" {
                             cur.phase = "streaming".to_string();
-                            if this
-                                .node_pulse
-                                .get(&from_id)
-                                .map(|p| p.ts == now)
-                                .unwrap_or(false)
-                            {
-                                this.node_pulse.remove(&from_id);
-                            }
-                            this.touch_data();
-                            cx.notify();
+                            changed = true;
                         }
+                    }
+                    // Always clear the matching `sending` pulse on `from_id`, even if
+                    // `active_relays[edge_key]` already transitioned to `done`/`skipped`
+                    // because the downstream Bot finished or failed faster than 1450ms.
+                    if this
+                        .node_pulse
+                        .get(&from_id)
+                        .map(|p| p.ts == now)
+                        .unwrap_or(false)
+                    {
+                        this.node_pulse.remove(&from_id);
+                        changed = true;
+                    }
+                    if changed {
+                        this.touch_data();
+                        cx.notify();
                     }
                 });
             }
             "handoff_skipped" => {
+                clear_pulse_if_phase(&mut self.node_pulse, &ev.from_bot_id, &["sending"]);
+                clear_pulse_if_phase(&mut self.node_pulse, &ev.to_bot_id, &["receiving"]);
                 self.active_relays.insert(
                     edge_key.clone(),
                     ChainRelayState {
@@ -271,6 +288,7 @@ impl AppState {
                         ts: now,
                     },
                 );
+                self.touch_data();
                 let key = edge_key.clone();
                 delay(cx, 3500, move |this, cx| {
                     if this.active_relays.get(&key).map(|r| r.ts) == Some(now) {
@@ -285,24 +303,31 @@ impl AppState {
             }
             "bot_finished" => {
                 self.mark_bot_stopped(&ev.to_bot_id);
-                self.active_relays.insert(
-                    edge_key.clone(),
-                    ChainRelayState {
-                        from_bot_id: ev.from_bot_id.clone(),
-                        to_bot_id: ev.to_bot_id.clone(),
-                        phase: "done".to_string(),
-                        reason: ev.reason.clone(),
-                        item_count: ev.item_count,
-                        ts: now,
-                    },
-                );
-                self.node_pulse.insert(
-                    ev.to_bot_id.clone(),
-                    NodePulseState {
-                        phase: "done".to_string(),
-                        ts: now,
-                    },
-                );
+                clear_pulse_if_phase(&mut self.node_pulse, &ev.from_bot_id, &["sending"]);
+                let failed = ev.status.as_deref() == Some("failed");
+                if failed {
+                    self.active_relays.remove(&edge_key);
+                    self.node_pulse.remove(&ev.to_bot_id);
+                } else {
+                    self.active_relays.insert(
+                        edge_key.clone(),
+                        ChainRelayState {
+                            from_bot_id: ev.from_bot_id.clone(),
+                            to_bot_id: ev.to_bot_id.clone(),
+                            phase: "done".to_string(),
+                            reason: ev.reason.clone(),
+                            item_count: ev.item_count,
+                            ts: now,
+                        },
+                    );
+                    self.node_pulse.insert(
+                        ev.to_bot_id.clone(),
+                        NodePulseState {
+                            phase: "done".to_string(),
+                            ts: now,
+                        },
+                    );
+                }
                 if let Some(to_run_id) = ev.to_run_id.filter(|&id| id > 0) {
                     self.hydrating_runs.insert(ev.to_bot_id.clone(), to_run_id);
                     self.bridge.read_run(ev.to_bot_id.clone(), to_run_id);
@@ -321,29 +346,39 @@ impl AppState {
                         );
                     }
                 }
+                self.touch_data();
                 self.bridge.bootstrap();
                 self.bridge.refresh_entries();
-                        let key = edge_key.clone();
-                let to_id = ev.to_bot_id.clone();
-                delay(cx, 4200, move |this, cx| {
-                    let mut changed = false;
-                    if this.active_relays.get(&key).map(|r| r.ts) == Some(now) {
-                        this.active_relays.remove(&key);
-                        changed = true;
-                    }
-                    if this.node_pulse.get(&to_id).map(|p| p.ts) == Some(now) {
-                        self_node_pulse_remove(this, &to_id);
-                    }
-                    if changed {
-                        this.touch_data();
-                    }
-                    cx.notify();
-                });
+                if !failed {
+                    let key = edge_key.clone();
+                    let to_id = ev.to_bot_id.clone();
+                    delay(cx, 4200, move |this, cx| {
+                        let mut changed = false;
+                        if this.active_relays.get(&key).map(|r| r.ts) == Some(now) {
+                            this.active_relays.remove(&key);
+                            changed = true;
+                        }
+                        if this.node_pulse.get(&to_id).map(|p| p.ts) == Some(now) {
+                            self_node_pulse_remove(this, &to_id);
+                            changed = true;
+                        }
+                        if changed {
+                            this.touch_data();
+                        }
+                        cx.notify();
+                    });
+                }
             }
             "chain_completed" => {
+                sweep_stale_chain_state(
+                    &mut self.active_relays,
+                    &mut self.node_pulse,
+                    &self.running_bots,
+                );
+                self.touch_data();
                 self.bridge.bootstrap();
                 self.bridge.refresh_entries();
-                    }
+            }
             _ => {}
         }
     }
@@ -452,6 +487,12 @@ impl AppState {
         if self.active_bot().map(|b| b.id == bot_id).unwrap_or(false) {
             self.selected_snapshot = None;
         }
+        clear_pulse_if_phase(&mut self.node_pulse, bot_id, &["sending", "done"]);
+        self.active_relays.retain(|_, r| {
+            r.from_bot_id != bot_id
+                || ((r.phase == "relaying" || r.phase == "streaming")
+                    && self.running_bots.contains(&r.to_bot_id))
+        });
         self.mark_bot_running(bot_id, None);
         self.stopping_bots.remove(bot_id);
         self.run_logs.insert(bot_id.to_string(), Vec::new());
@@ -1636,4 +1677,109 @@ impl AppState {
 
 fn self_node_pulse_remove(this: &mut AppState, bot_id: &str) {
     this.node_pulse.remove(bot_id);
+}
+
+fn clear_pulse_if_phase(
+    node_pulse: &mut std::collections::HashMap<String, NodePulseState>,
+    bot_id: &str,
+    phases: &[&str],
+) {
+    if node_pulse
+        .get(bot_id)
+        .is_some_and(|p| phases.iter().any(|&ph| ph == p.phase))
+    {
+        node_pulse.remove(bot_id);
+    }
+}
+
+fn sweep_stale_chain_state(
+    active_relays: &mut std::collections::HashMap<String, ChainRelayState>,
+    node_pulse: &mut std::collections::HashMap<String, NodePulseState>,
+    running_bots: &std::collections::HashSet<String>,
+) {
+    active_relays.retain(|_, relay| {
+        if relay.phase == "relaying" || relay.phase == "streaming" {
+            running_bots.contains(&relay.to_bot_id)
+        } else {
+            true
+        }
+    });
+    let live_senders: std::collections::HashSet<&str> = active_relays
+        .values()
+        .filter(|r| r.phase == "relaying")
+        .map(|r| r.from_bot_id.as_str())
+        .collect();
+    let live_receivers: std::collections::HashSet<&str> = active_relays
+        .values()
+        .filter(|r| r.phase == "relaying" || r.phase == "streaming")
+        .map(|r| r.to_bot_id.as_str())
+        .collect();
+    let stale_pulses: Vec<String> = node_pulse
+        .iter()
+        .filter(|(bot_id, pulse)| match pulse.phase.as_str() {
+            "sending" => !live_senders.contains(bot_id.as_str()),
+            "receiving" => !live_receivers.contains(bot_id.as_str()),
+            _ => false,
+        })
+        .map(|(bot_id, _)| bot_id.clone())
+        .collect();
+    for id in stale_pulses {
+        node_pulse.remove(&id);
+    }
+}
+
+#[cfg(test)]
+mod chain_state_tests {
+    use super::*;
+    use std::collections::{HashMap, HashSet};
+
+    #[test]
+    fn sweep_stale_chain_state_clears_orphaned_sending_and_receiving_pulses() {
+        let mut relays = HashMap::new();
+        relays.insert(
+            "up->down".to_string(),
+            ChainRelayState {
+                from_bot_id: "up".into(),
+                to_bot_id: "down".into(),
+                phase: "relaying".into(),
+                reason: "test".into(),
+                item_count: 0,
+                ts: 1,
+            },
+        );
+        let mut pulses = HashMap::new();
+        pulses.insert(
+            "up".to_string(),
+            NodePulseState {
+                phase: "sending".into(),
+                ts: 1,
+            },
+        );
+        pulses.insert(
+            "down".to_string(),
+            NodePulseState {
+                phase: "receiving".into(),
+                ts: 1,
+            },
+        );
+        let running = HashSet::new();
+
+        sweep_stale_chain_state(&mut relays, &mut pulses, &running);
+        assert!(relays.is_empty());
+        assert!(pulses.is_empty());
+    }
+
+    #[test]
+    fn clear_pulse_if_phase_removes_sending_on_fast_downstream_finish() {
+        let mut pulses = HashMap::new();
+        pulses.insert(
+            "up".to_string(),
+            NodePulseState {
+                phase: "sending".into(),
+                ts: 100,
+            },
+        );
+        clear_pulse_if_phase(&mut pulses, "up", &["sending"]);
+        assert!(!pulses.contains_key("up"));
+    }
 }

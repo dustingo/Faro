@@ -399,28 +399,6 @@ pub async fn trigger_downstream_chains(
                 continue;
             }
 
-            let ctx =
-                build_chain_context(&parent_bot, &parent_run, root_run_id, next_depth, &reason);
-            emit_chain(
-                &on_chain,
-                ChainEvent {
-                    kind: "handoff_start".to_string(),
-                    root_run_id,
-                    from_bot_id: parent_bot.id.clone(),
-                    from_bot_name: parent_bot.name.clone(),
-                    to_bot_id: child.id.clone(),
-                    to_bot_name: child.name.clone(),
-                    from_run_id: parent_run.id,
-                    to_run_id: None,
-                    reason: reason.clone(),
-                    status: None,
-                    delta: None,
-                    item_count: ctx.item_count,
-                    depth: next_depth,
-                    ts: now_hms(),
-                },
-            );
-
             let Some(cancel) = controller.acquire_bot_with_cancel(&child.id) else {
                 emit_chain(
                     &on_chain,
@@ -443,6 +421,28 @@ pub async fn trigger_downstream_chains(
                 );
                 continue;
             };
+
+            let ctx =
+                build_chain_context(&parent_bot, &parent_run, root_run_id, next_depth, &reason);
+            emit_chain(
+                &on_chain,
+                ChainEvent {
+                    kind: "handoff_start".to_string(),
+                    root_run_id,
+                    from_bot_id: parent_bot.id.clone(),
+                    from_bot_name: parent_bot.name.clone(),
+                    to_bot_id: child.id.clone(),
+                    to_bot_name: child.name.clone(),
+                    from_run_id: parent_run.id,
+                    to_run_id: None,
+                    reason: reason.clone(),
+                    status: None,
+                    delta: None,
+                    item_count: ctx.item_count,
+                    depth: next_depth,
+                    ts: now_hms(),
+                },
+            );
 
             emit_chain(
                 &on_chain,

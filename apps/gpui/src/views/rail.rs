@@ -940,14 +940,14 @@ fn render_rail_node(
         current_attn > 0 || matches!(bot.last_status.as_deref(), Some("failed") | Some("partial"));
     let rail_state = if !bot.enabled && !is_running {
         "paused"
-    } else if pulse.map(|p| p.phase.as_str()) == Some("sending") {
-        "sending"
     } else if pulse.map(|p| p.phase.as_str()) == Some("receiving") {
         "receiving"
-    } else if pulse.map(|p| p.phase.as_str()) == Some("done") {
-        "done"
     } else if is_running {
         "running"
+    } else if pulse.map(|p| p.phase.as_str()) == Some("sending") {
+        "sending"
+    } else if pulse.map(|p| p.phase.as_str()) == Some("done") {
+        "done"
     } else if has_current_issue {
         "attention"
     } else {
