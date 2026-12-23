@@ -206,10 +206,33 @@ SHA_FILE="${OUTPUT_DMG}.sha256"
 )
 
 bash "$ROOT_DIR/scripts/verify-dmg.sh" "$APP_PATH" "$OUTPUT_DMG"
+
+if [ "${PUBLIC_RELEASE:-0}" = 1 ]; then
+  echo "==> Stapling notarization ticket onto ${APP_PATH}..."
+  xcrun stapler staple "$APP_PATH"
+  xcrun stapler validate "$APP_PATH"
+fi
+
+OUTPUT_ZIP="${OUTPUT_DMG%.dmg}.app.zip"
+ZIP_BASENAME="$(basename "$OUTPUT_ZIP")"
+ZIP_SHA_FILE="${OUTPUT_ZIP}.sha256"
+rm -f "$OUTPUT_ZIP" "$ZIP_SHA_FILE"
+echo "==> Creating in-app update archive ($OUTPUT_ZIP)..."
+ditto -c -k --sequesterRsrc --keepParent "$APP_PATH" "$OUTPUT_ZIP"
+(
+  cd "$OUTPUT_DIR"
+  shasum -a 256 "$ZIP_BASENAME" > "${ZIP_BASENAME}.sha256"
+  shasum -a 256 -c "${ZIP_BASENAME}.sha256" >/dev/null
+)
+
 DMG_SIZE="$(du -sh "$OUTPUT_DMG" | awk '{print $1}')"
 SHA_VALUE="$(awk '{print $1}' "$SHA_FILE")"
+ZIP_SIZE="$(du -sh "$OUTPUT_ZIP" | awk '{print $1}')"
+ZIP_SHA_VALUE="$(awk '{print $1}' "$ZIP_SHA_FILE")"
 
 echo ""
-echo "PASS: DMG package ready"
-echo "  DMG:     $OUTPUT_DMG ($DMG_SIZE)"
-echo "  SHA-256: $SHA_VALUE ($SHA_FILE)"
+echo "PASS: DMG and in-app update archive ready"
+echo "  DMG:         $OUTPUT_DMG ($DMG_SIZE)"
+echo "  DMG SHA-256: $SHA_VALUE ($SHA_FILE)"
+echo "  ZIP:         $OUTPUT_ZIP ($ZIP_SIZE)"
+echo "  ZIP SHA-256: $ZIP_SHA_VALUE ($ZIP_SHA_FILE)"

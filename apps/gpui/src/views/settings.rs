@@ -765,90 +765,260 @@ impl AppState {
                 )
             })
             .child({
+                let auto_check = self.prefs.auto_check_updates;
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .py(px(7.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .text_color(pal.ink)
+                                    .child(t_en(lang, "启动时检查更新", "Check for updates on startup")),
+                            )
+                            .child(ui::hint_text(
+                                t_en(
+                                    lang,
+                                    "启动时检查一次 GitHub Releases，检测到新版本后仅在侧栏轻提示，不会自动重启。",
+                                    "Checks GitHub Releases once on launch and shows a quiet sidebar badge when a new version is available.",
+                                ),
+                                &pal,
+                            )),
+                    )
+                    .child(
+                        ui::switch_control("glob-auto-check-updates", auto_check, &pal).on_click(
+                            cx.listener(move |this, _ev, _window, cx| {
+                                this.prefs.auto_check_updates = !auto_check;
+                                this.prefs.save_async(&this.paths.data_dir);
+                                cx.notify();
+                            }),
+                        ),
+                    )
+            })
+            .child({
                 let current_ver = env!("CARGO_PKG_VERSION");
                 let tz_label = faro_core::config::local_tz_label();
                 let checking = self.update_checking;
                 let update_res = self.update_result.clone();
+                let install_state = self.update_install.clone();
+                let eligibility = self.update_eligibility.clone();
+                let is_installing = matches!(
+                    install_state,
+                    crate::state::UpdateInstallState::Downloading { .. }
+                        | crate::state::UpdateInstallState::Verifying
+                        | crate::state::UpdateInstallState::Extracting
+                        | crate::state::UpdateInstallState::Applying
+                );
+                let is_eligible = matches!(
+                    eligibility,
+                    faro_core::updater::UpdateEligibility::Eligible { .. }
+                );
+
                 let mut actions = div().flex().items_center().gap(px(8.));
-                if let Some(Ok(ref r)) = update_res {
-                    if r.update_available {
-                        let url = r.release_url.clone();
+                match &install_state {
+                    crate::state::UpdateInstallState::Downloading { .. } => {
                         actions = actions.child(
                             ui::button(
-                                "btn-open-release-url",
-                                t_en(lang, "前往下载", "Download"),
+                                "btn-cancel-update",
+                                t_en(lang, "取消下载", "Cancel"),
                                 &pal,
-                                ui::BtnKind::Primary,
+                                ui::BtnKind::Normal,
                                 false,
                             )
-                            .on_click(cx.listener(move |_this, _ev, _window, cx| {
-                                cx.open_url(&url);
+                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                this.cancel_self_update(cx);
+                            })),
+                        );
+                    }
+                    crate::state::UpdateInstallState::Verifying
+                    | crate::state::UpdateInstallState::Extracting
+                    | crate::state::UpdateInstallState::Applying => {}
+                    crate::state::UpdateInstallState::Idle
+                    | crate::state::UpdateInstallState::Failed(_) => {
+                        if let Some(Ok(ref r)) = update_res {
+                            if r.update_available {
+                                let url = r.release_url.clone();
+                                if is_eligible && r.asset.is_some() {
+                                    actions = actions
+                                        .child(
+                                            ui::button(
+                                                "btn-install-update",
+                                                t_en(lang, "立即更新并重启", "Update & Restart"),
+                                                &pal,
+                                                ui::BtnKind::Primary,
+                                                false,
+                                            )
+                                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                                this.start_self_update(cx);
+                                            })),
+                                        )
+                                        .child(
+                                            ui::button(
+                                                "btn-open-release-url",
+                                                t_en(lang, "Release 页", "Release notes"),
+                                                &pal,
+                                                ui::BtnKind::Normal,
+                                                false,
+                                            )
+                                            .on_click(cx.listener(move |_this, _ev, _window, cx| {
+                                                cx.open_url(&url);
+                                            })),
+                                        );
+                                } else {
+                                    actions = actions.child(
+                                        ui::button(
+                                            "btn-open-release-url",
+                                            t_en(lang, "前往下载", "Download"),
+                                            &pal,
+                                            ui::BtnKind::Primary,
+                                            false,
+                                        )
+                                        .on_click(cx.listener(move |_this, _ev, _window, cx| {
+                                            cx.open_url(&url);
+                                        })),
+                                    );
+                                }
+                            }
+                        }
+                        actions = actions.child(
+                            ui::button(
+                                "btn-check-updates",
+                                if checking {
+                                    t_en(lang, "检查中…", "Checking…")
+                                } else {
+                                    t_en(lang, "检查更新", "Check for updates")
+                                },
+                                &pal,
+                                ui::BtnKind::Normal,
+                                checking || is_installing,
+                            )
+                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                this.trigger_update_check(false);
+                                cx.notify();
                             })),
                         );
                     }
                 }
-                actions = actions.child(
-                    ui::button(
-                        "btn-check-updates",
-                        if checking {
-                            t_en(lang, "检查中…", "Checking…")
-                        } else {
-                            t_en(lang, "检查更新", "Check for updates")
-                        },
-                        &pal,
-                        ui::BtnKind::Normal,
-                        checking,
-                    )
-                    .on_click(cx.listener(|this, _ev, _window, cx| {
-                        if this.update_checking {
-                            return;
-                        }
-                        this.update_checking = true;
-                        this.update_result = None;
-                        let (proxy, allow_private, proxy_filters) = this
-                            .settings
-                            .as_ref()
-                            .map(|s| {
-                                (
-                                    (!s.egress_proxy_url.trim().is_empty())
-                                        .then(|| s.egress_proxy_url.clone()),
-                                    s.allow_private_network,
-                                    s.proxy_filters_destinations,
-                                )
-                            })
-                            .unwrap_or((None, false, false));
-                        this.bridge.check_for_updates(
-                            env!("CARGO_PKG_VERSION").to_string(),
-                            proxy,
-                            allow_private,
-                            proxy_filters,
-                        );
-                        cx.notify();
-                    })),
-                );
 
-                let status_line: Option<(String, gpui::Rgba)> = match &update_res {
-                    Some(Ok(r)) if r.update_available => Some((
-                        if lang == crate::i18n::UiLanguage::En {
-                            format!("New version available: v{}", r.latest)
+                let progress_ratio: Option<f32> = match &install_state {
+                    crate::state::UpdateInstallState::Downloading { received, total }
+                        if *total > 0 =>
+                    {
+                        Some((*received as f32 / *total as f32).clamp(0.0, 1.0))
+                    }
+                    _ => None,
+                };
+
+                let status_line: Option<(String, gpui::Rgba)> = match &install_state {
+                    crate::state::UpdateInstallState::Downloading { received, total } => {
+                        let rec_mb = *received as f64 / (1024.0 * 1024.0);
+                        let msg = if *total > 0 {
+                            let tot_mb = *total as f64 / (1024.0 * 1024.0);
+                            let pct = ((*received as f64 / *total as f64) * 100.0).min(100.0);
+                            if lang == crate::i18n::UiLanguage::En {
+                                format!("Downloading update… {pct:.0}% ({rec_mb:.1} / {tot_mb:.1} MB)")
+                            } else {
+                                format!("正在下载更新… {pct:.0}%（{rec_mb:.1} / {tot_mb:.1} MB）")
+                            }
+                        } else if lang == crate::i18n::UiLanguage::En {
+                            format!("Downloading update… {rec_mb:.1} MB")
                         } else {
-                            format!("发现新版本：v{}", r.latest)
-                        },
-                        pal.amber,
+                            format!("正在下载更新… {rec_mb:.1} MB")
+                        };
+                        Some((msg, pal.sky))
+                    }
+                    crate::state::UpdateInstallState::Verifying => Some((
+                        t_en(
+                            lang,
+                            "正在校验 SHA-256、代码签名与公证票据…",
+                            "Verifying SHA-256, code signature, and notarization…",
+                        )
+                        .to_string(),
+                        pal.sky,
                     )),
-                    Some(Ok(_)) => Some((
-                        t_en(lang, "当前已是最新版本", "You are on the latest version").to_string(),
+                    crate::state::UpdateInstallState::Extracting => Some((
+                        t_en(lang, "正在解压更新包…", "Extracting update bundle…").to_string(),
+                        pal.sky,
+                    )),
+                    crate::state::UpdateInstallState::Applying => Some((
+                        t_en(
+                            lang,
+                            "校验通过，正在原地替换应用并重启…",
+                            "Verified. Applying update and relaunching…",
+                        )
+                        .to_string(),
                         pal.ok,
                     )),
-                    Some(Err(err)) => Some((
+                    crate::state::UpdateInstallState::Failed(err) => Some((
                         if lang == crate::i18n::UiLanguage::En {
-                            format!("Update check failed: {err}")
+                            format!("Update failed: {err}")
                         } else {
-                            format!("检查更新失败：{err}")
+                            format!("更新失败：{err}")
                         },
                         pal.crit,
                     )),
-                    None => None,
+                    crate::state::UpdateInstallState::Idle => match &update_res {
+                        Some(Ok(r)) if r.update_available => Some((
+                            if lang == crate::i18n::UiLanguage::En {
+                                format!("New version available: v{}", r.latest)
+                            } else {
+                                format!("发现新版本：v{}", r.latest)
+                            },
+                            pal.amber,
+                        )),
+                        Some(Ok(_)) => Some((
+                            t_en(lang, "当前已是最新版本", "You are on the latest version")
+                                .to_string(),
+                            pal.ok,
+                        )),
+                        Some(Err(err)) => Some((
+                            if lang == crate::i18n::UiLanguage::En {
+                                format!("Update check failed: {err}")
+                            } else {
+                                format!("检查更新失败：{err}")
+                            },
+                            pal.crit,
+                        )),
+                        None => None,
+                    },
+                };
+
+                let fallback_reason: Option<String> = match (&install_state, &update_res) {
+                    (
+                        crate::state::UpdateInstallState::Idle,
+                        Some(Ok(r)),
+                    ) if r.update_available => {
+                        if r.asset.is_none() {
+                            Some(
+                                t_en(
+                                    lang,
+                                    "该版本未附带 .app.zip 在线更新包，请点击「前往下载」手动安装。",
+                                    "This release has no .app.zip archive for in-app updates; download manually.",
+                                )
+                                .to_string(),
+                            )
+                        } else if let faro_core::updater::UpdateEligibility::Ineligible {
+                            reason_zh,
+                            reason_en,
+                        } = &eligibility
+                        {
+                            Some(if lang == crate::i18n::UiLanguage::En {
+                                reason_en.clone()
+                            } else {
+                                reason_zh.clone()
+                            })
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
                 };
 
                 div()
@@ -861,7 +1031,8 @@ impl AppState {
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(2.))
+                            .gap(px(3.))
+                            .flex_1()
                             .min_w(px(0.))
                             .child(
                                 div()
@@ -875,9 +1046,9 @@ impl AppState {
                                     .text_size(px(12.))
                                     .text_color(pal.ink_muted)
                                     .child(if lang == crate::i18n::UiLanguage::En {
-                                        format!("Faro v{current_ver} · Local timezone {tz_label} · Manual check only")
+                                        format!("Faro v{current_ver} · Local timezone {tz_label} · GitHub Releases")
                                     } else {
-                                        format!("Faro v{current_ver} · 本地时区 {tz_label} · 仅手动检查，无后台上报")
+                                        format!("Faro v{current_ver} · 本地时区 {tz_label} · GitHub Releases")
                                     }),
                             )
                             .when_some(status_line, |this, (msg, color)| {
@@ -887,6 +1058,28 @@ impl AppState {
                                         .text_color(color)
                                         .child(msg),
                                 )
+                            })
+                            .when_some(progress_ratio, |this, ratio| {
+                                let fill_w = (ratio * 240.0).max(4.0);
+                                this.child(
+                                    div()
+                                        .w(px(240.))
+                                        .h(px(5.))
+                                        .mt(px(2.))
+                                        .rounded(px(99.))
+                                        .bg(pal.well_bg)
+                                        .overflow_hidden()
+                                        .child(
+                                            div()
+                                                .h_full()
+                                                .w(px(fill_w))
+                                                .rounded(px(99.))
+                                                .bg(pal.sky),
+                                        ),
+                                )
+                            })
+                            .when_some(fallback_reason, |this, note| {
+                                this.child(ui::hint_text(note, &pal))
                             }),
                     )
                     .child(actions)

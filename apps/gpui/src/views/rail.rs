@@ -409,13 +409,92 @@ pub fn render_rail(
         .overflow_y_scrollbar()
         .id("rail-bots-scroll");
 
+    let update_available_ver = app
+        .update_result
+        .as_ref()
+        .and_then(|r| r.as_ref().ok())
+        .filter(|r| r.update_available)
+        .map(|r| r.latest.clone());
+
     let footer = div()
         .flex()
         .flex_col()
-        .gap(px(2.))
+        .gap(px(4.))
         .p(px(8.))
         .border_t_1()
         .border_color(pal.hairline)
+        .when_some(
+            update_available_ver.filter(|_| !app.update_banner_dismissed),
+            |this, ver| {
+                this.child(
+                    div()
+                        .id("rail-update-notice")
+                        .w_full()
+                        .px(px(10.))
+                        .py(px(7.))
+                        .rounded(px(9.))
+                        .bg(pal.amber_tint)
+                        .border_1()
+                        .border_color(pal.hairline_strong)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(pal.hover_bg))
+                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                            this.settings_section = "general".to_string();
+                            this.navigate(CenterMode::Settings, cx);
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(7.))
+                                .min_w(px(0.))
+                                .flex_1()
+                                .child(
+                                    div()
+                                        .w(px(7.))
+                                        .h(px(7.))
+                                        .rounded(px(99.))
+                                        .bg(pal.amber)
+                                        .flex_shrink_0(),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(pal.ink)
+                                        .truncate()
+                                        .child(if lang == UiLanguage::En {
+                                            format!("Update available · v{ver}")
+                                        } else {
+                                            format!("发现新版本 · v{ver}")
+                                        }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("rail-update-dismiss")
+                                .w(px(18.))
+                                .h(px(18.))
+                                .rounded(px(5.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(pal.active_bg))
+                                .child(icons::icon("x", 11., pal.ink_muted))
+                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                    cx.stop_propagation();
+                                    this.update_banner_dismissed = true;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            },
+        )
         .child(
             div()
                 .id("rail-settings")

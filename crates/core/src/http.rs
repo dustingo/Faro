@@ -1,5 +1,8 @@
 use std::collections::HashMap;
+use std::io::Write as _;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -9,6 +12,7 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, CONTENT_TYPE, 
 use reqwest::{redirect::Policy, Client, Proxy, Response};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
+use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 use tokio::net::lookup_host;
 use url::Url;
@@ -355,7 +359,7 @@ impl HttpClient {
         serde_json::from_str(&text).with_context(|| format!("invalid JSON response from {raw_url}"))
     }
 
-    /// Check GitHub Releases (including prereleases, excluding drafts) on user demand.
+    /// Check GitHub Releases (including prereleases, excluding drafts).
     pub async fn check_github_release(
         &self,
         repo: &str,
@@ -363,13 +367,136 @@ impl HttpClient {
     ) -> Result<ReleaseCheckResult> {
         let url = format!("https://api.github.com/repos/{repo}/releases?per_page=15");
         let releases: Vec<GitHubRelease> = self
-            .get_json(
-                &url,
-                &[("accept", "application/vnd.github+json")],
-            )
+            .get_json(&url, &[("accept", "application/vnd.github+json")])
             .await?;
         Ok(evaluate_github_releases(repo, current_version, &releases))
     }
+
+    /// Stream a GitHub Release asset to `dest_path`, restricting every redirect hop to
+    /// GitHub release hosts over HTTPS while computing SHA-256 and reporting progress.
+    pub async fn download_github_asset<F>(
+        &self,
+        raw_url: &str,
+        dest_path: &Path,
+        max_bytes: u64,
+        cancel: Option<&Arc<AtomicBool>>,
+        mut on_progress: F,
+    ) -> Result<(u64, String)>
+    where
+        F: FnMut(u64, u64),
+    {
+        let mut current_url = self.checked_github_release_url(raw_url)?;
+        let mut headers = HeaderMap::new();
+        headers.insert(USER_AGENT, HeaderValue::from_static(DEFAULT_USER_AGENT));
+        headers.insert(ACCEPT, HeaderValue::from_static("application/octet-stream"));
+
+        let mut resp = None;
+        for _hop in 0..=6 {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err(anyhow!("下载已取消"));
+            }
+            let r = self
+                .client
+                .get(current_url.clone())
+                .headers(headers.clone())
+                .timeout(self.timeout)
+                .send()
+                .await
+                .with_context(|| format!("request failed for {current_url}"))?;
+            let status = r.status();
+            if status.is_redirection() {
+                let loc = r
+                    .headers()
+                    .get("location")
+                    .and_then(|v| v.to_str().ok())
+                    .ok_or_else(|| anyhow!("redirect without location header"))?;
+                let next_raw = current_url.join(loc)?;
+                let next = self.checked_github_release_url(next_raw.as_str())?;
+                strip_redirect_credentials(&mut headers, &current_url, &next);
+                current_url = next;
+                continue;
+            }
+            resp = Some(r);
+            break;
+        }
+        let mut resp = resp.ok_or_else(|| anyhow!("too many redirects for {raw_url}"))?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(anyhow!("HTTP {} from {}", status.as_u16(), resp.url()));
+        }
+        let total_bytes = resp.content_length().unwrap_or(0);
+        if total_bytes > max_bytes {
+            return Err(anyhow!(
+                "update asset size ({total_bytes} bytes) exceeds limit ({max_bytes} bytes)"
+            ));
+        }
+
+        if let Some(parent) = dest_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut file = std::fs::File::create(dest_path)
+            .with_context(|| format!("failed to create {}", dest_path.display()))?;
+        let mut hasher = Sha256::new();
+        let mut received: u64 = 0;
+        on_progress(0, total_bytes);
+
+        while let Some(chunk) = resp.chunk().await? {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                drop(file);
+                let _ = std::fs::remove_file(dest_path);
+                return Err(anyhow!("下载已取消"));
+            }
+            let next_received = received.saturating_add(chunk.len() as u64);
+            if next_received > max_bytes {
+                drop(file);
+                let _ = std::fs::remove_file(dest_path);
+                return Err(anyhow!(
+                    "update download exceeded limit ({max_bytes} bytes)"
+                ));
+            }
+            file.write_all(&chunk)?;
+            hasher.update(&chunk);
+            received = next_received;
+            on_progress(received, total_bytes);
+        }
+        file.flush()?;
+        let digest = hex::encode(hasher.finalize());
+        Ok((received, digest))
+    }
+
+    fn checked_github_release_url(&self, raw_url: &str) -> Result<Url> {
+        let url = self.checked_url(raw_url)?;
+        if !is_allowed_github_release_url(&url) {
+            return Err(anyhow!(
+                "blocked non-GitHub update URL: {}",
+                url.host_str().unwrap_or("<unknown>")
+            ));
+        }
+        Ok(url)
+    }
+}
+
+pub fn is_allowed_github_release_url(url: &Url) -> bool {
+    if url.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let h = host.to_ascii_lowercase();
+    h == "github.com"
+        || h == "api.github.com"
+        || h == "githubusercontent.com"
+        || h.ends_with(".githubusercontent.com")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateAsset {
+    pub name: String,
+    pub download_url: String,
+    pub sha256_url: Option<String>,
+    pub api_sha256: Option<String>,
+    pub size: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -378,6 +505,8 @@ pub struct ReleaseCheckResult {
     pub latest: String,
     pub update_available: bool,
     pub release_url: String,
+    pub release_notes: String,
+    pub asset: Option<UpdateAsset>,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -388,6 +517,22 @@ struct GitHubRelease {
     html_url: String,
     #[serde(default)]
     draft: bool,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    assets: Vec<GitHubReleaseAsset>,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+struct GitHubReleaseAsset {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    browser_download_url: String,
+    #[serde(default)]
+    size: u64,
+    #[serde(default)]
+    digest: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -463,10 +608,69 @@ pub fn compare_semver(a: &str, b: &str) -> std::cmp::Ordering {
     }
 }
 
+fn current_macos_arch() -> &'static str {
+    match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        "x86_64" => "x86_64",
+        other => other,
+    }
+}
+
+fn normalize_api_sha256(digest: Option<&str>) -> Option<String> {
+    let raw = digest?.trim();
+    let hex_part = raw
+        .strip_prefix("sha256:")
+        .or_else(|| raw.strip_prefix("SHA256:"))
+        .unwrap_or(raw)
+        .trim();
+    if hex_part.len() == 64 && hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(hex_part.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn select_update_asset(assets: &[GitHubReleaseAsset], arch: &str) -> Option<UpdateAsset> {
+    let preferred_suffix = format!("-{arch}.app.zip").to_ascii_lowercase();
+    let universal_suffix = "-universal.app.zip";
+    let picked = assets
+        .iter()
+        .find(|a| a.name.to_ascii_lowercase().ends_with(&preferred_suffix))
+        .or_else(|| {
+            assets
+                .iter()
+                .find(|a| a.name.to_ascii_lowercase().ends_with(universal_suffix))
+        })?;
+    if picked.browser_download_url.trim().is_empty() {
+        return None;
+    }
+    let sha_name = format!("{}.sha256", picked.name);
+    let sha256_url = assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case(&sha_name) && !a.browser_download_url.trim().is_empty())
+        .map(|a| a.browser_download_url.clone());
+    Some(UpdateAsset {
+        name: picked.name.clone(),
+        download_url: picked.browser_download_url.clone(),
+        sha256_url,
+        api_sha256: normalize_api_sha256(picked.digest.as_deref()),
+        size: picked.size,
+    })
+}
+
 fn evaluate_github_releases(
     repo: &str,
     current_version: &str,
     releases: &[GitHubRelease],
+) -> ReleaseCheckResult {
+    evaluate_github_releases_for_arch(repo, current_version, releases, current_macos_arch())
+}
+
+fn evaluate_github_releases_for_arch(
+    repo: &str,
+    current_version: &str,
+    releases: &[GitHubRelease],
+    arch: &str,
 ) -> ReleaseCheckResult {
     let current = current_version.trim().trim_start_matches(['v', 'V']).to_string();
     let best = releases
@@ -483,11 +687,15 @@ fn evaluate_github_releases(
             } else {
                 rel.html_url.clone()
             };
+            let asset = select_update_asset(&rel.assets, arch);
+            let release_notes = rel.body.trim().chars().take(600).collect();
             ReleaseCheckResult {
                 current,
                 latest,
                 update_available,
                 release_url,
+                release_notes,
+                asset,
             }
         }
         None => ReleaseCheckResult {
@@ -495,6 +703,8 @@ fn evaluate_github_releases(
             current,
             update_available: false,
             release_url: format!("https://github.com/{repo}/releases"),
+            release_notes: String::new(),
+            asset: None,
         },
     }
 }
@@ -559,25 +769,63 @@ mod tests {
                 tag_name: "v0.4.0".into(),
                 html_url: "https://github.com/dustingo/Faro/releases/tag/v0.4.0".into(),
                 draft: true,
+                body: String::new(),
+                assets: vec![],
             },
             GitHubRelease {
                 tag_name: "v0.3.0-beta.2".into(),
                 html_url: "https://github.com/dustingo/Faro/releases/tag/v0.3.0-beta.2".into(),
                 draft: false,
+                body: "Bug fixes".into(),
+                assets: vec![
+                    GitHubReleaseAsset {
+                        name: "Faro-0.3.0-beta.2-arm64.app.zip".into(),
+                        browser_download_url:
+                            "https://github.com/dustingo/Faro/releases/download/v0.3.0-beta.2/Faro-0.3.0-beta.2-arm64.app.zip"
+                                .into(),
+                        size: 12_345_678,
+                        digest: Some(format!("sha256:{}", "a".repeat(64))),
+                    },
+                    GitHubReleaseAsset {
+                        name: "Faro-0.3.0-beta.2-arm64.app.zip.sha256".into(),
+                        browser_download_url:
+                            "https://github.com/dustingo/Faro/releases/download/v0.3.0-beta.2/Faro-0.3.0-beta.2-arm64.app.zip.sha256"
+                                .into(),
+                        size: 98,
+                        digest: None,
+                    },
+                ],
             },
             GitHubRelease {
                 tag_name: "v0.3.0-beta.1".into(),
                 html_url: "https://github.com/dustingo/Faro/releases/tag/v0.3.0-beta.1".into(),
                 draft: false,
+                body: String::new(),
+                assets: vec![],
             },
         ];
-        let res = evaluate_github_releases("dustingo/Faro", "0.3.0-beta.1", &releases);
+        let res = evaluate_github_releases_for_arch("dustingo/Faro", "0.3.0-beta.1", &releases, "arm64");
         assert!(res.update_available);
         assert_eq!(res.latest, "0.3.0-beta.2");
         assert!(res.release_url.ends_with("v0.3.0-beta.2"));
+        let asset = res.asset.expect("arm64 app.zip asset");
+        assert_eq!(asset.name, "Faro-0.3.0-beta.2-arm64.app.zip");
+        assert!(asset.sha256_url.as_deref().unwrap().ends_with(".app.zip.sha256"));
+        assert_eq!(asset.api_sha256.as_deref(), Some("a".repeat(64).as_str()));
 
         let empty = evaluate_github_releases("dustingo/Faro", "0.3.0-beta.1", &[]);
         assert!(!empty.update_available);
         assert_eq!(empty.latest, "0.3.0-beta.1");
+        assert!(empty.asset.is_none());
+
+        assert!(is_allowed_github_release_url(
+            &Url::parse("https://objects.githubusercontent.com/github-production-release-asset/1").unwrap()
+        ));
+        assert!(!is_allowed_github_release_url(
+            &Url::parse("http://github.com/dustingo/Faro").unwrap()
+        ));
+        assert!(!is_allowed_github_release_url(
+            &Url::parse("https://evil-github.com/a.zip").unwrap()
+        ));
     }
 }

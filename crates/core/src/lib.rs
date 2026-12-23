@@ -18,6 +18,7 @@ mod recurrence;
 pub mod runtime;
 pub mod scheduler;
 pub mod tools;
+pub mod updater;
 
 pub use chain::{
     should_trigger_downstream, trigger_downstream_chains, validate_chain_trigger, ChainCallback,

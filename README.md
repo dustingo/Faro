@@ -59,7 +59,7 @@ Each Bot chooses its own runner or model independently. Keep checks on local she
 
 ## Quiet by default, private by design
 
-- **Stays on your machine, zero telemetry**: No cloud relay and no analytics tracking. Every run report, setting, and follow-up session stays strictly on your own device (update checks in Settings run only when clicked).
+- **Stays on your machine, zero telemetry**: No cloud relay and no analytics tracking. Every run report, setting, and follow-up session stays strictly on your own device (Faro checks GitHub Releases once on launch to show a quiet sidebar update badge—toggleable in Settings—and supports verified one-click in-app updates via GitHub Releases).
 - **Always watching in the background**: Runs in your system's local timezone on your schedule. Closing the main window leaves Faro active in the macOS menu bar, toggle **Launch at login** in Settings to start automatically, or run `faro daemon` on a headless host.
 - **Structured cards and quiet-by-default routing**: Send native interactive cards to Feishu, DingTalk ActionCards, Slack Block Kit, Discord Embeds, Telegram, Bark (iOS push), and Tuitui, colored Markdown to WeCom, structured payloads to generic webhooks, and local Markdown logs. Each Bot can run in alert-only mode (severity threshold, AI self-assessed alert severity, per-rule cooldown, and content-fingerprint deduplication) or every-run daily digest mode (delivering healthy checks and AI reports, with optional daily deduplication and unchanged-delta silencing).
 - **Secrets stay out of plain files**: Credentials are injected into memory only when a Bot starts and redacted automatically from logs and exports.

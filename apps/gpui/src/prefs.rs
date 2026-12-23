@@ -91,7 +91,11 @@ pub struct FollowUpPref {
     pub runtime_id: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GuiPrefs {
     pub theme: Option<String>,
@@ -100,8 +104,26 @@ pub struct GuiPrefs {
     pub inspector_width: f32,
     pub follow_up_split_ratio: f32,
     pub terminal_font_size: f32,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
     pub recent_models: Vec<LocalModel>,
     pub last_follow_up: Option<FollowUpPref>,
+}
+
+impl Default for GuiPrefs {
+    fn default() -> Self {
+        Self {
+            theme: None,
+            language: None,
+            notices: "off".to_string(),
+            inspector_width: 344.0,
+            follow_up_split_ratio: 0.40,
+            terminal_font_size: 14.0,
+            auto_check_updates: true,
+            recent_models: Vec::new(),
+            last_follow_up: None,
+        }
+    }
 }
 
 impl GuiPrefs {
@@ -195,6 +217,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(prefs.notices, "off");
+        assert!(prefs.auto_check_updates);
     }
 
     #[test]

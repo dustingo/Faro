@@ -254,6 +254,20 @@ impl Default for EventEffects {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum UpdateInstallState {
+    #[default]
+    Idle,
+    Downloading {
+        received: u64,
+        total: u64,
+    },
+    Verifying,
+    Extracting,
+    Applying,
+    Failed(String),
+}
+
 pub struct AppState {
     pub bridge: Bridge,
     pub paths: crate::models::RuntimePaths,
@@ -366,7 +380,12 @@ pub struct AppState {
     pub textarea_heights: HashMap<String, f32>,
     pub launch_at_login: bool,
     pub update_checking: bool,
+    pub startup_update_checked: bool,
+    pub update_banner_dismissed: bool,
     pub update_result: Option<Result<faro_core::http::ReleaseCheckResult, String>>,
+    pub update_eligibility: faro_core::updater::UpdateEligibility,
+    pub update_install: UpdateInstallState,
+    pub update_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     activity_wake_tx: async_channel::Sender<()>,
     toast_wake_tx: async_channel::Sender<()>,
 }
@@ -546,7 +565,12 @@ impl AppState {
             textarea_heights: HashMap::new(),
             launch_at_login: crate::launch_agent::is_enabled(),
             update_checking: false,
+            startup_update_checked: false,
+            update_banner_dismissed: false,
             update_result: None,
+            update_eligibility: faro_core::updater::inspect_current_app(),
+            update_install: UpdateInstallState::Idle,
+            update_cancel: None,
             activity_wake_tx,
             toast_wake_tx,
         };
@@ -698,11 +722,93 @@ impl AppState {
     }
 
     pub fn start_background(&self) {
+        self.bridge.cleanup_stale_updates();
         self.bridge.start_scheduler_loop();
         self.bridge.start_pty_gc();
         self.bridge.bootstrap();
         self.bridge.refresh_entries();
         self.bridge.detect_agent_clis();
+    }
+
+    pub fn update_proxy_settings(&self) -> (Option<String>, bool, bool) {
+        self.settings
+            .as_ref()
+            .map(|s| {
+                (
+                    (!s.egress_proxy_url.trim().is_empty()).then(|| s.egress_proxy_url.clone()),
+                    s.allow_private_network,
+                    s.proxy_filters_destinations,
+                )
+            })
+            .unwrap_or((None, false, false))
+    }
+
+    pub fn trigger_update_check(&mut self, silent: bool) {
+        if self.update_checking || !matches!(self.update_install, UpdateInstallState::Idle | UpdateInstallState::Failed(_)) {
+            return;
+        }
+        self.update_checking = true;
+        if !silent {
+            self.update_result = None;
+            if matches!(self.update_install, UpdateInstallState::Failed(_)) {
+                self.update_install = UpdateInstallState::Idle;
+            }
+        }
+        let (proxy, allow_private, proxy_filters) = self.update_proxy_settings();
+        self.bridge.check_for_updates(
+            env!("CARGO_PKG_VERSION").to_string(),
+            proxy,
+            allow_private,
+            proxy_filters,
+            silent,
+        );
+    }
+
+    pub fn start_self_update(&mut self, cx: &mut Context<Self>) {
+        if !self.running_bots.is_empty() {
+            let count = self.running_bots.len();
+            self.toast(if self.language == UiLanguage::En {
+                format!("{count} Bot(s) are currently running. Wait for them to finish before updating.")
+            } else {
+                format!("当前有 {count} 个 Bot 正在运行，请等待结束后再更新")
+            });
+            cx.notify();
+            return;
+        }
+        let Some(Ok(ref res)) = self.update_result else {
+            return;
+        };
+        if !res.update_available {
+            return;
+        }
+        let Some(asset) = res.asset.clone() else {
+            return;
+        };
+        let version = res.latest.clone();
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.update_cancel = Some(cancel.clone());
+        self.update_install = UpdateInstallState::Downloading {
+            received: 0,
+            total: asset.size,
+        };
+        let (proxy, allow_private, proxy_filters) = self.update_proxy_settings();
+        self.bridge.install_update(
+            version,
+            asset,
+            proxy,
+            allow_private,
+            proxy_filters,
+            cancel,
+        );
+        cx.notify();
+    }
+
+    pub fn cancel_self_update(&mut self, cx: &mut Context<Self>) {
+        if let Some(cancel) = self.update_cancel.take() {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.update_install = UpdateInstallState::Idle;
+        cx.notify();
     }
 
     pub fn handle_event(&mut self, ev: BridgeEvent, cx: &mut Context<Self>) -> EventEffects {
@@ -1196,10 +1302,49 @@ impl AppState {
                 }
                 self.notify_terminal_canvas(cx);
             }
-            BridgeEvent::UpdateChecked(res) => {
+            BridgeEvent::UpdateChecked { silent, result } => {
                 effects.sync_tray = false;
                 self.update_checking = false;
-                self.update_result = Some(res);
+                match result {
+                    Ok(res) => {
+                        if res.update_available {
+                            self.update_banner_dismissed = false;
+                        }
+                        self.update_result = Some(Ok(res));
+                    }
+                    Err(err) => {
+                        if !silent {
+                            self.update_result = Some(Err(err));
+                        }
+                    }
+                }
+            }
+            BridgeEvent::UpdateStage(stage) => {
+                effects.sync_tray = false;
+                self.update_install = match stage {
+                    faro_core::updater::UpdateStage::Downloading { received, total } => {
+                        UpdateInstallState::Downloading { received, total }
+                    }
+                    faro_core::updater::UpdateStage::Verifying => UpdateInstallState::Verifying,
+                    faro_core::updater::UpdateStage::Extracting => UpdateInstallState::Extracting,
+                    faro_core::updater::UpdateStage::Applying => UpdateInstallState::Applying,
+                };
+            }
+            BridgeEvent::UpdateInstallFailed(err) => {
+                effects.sync_tray = false;
+                self.update_cancel = None;
+                if err.contains("下载已取消") {
+                    self.update_install = UpdateInstallState::Idle;
+                } else {
+                    self.update_install = UpdateInstallState::Failed(err);
+                }
+            }
+            BridgeEvent::UpdateReadyToRelaunch => {
+                effects.sync_tray = false;
+                self.update_cancel = None;
+                self.update_install = UpdateInstallState::Applying;
+                self.prefs.save(&self.paths.data_dir);
+                cx.quit();
             }
             BridgeEvent::Toast(message) => {
                 effects.sync_tray = false;
@@ -1237,6 +1382,10 @@ impl AppState {
             self.ensure_run_hydrated(&bot_id);
         }
         self.sync_tray(cx);
+        if self.prefs.auto_check_updates && !self.startup_update_checked {
+            self.startup_update_checked = true;
+            self.trigger_update_check(true);
+        }
     }
 
     pub fn active_bot(&self) -> Option<BotRecord> {
@@ -1552,6 +1701,10 @@ impl AppState {
             self.bridge.notify_desktop(message);
         }
         self.sync_tray(cx);
+        if self.prefs.auto_check_updates && !self.startup_update_checked {
+            self.startup_update_checked = true;
+            self.trigger_update_check(true);
+        }
     }
 
     pub fn ensure_run_hydrated(&mut self, bot_id: &str) {

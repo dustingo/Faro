@@ -134,7 +134,10 @@ pub enum BridgeEvent {
     TerminalSpawned { run_id: i64, result: Result<PtySpawnPayload, String> },
     PtyBytes { session_id: String, bytes: Vec<u8> },
     PtyExit { session_id: String },
-    UpdateChecked(Result<faro_core::http::ReleaseCheckResult, String>),
+    UpdateChecked { silent: bool, result: Result<faro_core::http::ReleaseCheckResult, String> },
+    UpdateStage(faro_core::updater::UpdateStage),
+    UpdateInstallFailed(String),
+    UpdateReadyToRelaunch,
     Toast(String),
 }
 
@@ -989,6 +992,7 @@ impl Bridge {
         proxy_url: Option<String>,
         allow_private: bool,
         proxy_filters_destinations: bool,
+        silent: bool,
     ) {
         let tx = self.tx.clone();
         self.rt.spawn(async move {
@@ -1006,7 +1010,92 @@ impl Bridge {
                     .map_err(|e| format!("{e:#}"))
             }
             .await;
-            let _ = tx.send(BridgeEvent::UpdateChecked(res)).await;
+            let _ = tx
+                .send(BridgeEvent::UpdateChecked {
+                    silent,
+                    result: res,
+                })
+                .await;
+        });
+    }
+
+    pub fn cleanup_stale_updates(&self) {
+        let data_dir = self.paths.data_dir.clone();
+        self.rt.spawn_blocking(move || {
+            faro_core::updater::cleanup_stale_updates(&data_dir);
+        });
+    }
+
+    pub fn install_update(
+        &self,
+        version: String,
+        asset: faro_core::http::UpdateAsset,
+        proxy_url: Option<String>,
+        allow_private: bool,
+        proxy_filters_destinations: bool,
+        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        let tx = self.tx.clone();
+        let data_dir = self.paths.data_dir.clone();
+        self.rt.spawn(async move {
+            let mut last_progress_emit = std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_secs(1))
+                .unwrap_or_else(std::time::Instant::now);
+            let res: Result<(), String> = async {
+                let client = faro_core::http::HttpClient::with_proxy_policy(
+                    600,
+                    proxy_url.as_deref(),
+                    allow_private,
+                    proxy_filters_destinations,
+                )
+                .map_err(|e| format!("{e:#}"))?;
+                let tx_stage = tx.clone();
+                let staged = faro_core::updater::download_and_stage_update(
+                    &client,
+                    &data_dir,
+                    &version,
+                    &asset,
+                    cancel,
+                    |stage| {
+                        let should_emit = match stage {
+                            faro_core::updater::UpdateStage::Downloading { received, total } => {
+                                let done = total > 0 && received >= total;
+                                if done || last_progress_emit.elapsed() >= std::time::Duration::from_millis(100) {
+                                    last_progress_emit = std::time::Instant::now();
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            _ => true,
+                        };
+                        if should_emit {
+                            let _ = tx_stage.try_send(BridgeEvent::UpdateStage(stage));
+                        }
+                    },
+                )
+                .await
+                .map_err(|e| format!("{e:#}"))?;
+
+                let _ = tx
+                    .send(BridgeEvent::UpdateStage(
+                        faro_core::updater::UpdateStage::Applying,
+                    ))
+                    .await;
+                faro_core::updater::spawn_apply_helper(&staged, &data_dir)
+                    .map_err(|e| format!("{e:#}"))?;
+                Ok(())
+            }
+            .await;
+
+            match res {
+                Ok(()) => {
+                    let _ = tx.send(BridgeEvent::UpdateReadyToRelaunch).await;
+                }
+                Err(err) => {
+                    let _ = tx.send(BridgeEvent::UpdateInstallFailed(err)).await;
+                }
+            }
         });
     }
 
