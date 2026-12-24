@@ -409,6 +409,12 @@ pub fn render_rail(
         .overflow_y_scrollbar()
         .id("rail-bots-scroll");
 
+    let hidden_followup_dock = app
+        .terminal_dock
+        .as_ref()
+        .filter(|_| app.dock_visible_for_current().is_none())
+        .cloned();
+
     let update_available_ver = app
         .update_result
         .as_ref()
@@ -423,6 +429,76 @@ pub fn render_rail(
         .p(px(8.))
         .border_t_1()
         .border_color(pal.hairline)
+        .when_some(hidden_followup_dock, |this, dock| {
+            let is_live = matches!(
+                dock.status,
+                crate::models::TerminalStatus::Starting | crate::models::TerminalStatus::Running
+            );
+            let dot_color = if is_live { pal.ok } else { pal.ink_muted };
+            let sub = if dock.run_time.is_empty() {
+                dock.bot_name.clone()
+            } else {
+                format!("{} · {}", dock.bot_name, dock.run_time)
+            };
+            this.child(
+                div()
+                    .id("rail-followup-return")
+                    .w_full()
+                    .px(px(10.))
+                    .py(px(7.))
+                    .rounded(px(9.))
+                    .bg(pal.sky_tint)
+                    .border_1()
+                    .border_color(pal.hairline_strong)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(pal.hover_bg))
+                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                        this.jump_to_terminal_dock(cx);
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(7.))
+                            .min_w(px(0.))
+                            .flex_1()
+                            .child(
+                                div()
+                                    .w(px(7.))
+                                    .h(px(7.))
+                                    .rounded(px(99.))
+                                    .bg(dot_color)
+                                    .flex_shrink_0(),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .min_w(px(0.))
+                                    .flex_1()
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(pal.ink)
+                                            .truncate()
+                                            .child(t_en(lang, "AI 追问进行中 · 返回", "Follow-up active · Return")),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(pal.ink_muted)
+                                            .truncate()
+                                            .child(sub),
+                                    ),
+                            ),
+                    ),
+            )
+        })
         .when_some(
             update_available_ver.filter(|_| !app.update_banner_dismissed),
             |this, ver| {

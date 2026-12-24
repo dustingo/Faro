@@ -257,6 +257,13 @@ impl AppState {
             .create_session(&session_id, run_id, cols, rows);
         let display_question = question.clone().unwrap_or_default();
         self.follow_up_sent_question = display_question.clone();
+        // Pin the run snapshot while an active follow-up is open on this Bot so a
+        // subsequent scheduled/chained run never hijacks the view and hides the terminal.
+        if self.selected_snapshot.as_ref().map(|r| r.id) != Some(run_id) {
+            if let Some(latest) = self.latest_runs.get(bot_id).filter(|r| r.id == run_id).cloned() {
+                self.selected_snapshot = Some(latest);
+            }
+        }
         self.terminal_dock = Some(TerminalDockState {
             bot_id: bot.id.clone(),
             bot_name: bot.name.clone(),
@@ -365,7 +372,82 @@ impl AppState {
             self.follow_up_questions.remove(&run_id);
         }
         self.terminal_dock = None;
+        if self.selected_snapshot.as_ref().map(|r| r.id) == Some(run_id)
+            && self
+                .latest_runs
+                .get(&dock.bot_id)
+                .map(|r| r.id == run_id)
+                .unwrap_or(false)
+        {
+            self.selected_snapshot = None;
+        }
         cx.notify();
+    }
+
+    /// Pin the currently viewed run if an active follow-up dock is attached to it so
+    /// incoming new runs never silently swap the view out from under the user.
+    pub fn pin_active_terminal_snapshot(&mut self) {
+        let Some(dock) = self.terminal_dock.as_ref() else {
+            return;
+        };
+        if self.selected_snapshot.is_some() {
+            return;
+        }
+        if self.active_bot().is_some_and(|b| b.id == dock.bot_id) {
+            if let Some(latest) = self
+                .latest_runs
+                .get(&dock.bot_id)
+                .filter(|r| r.id == dock.run_id)
+                .cloned()
+            {
+                self.selected_snapshot = Some(latest);
+            }
+        }
+    }
+
+    /// Navigate straight back to the Bot + run that owns the active follow-up dock
+    /// and expand it if folded.
+    pub fn jump_to_terminal_dock(&mut self, cx: &mut Context<Self>) {
+        let Some(dock) = self.terminal_dock.clone() else {
+            return;
+        };
+        if let Some(d) = self.terminal_dock.as_mut() {
+            if d.layout == TerminalLayout::Fold {
+                d.layout = TerminalLayout::Split;
+            }
+        }
+        self.pending_focus_terminal = true;
+
+        let already_on_run = self
+            .active_bot()
+            .filter(|b| b.id == dock.bot_id)
+            .and_then(|b| self.current_run_for(&b))
+            .map(|r| r.id == dock.run_id)
+            .unwrap_or(false);
+        if already_on_run {
+            cx.notify();
+            return;
+        }
+
+        if let Some(latest) = self
+            .latest_runs
+            .get(&dock.bot_id)
+            .filter(|r| r.id == dock.run_id && !crate::state::is_slim_run(r))
+            .cloned()
+        {
+            self.remember_non_settings_center();
+            self.center = CenterMode::Bot {
+                bot_id: dock.bot_id.clone(),
+            };
+            self.selected_snapshot = Some(latest);
+            self.expanded_finding_id = None;
+            self.inspector_collapsed = true;
+            self.history_modal_open = false;
+            cx.notify();
+            return;
+        }
+
+        self.open_saved(&dock.bot_id, dock.run_id, cx);
     }
 
     pub fn set_terminal_layout(&mut self, layout: TerminalLayout, cx: &mut Context<Self>) {
@@ -1160,14 +1242,86 @@ impl AppState {
                     .child(send_btn),
             );
 
+        let other_active_dock = dock.as_ref().filter(|_| !here).cloned();
         Some(
             div()
                 .flex()
-                .justify_center()
+                .flex_col()
+                .items_center()
+                .gap(px(8.))
                 .pt(px(10.))
                 .pb(px(20.))
                 .px(px(24.))
                 .flex_shrink_0()
+                .when_some(other_active_dock, |this, other| {
+                    let is_live = matches!(
+                        other.status,
+                        TerminalStatus::Starting | TerminalStatus::Running
+                    );
+                    let dot_color = if is_live { pal.ok } else { pal.ink_muted };
+                    let label = if lang == UiLanguage::En {
+                        if other.run_time.is_empty() {
+                            format!("Active follow-up · {}", other.bot_name)
+                        } else {
+                            format!("Active follow-up · {} ({})", other.bot_name, other.run_time)
+                        }
+                    } else if other.run_time.is_empty() {
+                        format!("后台有进行中的追问 · {}", other.bot_name)
+                    } else {
+                        format!("后台有进行中的追问 · {}（{}）", other.bot_name, other.run_time)
+                    };
+                    this.child(
+                        div()
+                            .id("composer-jump-active-followup")
+                            .w(px(width))
+                            .px(px(14.))
+                            .py(px(8.))
+                            .rounded(px(10.))
+                            .border_1()
+                            .border_color(pal.hairline_strong)
+                            .bg(pal.sky_tint)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(pal.hover_bg))
+                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                this.jump_to_terminal_dock(cx);
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .min_w(px(0.))
+                                    .flex_1()
+                                    .child(
+                                        div()
+                                            .w(px(7.))
+                                            .h(px(7.))
+                                            .rounded(px(99.))
+                                            .bg(dot_color)
+                                            .flex_shrink_0(),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(pal.ink)
+                                            .truncate()
+                                            .child(label),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(pal.sky)
+                                    .child(t_en(lang, "返回原对话 →", "Return to session →")),
+                            ),
+                    )
+                })
                 .child(card)
                 .into_any_element(),
         )

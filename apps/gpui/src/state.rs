@@ -1384,6 +1384,7 @@ impl AppState {
     }
 
     pub fn apply_bootstrap(&mut self, boot: BootstrapPayload, cx: &mut Context<Self>) {
+        self.pin_active_terminal_snapshot();
         self.loading = false;
         self.bots = boot.bots;
         self.schedules = boot.schedules;

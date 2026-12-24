@@ -170,6 +170,7 @@ impl AppState {
         let active_same = self.active_bot().map(|b| b.id == bot_id).unwrap_or(false);
         match result {
             Ok(res) => {
+                self.pin_active_terminal_snapshot();
                 self.bots = res.bots;
                 self.status = Some(res.status);
                 self.scheduler = Some(res.scheduler);
@@ -487,7 +488,11 @@ impl AppState {
             ));
             return;
         }
-        if self.active_bot().map(|b| b.id == bot_id).unwrap_or(false) {
+        let pinned_for_dock = self
+            .terminal_dock
+            .as_ref()
+            .is_some_and(|d| d.bot_id == bot_id && self.selected_snapshot.as_ref().map(|r| r.id) == Some(d.run_id));
+        if self.active_bot().map(|b| b.id == bot_id).unwrap_or(false) && !pinned_for_dock {
             self.selected_snapshot = None;
         }
         clear_pulse_if_phase(&mut self.node_pulse, bot_id, &["sending", "done"]);
