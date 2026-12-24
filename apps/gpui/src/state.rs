@@ -295,6 +295,7 @@ pub struct AppState {
     pub latest_runs: HashMap<String, BotRunRecord>,
     pub entries: Vec<RunEntry>,
     pub overview_stats: Option<faro_core::db::OverviewStats>,
+    pub overview_refresh_requested_day: Option<String>,
     pub data_rev: u64,
     pub attention_cache: Option<(u64, UiLanguage, Rc<Vec<AttentionItem>>)>,
     pub rail_cache: Option<(u64, UiLanguage, Rc<crate::views::rail::RailDerived>)>,
@@ -482,6 +483,7 @@ impl AppState {
             latest_runs: HashMap::new(),
             entries: Vec::new(),
             overview_stats: None,
+            overview_refresh_requested_day: None,
             data_rev: 1,
             attention_cache: None,
             rail_cache: None,
@@ -1211,6 +1213,7 @@ impl AppState {
                     self.settings_dirty = false;
                     self.scheduler = Some(payload.scheduler);
                     self.bridge.bootstrap();
+                    self.bridge.refresh_entries();
                     self.toast(crate::i18n::t(self.language, "全局设置已保存"));
                 }
                 Err(err) => self.toast(format!(

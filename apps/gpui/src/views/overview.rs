@@ -51,13 +51,28 @@ impl DayStats {
     }
 
     pub fn success_pct(&self) -> Option<u32> {
-        let total = self.total();
-        if total == 0 {
+        let decisive = self.ok + self.partial + self.failed;
+        if decisive == 0 {
             None
         } else {
-            Some(((self.ok as f32 / total as f32) * 100.0).round() as u32)
+            Some(((self.ok as f32 / decisive as f32) * 100.0).round() as u32)
         }
     }
+}
+
+/// Counts schedules that are enabled, have an upcoming trigger time, and target
+/// at least one existing enabled Bot.
+pub fn count_active_schedules(schedules: &[ScheduleRecord], bots: &[BotRecord]) -> usize {
+    schedules
+        .iter()
+        .filter(|s| {
+            s.enabled
+                && !s.next_run_at.is_empty()
+                && s.bot_ids
+                    .iter()
+                    .any(|bid| bots.iter().any(|b| &b.id == bid && b.enabled))
+        })
+        .count()
 }
 
 /// Buckets entries into the last `days` days ending at `today` (oldest first).
@@ -204,7 +219,7 @@ fn overview_derived(app: &mut AppState) -> Rc<OverviewDerived> {
     let recent_14: usize = days.iter().map(|(_, day)| day.total()).sum();
     let enabled_bots = app.bots.iter().filter(|bot| bot.enabled).count();
     let running_count = app.running_bots.len();
-    let active_schedules = app.schedules.iter().filter(|schedule| schedule.enabled).count();
+    let active_schedules = count_active_schedules(&app.schedules, &app.bots);
     let derived = Rc::new(OverviewDerived {
         attention_len: attention.len(),
         days,
@@ -229,6 +244,8 @@ fn overview_derived(app: &mut AppState) -> Rc<OverviewDerived> {
 struct BotPulseAcc<'a> {
     total_runs: usize,
     ok_runs: usize,
+    partial_runs: usize,
+    failed_runs: usize,
     recent_statuses: Vec<&'a str>,
     latest: Option<&'a RunEntry>,
 }
@@ -244,10 +261,11 @@ fn build_bot_pulses_from_stats(
             let acc = by_bot.get(&bot.id);
             let total_runs = acc.map(|a| a.total_runs).unwrap_or(0);
             let success_rate = acc.and_then(|a| {
-                if a.total_runs == 0 {
+                let decisive = a.ok_runs + a.partial_runs + a.failed_runs;
+                if decisive == 0 {
                     None
                 } else {
-                    Some(((a.ok_runs as f32 / a.total_runs as f32) * 100.0).round() as u32)
+                    Some(((a.ok_runs as f32 / decisive as f32) * 100.0).round() as u32)
                 }
             });
             let statuses = acc.map(|a| a.recent_statuses.clone()).unwrap_or_default();
@@ -286,8 +304,11 @@ fn build_bot_pulses(
     for entry in entries {
         let acc = by_bot.entry(entry.bot_id.as_str()).or_default();
         acc.total_runs += 1;
-        if entry.status == "ok" {
-            acc.ok_runs += 1;
+        match entry.status.as_str() {
+            "ok" => acc.ok_runs += 1,
+            "partial" => acc.partial_runs += 1,
+            "failed" => acc.failed_runs += 1,
+            _ => {}
         }
         if acc.latest.is_none() {
             acc.latest = Some(entry);
@@ -302,10 +323,11 @@ fn build_bot_pulses(
             let acc = by_bot.get(bot.id.as_str());
             let total_runs = acc.map(|a| a.total_runs).unwrap_or(0);
             let success_rate = acc.and_then(|a| {
-                if a.total_runs == 0 {
+                let decisive = a.ok_runs + a.partial_runs + a.failed_runs;
+                if decisive == 0 {
                     None
                 } else {
-                    Some(((a.ok_runs as f32 / a.total_runs as f32) * 100.0).round() as u32)
+                    Some(((a.ok_runs as f32 / decisive as f32) * 100.0).round() as u32)
                 }
             });
             let statuses: Vec<String> = acc
@@ -490,21 +512,29 @@ fn build_trend_card(
                     t_en(lang, "无运行", "No runs")
                 )
             } else if lang == UiLanguage::En {
-                format!(
+                let mut msg = format!(
                     "{} · {} ok · {} partial · {} failed",
                     date.format("%m-%d"),
                     stats.ok,
                     stats.partial,
                     stats.failed
-                )
+                );
+                if stats.other > 0 {
+                    msg.push_str(&format!(" · {} other", stats.other));
+                }
+                msg
             } else {
-                format!(
+                let mut msg = format!(
                     "{} · 成功 {} · 部分 {} · 失败 {}",
                     date.format("%m-%d"),
                     stats.ok,
                     stats.partial,
                     stats.failed
-                )
+                );
+                if stats.other > 0 {
+                    msg.push_str(&format!(" · 其他 {}", stats.other));
+                }
+                msg
             };
             let col = div()
                 .id(SharedString::from(format!("overview-day-{idx}")))
@@ -613,7 +643,14 @@ fn build_trend_card(
                         .gap(px(10.))
                         .child(legend_item(pal, pal.ok, t_en(lang, "成功", "OK")))
                         .child(legend_item(pal, pal.amber, t_en(lang, "部分", "Partial")))
-                        .child(legend_item(pal, pal.crit, t_en(lang, "失败", "Failed"))),
+                        .child(legend_item(pal, pal.crit, t_en(lang, "失败", "Failed")))
+                        .when(days.iter().any(|(_, d)| d.other > 0), |this| {
+                            this.child(legend_item(
+                                pal,
+                                pal.ink_muted,
+                                t_en(lang, "其他", "Other"),
+                            ))
+                        }),
                 ),
         )
         .child(
@@ -787,24 +824,18 @@ fn render_bot_card(
                 .bg(status_dot_color(status, pal)),
         );
     }
-    let stats_text = if let Some(rate) = pulse.success_rate {
-        if lang == UiLanguage::En {
-            format!(
-                "Last {} · {}% ok · {} total",
-                pulse.statuses.len(),
-                rate,
-                pulse.total_runs
-            )
-        } else {
-            format!(
-                "近 {} 次 · 成功率 {}% · 共 {} 次",
-                pulse.statuses.len(),
-                rate,
-                pulse.total_runs
-            )
-        }
-    } else {
+    let stats_text = if pulse.total_runs == 0 {
         t_en(lang, "暂无运行记录", "No runs yet")
+    } else if let Some(rate) = pulse.success_rate {
+        if lang == UiLanguage::En {
+            format!("{} total · {}% ok", pulse.total_runs, rate)
+        } else {
+            format!("累计 {} 次 · 成功率 {}%", pulse.total_runs, rate)
+        }
+    } else if lang == UiLanguage::En {
+        format!("{} total", pulse.total_runs)
+    } else {
+        format!("累计 {} 次", pulse.total_runs)
     };
     let footer_right = if pulse.latest_focus > 0 {
         Some(
@@ -929,6 +960,17 @@ pub fn render_overview(
     let vw = window.viewport_size().width.as_f32();
     let available = (vw - rail_width(vw)).max(320.0);
     let inner_w = (available.min(1080.0) - 64.0).max(240.0);
+
+    let today_str = Local::now().date_naive().format("%Y-%m-%d").to_string();
+    if app
+        .overview_stats
+        .as_ref()
+        .is_some_and(|s| s.today != today_str)
+        && app.overview_refresh_requested_day.as_deref() != Some(today_str.as_str())
+    {
+        app.overview_refresh_requested_day = Some(today_str);
+        app.bridge.refresh_entries();
+    }
 
     let data = overview_derived(app);
     let totals = data.totals;
@@ -1268,6 +1310,54 @@ mod tests {
             other: 0,
         };
         assert_eq!(stats.success_pct(), Some(75));
+        // Skipped/other runs must not penalize the success rate denominator.
+        let with_other = DayStats {
+            ok: 3,
+            partial: 1,
+            failed: 0,
+            other: 6,
+        };
+        assert_eq!(with_other.success_pct(), Some(75));
+        let only_other = DayStats {
+            ok: 0,
+            partial: 0,
+            failed: 0,
+            other: 2,
+        };
+        assert_eq!(only_other.success_pct(), None);
+    }
+
+    #[test]
+    fn count_active_schedules_excludes_empty_paused_missing_and_expired() {
+        let mut paused_bot = sample_bot("paused", "Paused");
+        paused_bot.enabled = false;
+        let bots = vec![sample_bot("active", "Active"), paused_bot];
+        let sched = |id: &str, enabled: bool, bot_ids: Vec<&str>, next_run_at: &str| ScheduleRecord {
+            id: id.into(),
+            name: id.into(),
+            enabled,
+            hour: 9,
+            minute: 0,
+            weekdays: vec![1, 2, 3, 4, 5],
+            recurrence: String::new(),
+            bot_ids: bot_ids.into_iter().map(String::from).collect(),
+            last_run_date: None,
+            last_run_at: None,
+            last_status: None,
+            next_run_at: next_run_at.into(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let schedules = vec![
+            sched("valid", true, vec!["active"], "2026-12-25T09:00:00+08:00"),
+            sched("disabled", false, vec!["active"], "2026-12-25T09:00:00+08:00"),
+            sched("empty", true, vec![], "2026-12-25T09:00:00+08:00"),
+            sched("paused_bot", true, vec!["paused"], "2026-12-25T09:00:00+08:00"),
+            sched("missing_bot", true, vec!["ghost"], "2026-12-25T09:00:00+08:00"),
+            sched("expired", true, vec!["active"], ""),
+            sched("mixed_valid", true, vec!["paused", "active"], "2026-12-25T09:00:00+08:00"),
+        ];
+        assert_eq!(count_active_schedules(&schedules, &bots), 2);
     }
     fn sample_bot(id: &str, name: &str) -> BotRecord {
         BotRecord {

@@ -176,6 +176,17 @@ CREATE TABLE IF NOT EXISTS bot_memory (
   last_run_id    INTEGER,
   updated_at     TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS bot_run_daily_stats (
+  bot_id        TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+  day           TEXT NOT NULL,
+  ok_count      INTEGER NOT NULL DEFAULT 0,
+  partial_count INTEGER NOT NULL DEFAULT 0,
+  failed_count  INTEGER NOT NULL DEFAULT 0,
+  other_count   INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (bot_id, day)
+);
+CREATE INDEX IF NOT EXISTS bot_run_daily_stats_day_idx ON bot_run_daily_stats(day);
 "#;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -232,6 +243,28 @@ CREATE TRIGGER IF NOT EXISTS bot_runs_au AFTER UPDATE OF excerpt, error, finishe
 END;
 "#;
 
+const STATS_TRIGGER_SQL: &str = r#"
+CREATE TRIGGER IF NOT EXISTS bot_runs_stats_ai AFTER INSERT ON bot_runs
+WHEN EXISTS (SELECT 1 FROM bots WHERE id = new.bot_id)
+  AND length(CASE WHEN length(new.finished_at) >= 10 THEN substr(new.finished_at, 1, 10) ELSE new.digest_date END) = 10
+BEGIN
+  INSERT INTO bot_run_daily_stats (bot_id, day, ok_count, partial_count, failed_count, other_count)
+  VALUES (
+    new.bot_id,
+    CASE WHEN length(new.finished_at) >= 10 THEN substr(new.finished_at, 1, 10) ELSE new.digest_date END,
+    CASE WHEN new.status = 'ok' THEN 1 ELSE 0 END,
+    CASE WHEN new.status = 'partial' THEN 1 ELSE 0 END,
+    CASE WHEN new.status = 'failed' THEN 1 ELSE 0 END,
+    CASE WHEN new.status NOT IN ('ok', 'partial', 'failed') THEN 1 ELSE 0 END
+  )
+  ON CONFLICT(bot_id, day) DO UPDATE SET
+    ok_count = ok_count + excluded.ok_count,
+    partial_count = partial_count + excluded.partial_count,
+    failed_count = failed_count + excluded.failed_count,
+    other_count = other_count + excluded.other_count;
+END;
+"#;
+
 pub const RUN_INDEX_LIMIT: i64 = 1000;
 pub const OVERVIEW_TREND_DAYS: usize = 14;
 pub const OVERVIEW_BOT_PULSE_RUNS: usize = 12;
@@ -263,6 +296,10 @@ impl StatusCounts {
 pub struct BotOverviewStats {
     pub total_runs: usize,
     pub ok_runs: usize,
+    #[serde(default)]
+    pub partial_runs: usize,
+    #[serde(default)]
+    pub failed_runs: usize,
     pub recent_statuses: Vec<String>,
     pub latest_id: Option<i64>,
     pub latest_finished_at: Option<String>,
@@ -489,10 +526,42 @@ impl Database {
             tx.execute("INSERT INTO bot_runs_fts(bot_runs_fts) VALUES('rebuild')", [])?;
         }
         tx.execute_batch(FTS_TRIGGERS_SQL)?;
+        tx.execute_batch(STATS_TRIGGER_SQL)?;
         crate::privacy::migrate(&tx)?;
         Self::migrate_cleanup_legacy_v3(&tx)?;
         Self::migrate_avatar_ids_v4(&tx)?;
+        Self::migrate_bot_run_daily_stats_v1(&tx)?;
         tx.commit()?;
+        Ok(())
+    }
+
+    /// One-shot backfill migration for persistent per-Bot daily run counters.
+    fn migrate_bot_run_daily_stats_v1(tx: &Connection) -> Result<()> {
+        let done: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM settings WHERE key = 'migrate_bot_run_daily_stats_v1')",
+            [],
+            |r| r.get(0),
+        )?;
+        if done {
+            return Ok(());
+        }
+        tx.execute_batch(
+            "DELETE FROM bot_run_daily_stats;
+             INSERT INTO bot_run_daily_stats (bot_id, day, ok_count, partial_count, failed_count, other_count)
+             SELECT
+               br.bot_id,
+               CASE WHEN length(br.finished_at) >= 10 THEN substr(br.finished_at, 1, 10) ELSE br.digest_date END AS day,
+               COALESCE(SUM(CASE WHEN br.status = 'ok' THEN 1 ELSE 0 END), 0),
+               COALESCE(SUM(CASE WHEN br.status = 'partial' THEN 1 ELSE 0 END), 0),
+               COALESCE(SUM(CASE WHEN br.status = 'failed' THEN 1 ELSE 0 END), 0),
+               COALESCE(SUM(CASE WHEN br.status NOT IN ('ok', 'partial', 'failed') THEN 1 ELSE 0 END), 0)
+             FROM bot_runs br
+             INNER JOIN bots b ON b.id = br.bot_id
+             WHERE length(CASE WHEN length(br.finished_at) >= 10 THEN substr(br.finished_at, 1, 10) ELSE br.digest_date END) = 10
+             GROUP BY br.bot_id, day;
+             INSERT OR REPLACE INTO settings (key, value_json, updated_at)
+             VALUES ('migrate_bot_run_daily_stats_v1', 'true', datetime('now'));",
+        )?;
         Ok(())
     }
 
@@ -865,6 +934,10 @@ impl Database {
             "DELETE FROM scheduled_bot_attempts WHERE bot_id = ?",
             params![bot_id],
         )?;
+        tx.execute(
+            "DELETE FROM bot_run_daily_stats WHERE bot_id = ?",
+            params![bot_id],
+        )?;
         tx.execute("DELETE FROM bot_runs WHERE bot_id = ?", params![bot_id])?;
         let changed = tx.execute("DELETE FROM bots WHERE id = ?", params![bot_id])?;
         if changed > 0 {
@@ -1132,8 +1205,9 @@ impl Database {
         Ok(out)
     }
 
-    /// Computes exact Overview aggregates across all `bot_runs` rows so the
-    /// dashboard is never truncated by `RUN_INDEX_LIMIT`.
+    /// Computes exact Overview aggregates using persistent `bot_run_daily_stats`
+    /// counters so totals and 14-day trends are unaffected by `RUN_INDEX_LIMIT` or
+    /// automatic `max_runs_per_bot` retention pruning.
     pub fn overview_stats(&self, today: chrono::NaiveDate, days: usize) -> Result<OverviewStats> {
         let days = days.max(1);
         let start = today - chrono::Duration::days((days - 1) as i64);
@@ -1142,25 +1216,55 @@ impl Database {
 
         let conn = self.connect()?;
 
+        let unread: usize = conn
+            .query_row(
+                "SELECT COUNT(*)
+                 FROM bot_runs br
+                 INNER JOIN bots b ON b.id = br.bot_id
+                 WHERE br.is_read = 0",
+                [],
+                |r| r.get::<_, i64>(0),
+            )?
+            .max(0) as usize;
+
         let mut totals = StatusCounts::default();
-        let mut unread = 0usize;
+        let mut by_bot: HashMap<String, BotOverviewStats> = HashMap::new();
         {
             let mut stmt = conn.prepare_cached(
-                "SELECT status, COUNT(*), COALESCE(SUM(CASE WHEN is_read = 0 THEN 1 ELSE 0 END), 0)
-                 FROM bot_runs
-                 GROUP BY status",
+                "SELECT s.bot_id,
+                        COALESCE(SUM(s.ok_count), 0),
+                        COALESCE(SUM(s.partial_count), 0),
+                        COALESCE(SUM(s.failed_count), 0),
+                        COALESCE(SUM(s.other_count), 0)
+                 FROM bot_run_daily_stats s
+                 INNER JOIN bots b ON b.id = s.bot_id
+                 GROUP BY s.bot_id",
             )?;
             let rows = stmt.query_map([], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, i64>(1)?.max(0) as usize,
                     r.get::<_, i64>(2)?.max(0) as usize,
+                    r.get::<_, i64>(3)?.max(0) as usize,
+                    r.get::<_, i64>(4)?.max(0) as usize,
                 ))
             })?;
             for row in rows {
-                let (status, count, unread_count) = row?;
-                totals.add_status(&status, count);
-                unread += unread_count;
+                let (bot_id, ok_runs, partial_runs, failed_runs, other_runs) = row?;
+                totals.ok += ok_runs;
+                totals.partial += partial_runs;
+                totals.failed += failed_runs;
+                totals.other += other_runs;
+                by_bot.insert(
+                    bot_id,
+                    BotOverviewStats {
+                        total_runs: ok_runs + partial_runs + failed_runs + other_runs,
+                        ok_runs,
+                        partial_runs,
+                        failed_runs,
+                        ..Default::default()
+                    },
+                );
             }
         }
 
@@ -1177,59 +1281,44 @@ impl Database {
             .collect();
         {
             let mut stmt = conn.prepare_cached(
-                "SELECT substr(finished_at, 1, 10) AS day, status, COUNT(*)
-                 FROM bot_runs
-                 WHERE substr(finished_at, 1, 10) >= ?1 AND substr(finished_at, 1, 10) <= ?2
-                 GROUP BY day, status",
+                "SELECT s.day,
+                        COALESCE(SUM(s.ok_count), 0),
+                        COALESCE(SUM(s.partial_count), 0),
+                        COALESCE(SUM(s.failed_count), 0),
+                        COALESCE(SUM(s.other_count), 0)
+                 FROM bot_run_daily_stats s
+                 INNER JOIN bots b ON b.id = s.bot_id
+                 WHERE s.day >= ?1 AND s.day <= ?2
+                 GROUP BY s.day",
             )?;
             let rows = stmt.query_map(params![start_str, today_str], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(1)?.max(0) as usize,
                     r.get::<_, i64>(2)?.max(0) as usize,
+                    r.get::<_, i64>(3)?.max(0) as usize,
+                    r.get::<_, i64>(4)?.max(0) as usize,
                 ))
             })?;
             for row in rows {
-                let (day, status, count) = row?;
+                let (day, ok, partial, failed, other) = row?;
                 if let Some(&idx) = day_index.get(&day) {
-                    daily[idx].1.add_status(&status, count);
+                    daily[idx].1.ok += ok;
+                    daily[idx].1.partial += partial;
+                    daily[idx].1.failed += failed;
+                    daily[idx].1.other += other;
                 }
             }
         }
 
-        let mut by_bot: HashMap<String, BotOverviewStats> = HashMap::new();
-        {
-            let mut stmt = conn.prepare_cached(
-                "SELECT bot_id, COUNT(*), COALESCE(SUM(CASE WHEN status = 'ok' THEN 1 ELSE 0 END), 0)
-                 FROM bot_runs
-                 GROUP BY bot_id",
-            )?;
-            let rows = stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, i64>(1)?.max(0) as usize,
-                    r.get::<_, i64>(2)?.max(0) as usize,
-                ))
-            })?;
-            for row in rows {
-                let (bot_id, total_runs, ok_runs) = row?;
-                by_bot.insert(
-                    bot_id,
-                    BotOverviewStats {
-                        total_runs,
-                        ok_runs,
-                        ..Default::default()
-                    },
-                );
-            }
-        }
         {
             let mut stmt = conn.prepare_cached(
                 "SELECT bot_id, id, finished_at, status, focus_count, rn
                  FROM (
-                   SELECT bot_id, id, finished_at, status, focus_count,
-                          ROW_NUMBER() OVER (PARTITION BY bot_id ORDER BY id DESC) AS rn
-                   FROM bot_runs
+                   SELECT br.bot_id, br.id, br.finished_at, br.status, br.focus_count,
+                          ROW_NUMBER() OVER (PARTITION BY br.bot_id ORDER BY br.id DESC) AS rn
+                   FROM bot_runs br
+                   INNER JOIN bots b ON b.id = br.bot_id
                  )
                  WHERE rn <= ?1
                  ORDER BY bot_id, rn DESC",
@@ -1445,6 +1534,17 @@ impl Database {
     pub fn delete_bot_run(&self, bot_id: &str, run_id: i64) -> Result<bool> {
         let mut conn = self.connect()?;
         let tx = conn.transaction()?;
+        let target_meta: Option<(String, String)> = tx
+            .query_row(
+                "SELECT
+                   CASE WHEN length(finished_at) >= 10 THEN substr(finished_at, 1, 10) ELSE digest_date END,
+                   status
+                 FROM bot_runs
+                 WHERE id = ? AND bot_id = ?",
+                params![run_id, bot_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
         let session_paths = {
             let mut stmt = tx.prepare_cached(
                 "SELECT digest_json FROM bot_runs WHERE id = ? AND bot_id = ? AND instr(digest_json, 'pi-session-') > 0",
@@ -1459,6 +1559,31 @@ impl Database {
             params![run_id, bot_id],
         )?;
         if changed > 0 {
+            if let Some((day, status)) = target_meta {
+                if day.len() == 10 {
+                    let (d_ok, d_partial, d_failed, d_other) = match status.as_str() {
+                        "ok" => (1i64, 0i64, 0i64, 0i64),
+                        "partial" => (0, 1, 0, 0),
+                        "failed" => (0, 0, 1, 0),
+                        _ => (0, 0, 0, 1),
+                    };
+                    tx.execute(
+                        "UPDATE bot_run_daily_stats
+                         SET ok_count = MAX(0, ok_count - ?1),
+                             partial_count = MAX(0, partial_count - ?2),
+                             failed_count = MAX(0, failed_count - ?3),
+                             other_count = MAX(0, other_count - ?4)
+                         WHERE bot_id = ?5 AND day = ?6",
+                        params![d_ok, d_partial, d_failed, d_other, bot_id, day],
+                    )?;
+                    tx.execute(
+                        "DELETE FROM bot_run_daily_stats
+                         WHERE bot_id = ?1 AND day = ?2
+                           AND ok_count + partial_count + failed_count + other_count = 0",
+                        params![bot_id, day],
+                    )?;
+                }
+            }
             Self::sync_bot_last_run_from_history(&tx, bot_id)?;
         }
         tx.commit()?;
@@ -1481,6 +1606,10 @@ impl Database {
             collect_pi_sessions_for_query(rows)
         };
         let changed = tx.execute("DELETE FROM bot_runs WHERE bot_id = ?", params![bot_id])?;
+        tx.execute(
+            "DELETE FROM bot_run_daily_stats WHERE bot_id = ?",
+            params![bot_id],
+        )?;
         if changed > 0 {
             Self::sync_bot_last_run_from_history(&tx, bot_id)?;
         }
@@ -2936,6 +3065,136 @@ mod tests {
         assert_eq!(noisy.ok_runs, 1050);
         assert_eq!(noisy.recent_statuses.len(), OVERVIEW_BOT_PULSE_RUNS);
         assert!(noisy.latest_id.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn overview_stats_persists_through_prune_and_updates_on_delete_and_clear() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let db = Database::open(tmp.path().join("cumulative.db"))?;
+        let now = "2026-12-24T10:00:00+08:00";
+        for bot_id in ["b1", "b2"] {
+            db.upsert_bot(bot_id, bot_id, "", "cli_task", true, &BotConfig::default(), now)?;
+        }
+        let empty_out = BotRunOutput {
+            kind: "cli_task".into(),
+            title: "t".into(),
+            summary: "s".into(),
+            item_count: 0,
+            markdown: String::new(),
+            payload: serde_json::json!({}),
+        };
+        for (i, status) in ["ok", "ok", "failed", "partial", "skipped"].iter().enumerate() {
+            db.save_bot_run(
+                "b1",
+                None,
+                "manual",
+                now,
+                &format!("2026-12-24T10:0{i}:00+08:00"),
+                status,
+                "2026-12-24",
+                now,
+                now,
+                0,
+                0,
+                false,
+                &empty_out,
+                &[],
+                None,
+            )?;
+        }
+        let b2_run = db.save_bot_run(
+            "b2",
+            None,
+            "manual",
+            now,
+            "2026-12-23T09:00:00+08:00",
+            "ok",
+            "2026-12-23",
+            now,
+            now,
+            0,
+            0,
+            false,
+            &empty_out,
+            &[],
+            None,
+        )?;
+        let b2_run2 = db.save_bot_run(
+            "b2",
+            None,
+            "manual",
+            now,
+            "2026-12-24T11:00:00+08:00",
+            "failed",
+            "2026-12-24",
+            now,
+            now,
+            0,
+            0,
+            false,
+            &empty_out,
+            &[],
+            None,
+        )?;
+
+        // Automatic pruning must NOT shrink cumulative totals.
+        assert_eq!(db.prune_bot_runs("b1", 2)?, 3);
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 24).unwrap();
+        let after_prune = db.overview_stats(today, OVERVIEW_TREND_DAYS)?;
+        assert_eq!(after_prune.totals.total(), 7);
+        assert_eq!(after_prune.by_bot["b1"].total_runs, 5);
+        assert_eq!(after_prune.by_bot["b1"].ok_runs, 2);
+        assert_eq!(after_prune.by_bot["b1"].partial_runs, 1);
+        assert_eq!(after_prune.by_bot["b1"].failed_runs, 1);
+        assert_eq!(after_prune.totals.other, 1);
+
+        // Explicit single-run delete decrements cumulative counters.
+        assert!(db.delete_bot_run("b2", b2_run)?);
+        let after_del = db.overview_stats(today, OVERVIEW_TREND_DAYS)?;
+        assert_eq!(after_del.totals.total(), 6);
+        assert_eq!(after_del.by_bot["b2"].total_runs, 1);
+        assert_eq!(after_del.by_bot["b2"].failed_runs, 1);
+        let _ = b2_run2;
+
+        // Clear removes that Bot's cumulative counters.
+        assert_eq!(db.clear_bot_runs("b1")?, 2);
+        let after_clear = db.overview_stats(today, OVERVIEW_TREND_DAYS)?;
+        assert_eq!(after_clear.totals.total(), 1);
+        assert!(!after_clear.by_bot.contains_key("b1"));
+
+        // Deleting a Bot removes its stats from global totals and daily series.
+        assert!(db.delete_bot("b2", now)?);
+        let after_bot_del = db.overview_stats(today, OVERVIEW_TREND_DAYS)?;
+        assert_eq!(after_bot_del.totals.total(), 0);
+        assert!(after_bot_del.daily.iter().all(|(_, c)| c.total() == 0));
+        Ok(())
+    }
+
+    #[test]
+    fn overview_stats_migration_backfills_existing_runs_and_skips_orphans() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let db_path = tmp.path().join("legacy.db");
+        {
+            let conn = Connection::open(&db_path)?;
+            conn.execute_batch(
+                "CREATE TABLE settings (key TEXT PRIMARY KEY, value_json TEXT NOT NULL, updated_at TEXT NOT NULL);
+                 CREATE TABLE bots (id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', bot_type TEXT NOT NULL DEFAULT 'cli_task', enabled INTEGER NOT NULL DEFAULT 1, config_json TEXT NOT NULL DEFAULT '{}', spec_json TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, last_run_at TEXT, last_status TEXT, last_focus_count INTEGER NOT NULL DEFAULT 0, last_secondary_count INTEGER NOT NULL DEFAULT 0, last_error TEXT);
+                 CREATE TABLE bot_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, bot_id TEXT NOT NULL, schedule_id TEXT, trigger_type TEXT NOT NULL, started_at TEXT NOT NULL, finished_at TEXT NOT NULL, status TEXT NOT NULL, digest_date TEXT NOT NULL, window_start TEXT NOT NULL, window_end TEXT NOT NULL, focus_count INTEGER NOT NULL DEFAULT 0, secondary_count INTEGER NOT NULL DEFAULT 0, all_sources_failed INTEGER NOT NULL DEFAULT 0, digest_json TEXT NOT NULL, slim_json TEXT NOT NULL DEFAULT '', digest_search TEXT NOT NULL DEFAULT '', deliveries_json TEXT NOT NULL DEFAULT '[]', error TEXT);
+                 INSERT INTO bots(id, name, created_at, updated_at) VALUES ('alive', 'Alive', '2026-12-01', '2026-12-01');
+                 INSERT INTO bot_runs(bot_id, trigger_type, started_at, finished_at, status, digest_date, window_start, window_end, digest_json)
+                   VALUES ('alive', 'manual', '2026-12-20T09:00:00', '2026-12-20T09:00:00', 'ok', '2026-12-20', '2026-12-20', '2026-12-20', '{}'),
+                          ('orphan', 'manual', '2026-12-20T09:00:00', '2026-12-20T09:00:00', 'failed', '2026-12-20', '2026-12-20', '2026-12-20', '{}');",
+            )?;
+        }
+        let db = Database::open(&db_path)?;
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 20).unwrap();
+        let stats = db.overview_stats(today, OVERVIEW_TREND_DAYS)?;
+        assert_eq!(stats.totals.total(), 1);
+        assert_eq!(stats.totals.ok, 1);
+        assert_eq!(stats.totals.failed, 0);
+        assert_eq!(stats.by_bot.len(), 1);
+        assert_eq!(stats.by_bot["alive"].total_runs, 1);
         Ok(())
     }
 }
