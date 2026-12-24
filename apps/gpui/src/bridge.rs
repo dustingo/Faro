@@ -1231,7 +1231,15 @@ async fn spawn_pty_inner(
             .iter()
             .find(|r| r.cli_id == req.cli_id),
     };
-    let shared = profile.map(|r| r.env.clone()).unwrap_or_default();
+    let inline_runtime = bot
+        .config
+        .agent_runtime
+        .as_ref()
+        .filter(|r| r.cli_id == req.cli_id);
+    let shared = profile
+        .map(|r| r.env.clone())
+        .or_else(|| inline_runtime.map(|r| r.env.clone()))
+        .unwrap_or_default();
     let bot_env = bot
         .config
         .execution
@@ -1245,6 +1253,11 @@ async fn spawn_pty_inner(
     if let Some(path) = profile
         .map(|r| r.command.trim())
         .filter(|p| !p.is_empty())
+        .or_else(|| {
+            inline_runtime
+                .map(|r| r.command.trim())
+                .filter(|p| !p.is_empty())
+        })
     {
         command = faro_core::agent_cli::resolve_runtime_command(path, &full_path)
             .ok_or("共享环境的 CLI 路径不可用，请检查设置")?;

@@ -1441,17 +1441,26 @@ pub async fn execute_cli(req: CliExecRequest<'_>) -> anyhow::Result<CliExecResul
         String::new()
     };
 
-    struct PiSessionGuard(Option<PathBuf>);
+    struct PiSessionGuard {
+        path: Option<PathBuf>,
+        cancel: Option<crate::scheduler::CancelToken>,
+    }
     impl Drop for PiSessionGuard {
         fn drop(&mut self) {
-            if let Some(path) = self.0.take() {
-                remove_pi_session_file(&path);
+            if let Some(path) = self.path.take() {
+                let cancelled = self.cancel.as_ref().is_some_and(|c| c.is_cancelled());
+                if cancelled && std::fs::metadata(&path).map(|m| m.len() > 0).unwrap_or(false) {
+                    crate::privacy::enforce_private_file(&path);
+                } else {
+                    remove_pi_session_file(&path);
+                }
             }
         }
     }
-    let mut pi_session_guard = PiSessionGuard(
-        (cli_id == "pi" && !session_hint.is_empty()).then(|| PathBuf::from(&session_hint)),
-    );
+    let mut pi_session_guard = PiSessionGuard {
+        path: (cli_id == "pi" && !session_hint.is_empty()).then(|| PathBuf::from(&session_hint)),
+        cancel: req.cancel.clone(),
+    };
 
     let args = build_headless_cli_args(
         cli_id,
@@ -1503,11 +1512,16 @@ pub async fn execute_cli(req: CliExecRequest<'_>) -> anyhow::Result<CliExecResul
                 cwd: cwd_str.clone(),
                 model: req.runtime.model.trim().to_string(),
             };
-            emit_session_ready(&req.progress, req.bot_id, &sess);
+            // For `pi`, wait until `pi` actually flushes the `.jsonl` file to disk before
+            // advertising takeover-readiness so clicking takeover right away never races disk I/O.
+            if cli_id != "pi" {
+                emit_session_ready(&req.progress, req.bot_id, &sess);
+            }
             Some(sess)
         } else {
             None
         };
+    let mut pi_session_emitted = false;
 
     let stream_json =
         !req.text_only && matches!(cli_id, "claude" | "codex" | "agy" | "pi" | "gemini");
@@ -1574,9 +1588,9 @@ pub async fn execute_cli(req: CliExecRequest<'_>) -> anyhow::Result<CliExecResul
     let mut last_reason_emit = last_out_emit;
 
     let preserve_pi_session_if_written = |guard: &mut PiSessionGuard| {
-        if let Some(path) = guard.0.as_ref() {
+        if let Some(path) = guard.path.as_ref() {
             if std::fs::metadata(path).map(|m| m.len() > 0).unwrap_or(false) {
-                if let Some(kept) = guard.0.take() {
+                if let Some(kept) = guard.path.take() {
                     crate::privacy::enforce_private_file(&kept);
                 }
             }
@@ -1933,6 +1947,17 @@ pub async fn execute_cli(req: CliExecRequest<'_>) -> anyhow::Result<CliExecResul
                         _ => {}
                     }
                 } else if cli_id == "pi" {
+                    if !pi_session_emitted {
+                        if let Some(sess) = session.as_ref() {
+                            if std::fs::metadata(&sess.session_id)
+                                .map(|m| m.len() > 0)
+                                .unwrap_or(false)
+                            {
+                                emit_session_ready(&req.progress, req.bot_id, sess);
+                                pi_session_emitted = true;
+                            }
+                        }
+                    }
                     match ev["type"].as_str() {
                         Some("session") => {
                             let model_trimmed = req.runtime.model.trim();
@@ -2494,7 +2519,7 @@ pub async fn execute_cli(req: CliExecRequest<'_>) -> anyhow::Result<CliExecResul
     if text.is_empty() {
         bail!("本机 CLI {cli_id} 未返回文本");
     }
-    if let Some(path) = pi_session_guard.0.take() {
+    if let Some(path) = pi_session_guard.path.take() {
         crate::privacy::enforce_private_file(&path);
     }
     Ok(CliExecResult {
@@ -3314,5 +3339,89 @@ echo '{"type":"result","status":"success","stats":{"duration_ms":120}}'
         }));
         assert!(evs.iter().any(|(p, m, _)| p == "cli" && m == "执行警告"));
         assert!(evs.iter().any(|(p, m, _)| p == "output" && m == "正在生成内容"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn execute_cli_preserves_pi_session_when_dropped_by_outer_cancel_select() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::{Arc, Mutex};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let sess_dir = tmp.path().join("sessions/pi");
+        let bin = tmp.path().join("stub-pi-cancel");
+        std::fs::write(
+            &bin,
+            r#"#!/bin/sh
+sess=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--session" ]; then
+    sess="$arg"
+  fi
+  prev="$arg"
+done
+echo '{"type":"session","version":3,"id":"pi-cancel-1"}'
+if [ -n "$sess" ]; then
+  echo '{"type":"session","version":3,"id":"pi-cancel-1"}' > "$sess"
+  echo '{"type":"message","id":"m1","message":{"role":"user","content":"hi"}}' >> "$sess"
+fi
+echo '{"type":"agent_start"}'
+sleep 30
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cancel = crate::scheduler::CancelToken::new();
+        let cancel_for_cb = cancel.clone();
+        let captured_session = Arc::new(Mutex::new(Option::<RunCliSession>::None));
+        let captured_for_cb = Arc::clone(&captured_session);
+        let runtime = crate::config::ResolvedAgentRuntime {
+            cli_id: "pi".into(),
+            command: bin.to_string_lossy().into_owned(),
+            model: "openai/gpt-5".into(),
+            env: Default::default(),
+        };
+
+        // Mirror bridge.rs / chain.rs: outer select! drops execute_cli future immediately on cancel.
+        let res = tokio::select! {
+            r = execute_cli(CliExecRequest {
+                env: Default::default(),
+                runtime: &runtime,
+                bot_id: "b_pi_takeover",
+                instruction: "check",
+                system_prompt: "",
+                cwd: Some(tmp.path()),
+                session_dir: Some(&sess_dir),
+                text_only: false,
+                timeout_seconds: Some(30),
+                progress: Some(crate::pipeline::ProgressCallback::new(move |ev| {
+                    if ev.phase == "session" {
+                        if let Some(raw) = ev.detail.as_deref() {
+                            if let Ok(sess) = serde_json::from_str::<RunCliSession>(raw) {
+                                *captured_for_cb.lock().unwrap() = Some(sess);
+                                cancel_for_cb.cancel();
+                            }
+                        }
+                    }
+                })),
+                cancel: Some(cancel.clone()),
+            }) => r,
+            _ = cancel.cancelled() => Err(anyhow::anyhow!("任务已手动停止")),
+        };
+        assert!(res.is_err());
+
+        let sess = captured_session
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("session event should fire once pi session file exists");
+        let sess_path = PathBuf::from(&sess.session_id);
+        assert!(
+            sess_path.is_file(),
+            "pi session file must survive outer select! cancellation for terminal takeover"
+        );
+        assert!(std::fs::metadata(&sess_path).unwrap().len() > 0);
     }
 }
