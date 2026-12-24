@@ -471,7 +471,7 @@ fn build_trend_card(
     lang: UiLanguage,
     days: &[(NaiveDate, DayStats)],
     recent_14: usize,
-) -> AnyElement {
+) -> gpui::Div {
     let max_total = days
         .iter()
         .map(|(_, stats)| stats.total())
@@ -598,7 +598,6 @@ fn build_trend_card(
             .child(date.format("%m/%d").to_string())
     }));
     div()
-        .w_full()
         .p(px(16.))
         .rounded(px(14.))
         .border_1()
@@ -606,6 +605,7 @@ fn build_trend_card(
         .bg(pal.well_bg)
         .flex()
         .flex_col()
+        .justify_between()
         .gap(px(14.))
         .child(
             div()
@@ -668,10 +668,14 @@ fn build_trend_card(
                 )
                 .child(labels),
         )
-        .into_any_element()
 }
 
-fn build_status_card(pal: &Palette, lang: UiLanguage, totals: &DayStats) -> AnyElement {
+fn build_status_card(
+    pal: &Palette,
+    lang: UiLanguage,
+    totals: &DayStats,
+    recent_14: usize,
+) -> gpui::Div {
     let total = totals.total();
     let mut bar = div()
         .h(px(10.))
@@ -717,7 +721,7 @@ fn build_status_card(pal: &Palette, lang: UiLanguage, totals: &DayStats) -> AnyE
     let mut rows = div()
         .flex()
         .flex_col()
-        .gap(px(7.))
+        .gap(px(9.))
         .child(status_row(
             pal,
             pal.ok,
@@ -748,8 +752,13 @@ fn build_status_card(pal: &Palette, lang: UiLanguage, totals: &DayStats) -> AnyE
             total,
         ));
     }
+    let recent_share = if total == 0 {
+        "—".to_string()
+    } else {
+        let pct = (recent_14.min(total) as f32 * 100.0 / total as f32).round();
+        format!("{recent_14}/{total} · {pct:.0}%")
+    };
     div()
-        .w_full()
         .p(px(16.))
         .rounded(px(14.))
         .border_1()
@@ -757,33 +766,62 @@ fn build_status_card(pal: &Palette, lang: UiLanguage, totals: &DayStats) -> AnyE
         .bg(pal.well_bg)
         .flex()
         .flex_col()
+        .justify_between()
         .gap(px(14.))
         .child(
             div()
                 .flex()
                 .flex_col()
-                .gap(px(2.))
+                .gap(px(14.))
                 .child(
                     div()
-                        .text_size(px(14.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(pal.ink)
-                        .child(t_en(lang, "状态分布", "Status mix")),
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .text_size(px(14.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(pal.ink)
+                                .child(t_en(lang, "状态分布", "Status mix")),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(pal.ink_muted)
+                                .child(if lang == UiLanguage::En {
+                                    format!("{total} runs total")
+                                } else {
+                                    format!("全部 {total} 次运行")
+                                }),
+                        ),
                 )
+                .child(bar)
+                .child(rows),
+        )
+        .child(
+            div()
+                .pt(px(10.))
+                .border_t_1()
+                .border_color(pal.hairline)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
                 .child(
                     div()
                         .text_size(px(11.5))
                         .text_color(pal.ink_muted)
-                        .child(if lang == UiLanguage::En {
-                            format!("{total} runs total")
-                        } else {
-                            format!("全部 {total} 次运行")
-                        }),
+                        .child(t_en(lang, "近 14 天占比", "Last 14d share")),
+                )
+                .child(
+                    div()
+                        .font_family(theme::mono_font())
+                        .text_size(px(11.5))
+                        .text_color(pal.ink_secondary)
+                        .child(recent_share),
                 ),
         )
-        .child(bar)
-        .child(rows)
-        .into_any_element()
 }
 
 fn render_bot_card(
@@ -1169,23 +1207,24 @@ pub fn render_overview(
             },
         ));
 
-    let trend_el = build_trend_card(&pal, lang, &data.days, recent_14);
-    let status_el = build_status_card(&pal, lang, &totals);
+    let trend_card = build_trend_card(&pal, lang, &data.days, recent_14);
+    let status_card = build_status_card(&pal, lang, &totals, recent_14);
     let charts_row = if inner_w < 760.0 {
         div()
             .flex()
             .flex_col()
             .gap(px(12.))
             .w_full()
-            .child(trend_el)
-            .child(status_el)
+            .child(trend_card.w_full())
+            .child(status_card.w_full())
     } else {
         div()
             .flex()
+            .items_stretch()
             .gap(px(12.))
             .w_full()
-            .child(div().flex_1().min_w(px(0.)).child(trend_el))
-            .child(div().w(px(300.)).flex_shrink_0().child(status_el))
+            .child(trend_card.flex_1().min_w(px(0.)))
+            .child(status_card.w(px(300.)).flex_shrink_0())
     };
 
     let pulses = &data.pulses;
