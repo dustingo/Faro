@@ -4,9 +4,9 @@ use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    canvas, div, point, px, quad, size, Animation, AnimationExt, AnyElement, BorderStyle, Bounds,
-    Context, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement, PathBuilder,
-    Rgba, SharedString, StatefulInteractiveElement, Styled, Window,
+    canvas, div, point, px, Animation, AnimationExt, AnyElement, Context, FontWeight,
+    InteractiveElement, IntoElement, MouseButton, ParentElement, PathBuilder, Rgba, SharedString,
+    StatefulInteractiveElement, Styled, Window,
 };
 use gpui_component::scroll::ScrollableElement;
 
@@ -810,6 +810,29 @@ fn render_radar_dot(bot_id: &str, color: Rgba, fast: bool) -> AnyElement {
         .into_any_element()
 }
 
+fn sample_polyline(pts: &[(f32, f32)], cum: &[f32], target_dist: f32) -> (f32, f32) {
+    if pts.is_empty() {
+        return (0.0, 0.0);
+    }
+    let total = *cum.last().unwrap_or(&0.0);
+    if target_dist <= 0.0 || total <= f32::EPSILON {
+        return pts[0];
+    }
+    if target_dist >= total {
+        return *pts.last().unwrap();
+    }
+    for i in 1..cum.len() {
+        if target_dist <= cum[i] {
+            let seg_len = (cum[i] - cum[i - 1]).max(f32::EPSILON);
+            let frac = ((target_dist - cum[i - 1]) / seg_len).clamp(0.0, 1.0);
+            let (x0, y0) = pts[i - 1];
+            let (x1, y1) = pts[i];
+            return (x0 + (x1 - x0) * frac, y0 + (y1 - y0) * frac);
+        }
+    }
+    *pts.last().unwrap()
+}
+
 fn render_chain_elbow(
     bot_id: &str,
     is_last_child: bool,
@@ -817,45 +840,77 @@ fn render_chain_elbow(
     relay_phase: &str,
     pal: &Palette,
 ) -> AnyElement {
-    let is_relay_active = relay_phase == "relaying" || relay_phase == "streaming";
-    let stroke_color = if is_relay_active {
-        pal.sky
+    let is_relaying = relay_phase == "relaying";
+    let is_streaming = relay_phase == "streaming";
+    let track_color = if is_relaying {
+        with_alpha(pal.sky, 0.28)
+    } else if is_streaming {
+        with_alpha(pal.sky, 0.72)
     } else if relay_phase == "done" {
-        pal.ok
+        with_alpha(pal.ok, 0.85)
     } else if is_highlighted {
-        with_alpha(pal.sky, 0.65)
+        with_alpha(pal.sky, 0.55)
     } else {
         pal.hairline_strong
     };
-    let stroke_w = if is_relay_active || relay_phase == "done" {
-        2.0
+    let arrow_base_color = if is_relaying {
+        with_alpha(pal.sky, 0.45)
     } else {
-        1.5
+        track_color
+    };
+    let stroke_w = if is_relaying || is_streaming || relay_phase == "done" {
+        1.65
+    } else {
+        1.4
     };
 
     let hairline_strong = pal.hairline_strong;
     let sky = pal.sky;
-    let paint_elbow = move |comet_t: Option<f32>| {
+    let paint_elbow = move |pulse_t: Option<f32>| {
         canvas(
             move |_bounds, _window, _cx| {},
             move |bounds, _, window, _| {
                 let x0 = bounds.origin.x.as_f32() + 6.5;
                 let y_top = bounds.origin.y.as_f32() - 2.0;
                 let y_mid = bounds.origin.y.as_f32() + bounds.size.height.as_f32() * 0.5;
-                let x_end = bounds.origin.x.as_f32() + bounds.size.width.as_f32() - 2.0;
-                let r = 6.0_f32.min((x_end - x0) * 0.6).max(2.0);
+                let x_tip = bounds.origin.x.as_f32() + bounds.size.width.as_f32() - 1.5;
+                let arrow_w = 4.2_f32;
+                let arrow_h = 2.6_f32;
+                let x_line_end = (x_tip - arrow_w + 0.6).max(x0 + 2.0);
+                let r = 5.5_f32.min((x_line_end - x0) * 0.85).max(2.0);
 
-                let mut pb = PathBuilder::stroke(px(stroke_w));
-                pb.move_to(point(px(x0), px(y_top)));
-                pb.line_to(point(px(x0), px(y_mid - r)));
-                pb.curve_to(point(px(x0 + r), px(y_mid)), point(px(x0), px(y_mid)));
-                pb.line_to(point(px(x_end), px(y_mid)));
-                if let Ok(path) = pb.build() {
-                    window.paint_path(path, stroke_color);
+                // Build equal-arc-length polyline for smooth corner travel.
+                let mut pts: Vec<(f32, f32)> = Vec::with_capacity(12);
+                pts.push((x0, y_top));
+                pts.push((x0, y_mid - r));
+                let corner_steps = 8;
+                for s in 1..=corner_steps {
+                    let u = s as f32 / corner_steps as f32;
+                    let inv = 1.0 - u;
+                    let qx = inv * inv * x0 + 2.0 * inv * u * x0 + u * u * (x0 + r);
+                    let qy = inv * inv * (y_mid - r) + 2.0 * inv * u * y_mid + u * u * y_mid;
+                    pts.push((qx, qy));
+                }
+                if x_line_end > x0 + r + 0.2 {
+                    pts.push((x_line_end, y_mid));
                 }
 
+                // Base elbow stroke
+                let mut pb = PathBuilder::stroke(px(stroke_w));
+                for (i, &(px_x, px_y)) in pts.iter().enumerate() {
+                    if i == 0 {
+                        pb.move_to(point(px(px_x), px(px_y)));
+                    } else {
+                        pb.line_to(point(px(px_x), px(px_y)));
+                    }
+                }
+                if let Ok(path) = pb.build() {
+                    window.paint_path(path, track_color);
+                }
+
+                // Vertical trunk continuation for non-last siblings
                 if !is_last_child {
-                    let mut cont_pb = PathBuilder::stroke(px(1.5));
+                    let mut cont_pb = PathBuilder::stroke(px(1.4));
                     cont_pb.move_to(point(px(x0), px(y_mid - r)));
                     cont_pb.line_to(point(
                         px(x0),
@@ -866,52 +921,81 @@ fn render_chain_elbow(
                     }
                 }
 
-                let mut arrow_pb = PathBuilder::stroke(px(stroke_w));
-                arrow_pb.move_to(point(px(x_end - 3.5), px(y_mid - 2.5)));
-                arrow_pb.line_to(point(px(x_end), px(y_mid)));
-                arrow_pb.line_to(point(px(x_end - 3.5), px(y_mid + 2.5)));
-                if let Ok(path) = arrow_pb.build() {
-                    window.paint_path(path, stroke_color);
+                // Tapered fiber-optic light pulse strictly hugging the elbow curve
+                let mut tip_boost = 0.0_f32;
+                if let Some(t) = pulse_t {
+                    let travel_frac = 0.72_f32;
+                    if t < travel_frac {
+                        let u = (t / travel_frac).clamp(0.0, 1.0);
+                        let eased = u * u * (3.0 - 2.0 * u);
+
+                        let mut cum = Vec::with_capacity(pts.len());
+                        cum.push(0.0_f32);
+                        for i in 1..pts.len() {
+                            let dx = pts[i].0 - pts[i - 1].0;
+                            let dy = pts[i].1 - pts[i - 1].1;
+                            cum.push(cum[i - 1] + (dx * dx + dy * dy).sqrt());
+                        }
+                        let total = *cum.last().unwrap_or(&0.0);
+                        if total > 1.0 {
+                            let beam_len = (total * 0.42).max(10.0);
+                            let head = eased * (total + beam_len);
+                            let tail = head - beam_len;
+
+                            let segs = 10;
+                            for seg in 0..segs {
+                                let d0 = (tail + (seg as f32 / segs as f32) * beam_len)
+                                    .clamp(0.0, total);
+                                let d1 = (tail + ((seg + 1) as f32 / segs as f32) * beam_len)
+                                    .clamp(0.0, total);
+                                if d1 - d0 <= 0.15 {
+                                    continue;
+                                }
+                                let frac = (seg as f32 + 0.5) / segs as f32;
+                                let env = if frac < 0.82 {
+                                    (frac / 0.82).powi(2)
+                                } else {
+                                    1.0 - 0.25 * ((frac - 0.82) / 0.18)
+                                };
+                                let p0 = sample_polyline(&pts, &cum, d0);
+                                let p1 = sample_polyline(&pts, &cum, d1);
+
+                                let mut glow_pb = PathBuilder::stroke(px(3.4));
+                                glow_pb.move_to(point(px(p0.0), px(p0.1)));
+                                glow_pb.line_to(point(px(p1.0), px(p1.1)));
+                                if let Ok(path) = glow_pb.build() {
+                                    window.paint_path(path, with_alpha(sky, env * 0.24));
+                                }
+
+                                let mut core_pb = PathBuilder::stroke(px(2.0));
+                                core_pb.move_to(point(px(p0.0), px(p0.1)));
+                                core_pb.line_to(point(px(p1.0), px(p1.1)));
+                                if let Ok(path) = core_pb.build() {
+                                    window.paint_path(path, with_alpha(sky, env * 0.96));
+                                }
+                            }
+
+                            let dist_to_tip = (head - total).abs();
+                            if dist_to_tip < beam_len * 0.6 {
+                                tip_boost = (1.0 - dist_to_tip / (beam_len * 0.6)).clamp(0.0, 1.0);
+                            }
+                        }
+                    }
                 }
 
-                if let Some(t) = comet_t {
-                    let (cx_p, cy_p) = if t < 0.45 {
-                        let u = t / 0.45;
-                        (x0, y_top + u * ((y_mid - r) - y_top))
-                    } else if t < 0.65 {
-                        let u = (t - 0.45) / 0.20;
-                        let inv = 1.0 - u;
-                        let qx = inv * inv * x0 + 2.0 * inv * u * x0 + u * u * (x0 + r);
-                        let qy = inv * inv * (y_mid - r) + 2.0 * inv * u * y_mid + u * u * y_mid;
-                        (qx, qy)
-                    } else {
-                        let u = (t - 0.65) / 0.35;
-                        (x0 + r + u * (x_end - (x0 + r)), y_mid)
-                    };
-                    let halo = Bounds {
-                        origin: point(px(cx_p - 4.5), px(cy_p - 4.5)),
-                        size: size(px(9.0), px(9.0)),
-                    };
-                    window.paint_quad(quad(
-                        halo,
-                        px(4.5),
-                        with_alpha(sky, 0.34),
-                        px(0.),
-                        crate::theme::clear(),
-                        BorderStyle::Solid,
-                    ));
-                    let core = Bounds {
-                        origin: point(px(cx_p - 2.5), px(cy_p - 2.5)),
-                        size: size(px(5.0), px(5.0)),
-                    };
-                    window.paint_quad(quad(
-                        core,
-                        px(2.5),
-                        sky,
-                        px(0.),
-                        crate::theme::clear(),
-                        BorderStyle::Solid,
-                    ));
+                // Crisp filled micro-arrowhead flush with the horizontal segment
+                let arrow_color = if tip_boost > 0.01 {
+                    with_alpha(sky, (0.45 + 0.55 * tip_boost).clamp(0.0, 1.0))
+                } else {
+                    arrow_base_color
+                };
+                let mut arrow_pb = PathBuilder::fill();
+                arrow_pb.move_to(point(px(x_tip), px(y_mid)));
+                arrow_pb.line_to(point(px(x_tip - arrow_w), px(y_mid - arrow_h)));
+                arrow_pb.line_to(point(px(x_tip - arrow_w), px(y_mid + arrow_h)));
+                arrow_pb.close();
+                if let Ok(path) = arrow_pb.build() {
+                    window.paint_path(path, arrow_color);
                 }
             },
         )
@@ -919,13 +1003,13 @@ fn render_chain_elbow(
     };
 
     let container = div().w(px(18.)).min_h(px(56.)).h_full().flex_shrink_0();
-    if is_relay_active {
-        let dur = if relay_phase == "relaying" { 950 } else { 1500 };
+    // Pulse only during the brief `relaying` handoff; settle into a calm solid line once streaming.
+    if is_relaying {
         container
             .child(
                 div().size_full().with_animation(
-                    SharedString::from(format!("rail-elbow-comet-{bot_id}")),
-                    Animation::new(Duration::from_millis(dur)).repeat(),
+                    SharedString::from(format!("rail-elbow-beam-{bot_id}")),
+                    Animation::new(Duration::from_millis(1100)).repeat(),
                     move |el, t| el.child(paint_elbow(Some(t))),
                 ),
             )

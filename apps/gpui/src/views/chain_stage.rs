@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    canvas, div, point, px, relative, Animation, AnimationExt, AnyElement, Context, FontWeight,
+    canvas, div, point, px, Animation, AnimationExt, AnyElement, Context, FontWeight,
     InteractiveElement, IntoElement, ParentElement, PathBuilder, Rgba, SharedString,
     StatefulInteractiveElement, Styled,
 };
@@ -199,13 +199,17 @@ pub fn render_chain_stage(
             .into_any_element()
     } else if done_relay.is_some() {
         div()
+            .flex()
+            .items_center()
+            .gap(px(5.))
             .px(px(8.))
             .py(px(2.))
             .rounded(px(10.))
             .bg(pal.ok_tint)
             .text_size(px(11.))
             .text_color(pal.ok)
-            .child(format!("✓ {}", t(lang, "已协同完成")))
+            .child(icons::icon("check", 11., pal.ok))
+            .child(t(lang, "已协同完成"))
             .into_any_element()
     } else {
         div()
@@ -397,104 +401,193 @@ pub fn render_chain_stage(
                 let pill_text = match relay.map(|r| r.phase.as_str()) {
                     Some("relaying") => {
                         let r = relay.unwrap();
-                        format!(
-                            "⚡ {}",
-                            if r.item_count > 0 {
-                                if lang == UiLanguage::En {
-                                    format!("{} signal(s)", r.item_count)
-                                } else {
-                                    format!("{} 条信号", r.item_count)
-                                }
+                        if r.item_count > 0 {
+                            if lang == UiLanguage::En {
+                                format!("{} signal(s)", r.item_count)
                             } else {
-                                t(lang, "传递信号")
+                                format!("{} 条信号", r.item_count)
                             }
-                        )
+                        } else {
+                            t(lang, "传递信号")
+                        }
                     }
-                    Some("streaming") => format!("▶ {}", t(lang, "接收协同")),
-                    Some("done") => format!("✓ {}", t(lang, "已协同完成")),
+                    Some("streaming") => t(lang, "接收协同"),
+                    Some("done") => t(lang, "已协同完成"),
                     Some("skipped") => t(lang, "跳过"),
                     _ => chain_when_label(
                         lang,
                         target.config.chain_trigger.as_ref().map(|c| c.when.as_str()),
                     ),
                 };
-                let active = phase == "relaying" || phase == "streaming";
-                let line_color = if active {
-                    pal.sky
-                } else if phase == "done" {
-                    pal.ok
+                let is_relaying = phase == "relaying";
+                let active = is_relaying || phase == "streaming";
+                let is_done = phase == "done";
+                let track_color = if active {
+                    with_alpha(pal.sky, 0.24)
+                } else if is_done {
+                    with_alpha(pal.ok, 0.85)
                 } else {
                     pal.hairline_strong
                 };
+                let arrow_base_color = if active {
+                    with_alpha(pal.sky, 0.5)
+                } else {
+                    track_color
+                };
+                let sky = pal.sky;
+                let paint_conduit = move |pulse_t: Option<f32>| {
+                    canvas(
+                        move |_bounds, _window, _cx| {},
+                        move |bounds, _, window, _| {
+                            let x0 = bounds.origin.x.as_f32() + 2.0;
+                            let x_tip = bounds.origin.x.as_f32() + bounds.size.width.as_f32() - 2.0;
+                            let y_mid = bounds.origin.y.as_f32() + bounds.size.height.as_f32() * 0.5;
+                            let arrow_w = 5.5_f32;
+                            let arrow_h = 3.2_f32;
+                            let x_line_end = (x_tip - arrow_w + 0.6).max(x0 + 2.0);
+                            let total = (x_line_end - x0).max(1.0);
+
+                            // Seamless base track line flush with arrowhead
+                            let mut track_pb = PathBuilder::stroke(px(1.65));
+                            track_pb.move_to(point(px(x0), px(y_mid)));
+                            track_pb.line_to(point(px(x_line_end), px(y_mid)));
+                            if let Ok(path) = track_pb.build() {
+                                window.paint_path(path, track_color);
+                            }
+
+                            // Fiber-optic tapered light pulse with ease-in-out and calm breath pause
+                            let mut tip_boost = 0.0_f32;
+                            if let Some(t) = pulse_t {
+                                let travel_frac = if is_relaying { 0.72_f32 } else { 0.62_f32 };
+                                let peak_alpha = if is_relaying { 0.96_f32 } else { 0.70_f32 };
+                                if t < travel_frac {
+                                    let u = (t / travel_frac).clamp(0.0, 1.0);
+                                    let eased = u * u * (3.0 - 2.0 * u);
+                                    let beam_len = (total * 0.34).max(18.0);
+                                    let head = eased * (total + beam_len);
+                                    let tail = head - beam_len;
+
+                                    let segs = 12;
+                                    for seg in 0..segs {
+                                        let d0 = (tail + (seg as f32 / segs as f32) * beam_len)
+                                            .clamp(0.0, total);
+                                        let d1 = (tail
+                                            + ((seg + 1) as f32 / segs as f32) * beam_len)
+                                            .clamp(0.0, total);
+                                        if d1 - d0 <= 0.2 {
+                                            continue;
+                                        }
+                                        let frac = (seg as f32 + 0.5) / segs as f32;
+                                        let env = if frac < 0.82 {
+                                            (frac / 0.82).powi(2)
+                                        } else {
+                                            1.0 - 0.25 * ((frac - 0.82) / 0.18)
+                                        };
+                                        let sx0 = x0 + d0;
+                                        let sx1 = x0 + d1;
+
+                                        let mut glow_pb = PathBuilder::stroke(px(4.2));
+                                        glow_pb.move_to(point(px(sx0), px(y_mid)));
+                                        glow_pb.line_to(point(px(sx1), px(y_mid)));
+                                        if let Ok(path) = glow_pb.build() {
+                                            window.paint_path(
+                                                path,
+                                                with_alpha(sky, env * peak_alpha * 0.22),
+                                            );
+                                        }
+
+                                        let mut core_pb = PathBuilder::stroke(px(2.15));
+                                        core_pb.move_to(point(px(sx0), px(y_mid)));
+                                        core_pb.line_to(point(px(sx1), px(y_mid)));
+                                        if let Ok(path) = core_pb.build() {
+                                            window.paint_path(
+                                                path,
+                                                with_alpha(sky, env * peak_alpha),
+                                            );
+                                        }
+                                    }
+
+                                    let dist_to_tip = (head - total).abs();
+                                    if dist_to_tip < beam_len * 0.55 {
+                                        tip_boost =
+                                            (1.0 - dist_to_tip / (beam_len * 0.55)).clamp(0.0, 1.0);
+                                    }
+                                }
+                            }
+
+                            // Crisp filled arrowhead flush with track
+                            let arrow_color = if tip_boost > 0.01 {
+                                with_alpha(sky, (0.5 + 0.5 * tip_boost).clamp(0.0, 1.0))
+                            } else {
+                                arrow_base_color
+                            };
+                            let mut arrow_pb = PathBuilder::fill();
+                            arrow_pb.move_to(point(px(x_tip), px(y_mid)));
+                            arrow_pb.line_to(point(px(x_tip - arrow_w), px(y_mid - arrow_h)));
+                            arrow_pb.line_to(point(px(x_tip - arrow_w), px(y_mid + arrow_h)));
+                            arrow_pb.close();
+                            if let Ok(path) = arrow_pb.build() {
+                                window.paint_path(path, arrow_color);
+                            }
+                        },
+                    )
+                    .size_full()
+                };
+
+                let mut pill = div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .px(px(8.))
+                    .py(px(2.))
+                    .rounded(px(10.))
+                    .bg(if active {
+                        pal.sky_tint
+                    } else if is_done {
+                        pal.ok_tint
+                    } else {
+                        pal.pill_bg
+                    })
+                    .text_size(px(11.))
+                    .text_color(if active {
+                        pal.sky
+                    } else if is_done {
+                        pal.ok
+                    } else {
+                        pal.ink_secondary
+                    });
+                if active {
+                    pill = pill.child(div().size(px(5.)).rounded(px(2.5)).bg(pal.sky));
+                } else if is_done {
+                    pill = pill.child(icons::icon("check", 11., pal.ok));
+                }
+                pill = pill.child(pill_text);
+
                 conduit_stack = conduit_stack.child(
                     div()
                         .flex()
                         .flex_col()
                         .items_center()
-                        .gap(px(5.))
-                        .child(
-                            div()
-                                .px(px(8.))
-                                .py(px(2.))
-                                .rounded(px(10.))
-                                .bg(if active {
-                                    pal.sky_tint
-                                } else if phase == "done" {
-                                    pal.ok_tint
-                                } else {
-                                    pal.pill_bg
-                                })
-                                .text_size(px(11.))
-                                .text_color(if active {
-                                    pal.sky
-                                } else if phase == "done" {
-                                    pal.ok
-                                } else {
-                                    pal.ink_secondary
-                                })
-                                .child(pill_text),
-                        )
+                        .gap(px(4.))
+                        .child(pill)
                         .child({
-                            let mut track = div()
-                                .relative()
-                                .w_full()
-                                .flex()
-                                .items_center()
-                                .child(div().flex_1().h(px(2.)).rounded(px(1.)).bg(line_color))
-                                .child(icons::icon("chevronRight", 12., line_color));
+                            let track_box = div().w_full().h(px(14.));
                             if active {
-                                let dur = if phase == "relaying" { 900 } else { 1450 };
+                                let dur = if is_relaying { 1050 } else { 1850 };
                                 let edge_id = SharedString::from(format!(
-                                    "chain-conduit-comet-{}-{}",
+                                    "chain-conduit-beam-{}-{}",
                                     parent_id, target.id
                                 ));
-                                track = track.child(
-                                    div()
-                                        .absolute()
-                                        .top(px(0.))
-                                        .bottom(px(0.))
-                                        .left(px(0.))
-                                        .right(px(10.))
-                                        .flex()
-                                        .items_center()
-                                        .with_animation(
-                                            edge_id,
-                                            Animation::new(Duration::from_millis(dur)).repeat(),
-                                            move |el, t| {
-                                                let alpha = (1.0 - (t - 0.5).abs() * 1.4).clamp(0.2, 1.0);
-                                                el.child(
-                                                    div()
-                                                        .absolute()
-                                                        .left(relative(t * 0.92))
-                                                        .size(px(7.))
-                                                        .rounded(px(3.5))
-                                                        .bg(with_alpha(pal.sky, alpha)),
-                                                )
-                                            },
-                                        ),
-                                );
+                                track_box.child(
+                                    div().size_full().with_animation(
+                                        edge_id,
+                                        Animation::new(Duration::from_millis(dur)).repeat(),
+                                        move |el, t| el.child(paint_conduit(Some(t))),
+                                    ),
+                                )
+                            } else {
+                                track_box.child(paint_conduit(None))
                             }
-                            track
                         }),
                 );
             }
