@@ -186,6 +186,7 @@ pub struct TerminalDockState {
     pub runtime_id: Option<String>,
     pub question: String,
     pub session_id: Option<String>,
+    pub direct_session: Option<faro_core::agent_cli::RunCliSession>,
     pub resumed: Option<bool>,
     pub status: TerminalStatus,
     pub error: String,

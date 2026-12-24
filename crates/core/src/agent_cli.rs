@@ -1549,6 +1549,16 @@ pub async fn execute_cli(req: CliExecRequest<'_>) -> anyhow::Result<CliExecResul
         .unwrap_or_else(std::time::Instant::now);
     let mut last_reason_emit = last_out_emit;
 
+    let preserve_pi_session_if_written = |guard: &mut PiSessionGuard| {
+        if let Some(path) = guard.0.as_ref() {
+            if std::fs::metadata(path).map(|m| m.len() > 0).unwrap_or(false) {
+                if let Some(kept) = guard.0.take() {
+                    crate::privacy::enforce_private_file(&kept);
+                }
+            }
+        }
+    };
+
     if let Some(stdout) = child.stdout.take() {
         let mut lines = BufReader::new(stdout).lines();
         loop {
@@ -1558,6 +1568,7 @@ pub async fn execute_cli(req: CliExecRequest<'_>) -> anyhow::Result<CliExecResul
                     _ = cancel.cancelled() => {
                         drop(process);
                         let _ = child.kill().await;
+                        preserve_pi_session_if_written(&mut pi_session_guard);
                         bail!("任务已手动停止");
                     }
                     _ = tokio::time::sleep_until(dl) => {
@@ -1571,6 +1582,7 @@ pub async fn execute_cli(req: CliExecRequest<'_>) -> anyhow::Result<CliExecResul
                     _ = cancel.cancelled() => {
                         drop(process);
                         let _ = child.kill().await;
+                        preserve_pi_session_if_written(&mut pi_session_guard);
                         bail!("任务已手动停止");
                     }
                 },
@@ -2051,6 +2063,7 @@ pub async fn execute_cli(req: CliExecRequest<'_>) -> anyhow::Result<CliExecResul
             _ = cancel.cancelled() => {
                 drop(process);
                 let _ = child.kill().await;
+                preserve_pi_session_if_written(&mut pi_session_guard);
                 bail!("任务已手动停止");
             }
             _ = tokio::time::sleep_until(dl) => {
@@ -2064,6 +2077,7 @@ pub async fn execute_cli(req: CliExecRequest<'_>) -> anyhow::Result<CliExecResul
             _ = cancel.cancelled() => {
                 drop(process);
                 let _ = child.kill().await;
+                preserve_pi_session_if_written(&mut pi_session_guard);
                 bail!("任务已手动停止");
             }
         },

@@ -274,6 +274,7 @@ impl AppState {
             runtime_id: model.runtime_id.clone(),
             question: display_question,
             session_id: Some(session_id.clone()),
+            direct_session: None,
             resumed: None,
             status: TerminalStatus::Starting,
             error: String::new(),
@@ -347,7 +348,7 @@ impl AppState {
             model: dock.model.clone(),
             runtime_id: dock.runtime_id.clone(),
             question,
-            direct_session: None,
+            direct_session: dock.direct_session.clone(),
             cols,
             rows,
         });
@@ -368,9 +369,9 @@ impl AppState {
             self.bridge.pty_close(sid);
         }
         self.terminal_ui.borrow_mut().remove_run(run_id);
-        if edit {
+        if edit && run_id > 0 {
             self.follow_up_questions.insert(run_id, dock.question.clone());
-        } else {
+        } else if run_id > 0 {
             self.follow_up_questions.remove(&run_id);
         }
         self.terminal_dock = None;
@@ -469,6 +470,7 @@ impl AppState {
             runtime_id: runtime_id.clone(),
             question: label,
             session_id: Some(session_id.clone()),
+            direct_session: Some(sess.clone()),
             resumed: Some(true),
             status: TerminalStatus::Starting,
             error: String::new(),
@@ -993,6 +995,13 @@ impl AppState {
             || dock.status == TerminalStatus::Exited
             || !dock.error.is_empty()
         {
+            let can_edit_question = run_id > 0;
+            let btn_label = if can_edit_question {
+                t_en(lang, "返回编辑问题", "Edit question")
+            } else {
+                t_en(lang, "关闭终端", "Close terminal")
+            };
+            let confirm_title = btn_label.clone();
             body_children.push(
                 div()
                     .flex_shrink_0()
@@ -1001,15 +1010,18 @@ impl AppState {
                     .child(
                         ui::button(
                             "terminal-edit",
-                            t_en(lang, "返回编辑问题", "Edit question"),
+                            btn_label,
                             &pal,
                             ui::BtnKind::Normal,
                             false,
                         )
                         .on_click(cx.listener(move |this, _ev, _window, cx| {
                             this.terminal_confirm_action(
-                                t_en(this.language, "返回编辑问题", "Edit question"),
-                                ConfirmAction::TerminalEnd { run_id, edit: true },
+                                confirm_title.clone(),
+                                ConfirmAction::TerminalEnd {
+                                    run_id,
+                                    edit: can_edit_question,
+                                },
                                 cx,
                             );
                         })),
