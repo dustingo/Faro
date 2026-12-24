@@ -158,16 +158,7 @@ pub fn render_chain_stage(
             .bg(pal.sky_tint)
             .text_size(px(11.))
             .text_color(pal.sky)
-            .child(
-                div().size(px(6.)).rounded(px(3.)).bg(pal.sky).with_animation(
-                    SharedString::from(format!("chain-head-dot-{}", bot.id)),
-                    Animation::new(Duration::from_millis(900)).repeat(),
-                    |el, t| {
-                        let op = 0.4 + 0.6 * (0.5 - 0.5 * (t * std::f32::consts::TAU).cos());
-                        el.opacity(op)
-                    },
-                ),
-            )
+            .child(div().size(px(6.)).rounded(px(3.)).bg(pal.sky))
             .child(if relay.reason.is_empty() {
                 t(lang, "传递信号")
             } else {
@@ -185,16 +176,7 @@ pub fn render_chain_stage(
             .bg(pal.sky_tint)
             .text_size(px(11.))
             .text_color(pal.sky)
-            .child(
-                div().size(px(6.)).rounded(px(3.)).bg(pal.sky).with_animation(
-                    SharedString::from(format!("chain-head-dot-run-{}", bot.id)),
-                    Animation::new(Duration::from_millis(900)).repeat(),
-                    |el, t| {
-                        let op = 0.4 + 0.6 * (0.5 - 0.5 * (t * std::f32::consts::TAU).cos());
-                        el.opacity(op)
-                    },
-                ),
-            )
+            .child(div().size(px(6.)).rounded(px(3.)).bg(pal.sky))
             .child(t_en(lang, "协同流转中…", "Chain in progress…"))
             .into_any_element()
     } else if done_relay.is_some() {
@@ -420,16 +402,19 @@ pub fn render_chain_stage(
                     ),
                 };
                 let is_relaying = phase == "relaying";
-                let active = is_relaying || phase == "streaming";
+                let is_streaming = phase == "streaming";
+                let active = is_relaying || is_streaming;
                 let is_done = phase == "done";
-                let track_color = if active {
-                    with_alpha(pal.sky, 0.24)
+                let track_color = if is_relaying {
+                    with_alpha(pal.sky, 0.26)
+                } else if is_streaming {
+                    with_alpha(pal.sky, 0.72)
                 } else if is_done {
                     with_alpha(pal.ok, 0.85)
                 } else {
                     pal.hairline_strong
                 };
-                let arrow_base_color = if active {
+                let arrow_base_color = if is_relaying {
                     with_alpha(pal.sky, 0.5)
                 } else {
                     track_color
@@ -458,8 +443,8 @@ pub fn render_chain_stage(
                             // Fiber-optic tapered light pulse with ease-in-out and calm breath pause
                             let mut tip_boost = 0.0_f32;
                             if let Some(t) = pulse_t {
-                                let travel_frac = if is_relaying { 0.72_f32 } else { 0.62_f32 };
-                                let peak_alpha = if is_relaying { 0.96_f32 } else { 0.70_f32 };
+                                let travel_frac = 0.72_f32;
+                                let peak_alpha = 0.96_f32;
                                 if t < travel_frac {
                                     let u = (t / travel_frac).clamp(0.0, 1.0);
                                     let eased = u * u * (3.0 - 2.0 * u);
@@ -572,8 +557,9 @@ pub fn render_chain_stage(
                         .child(pill)
                         .child({
                             let track_box = div().w_full().h(px(14.));
-                            if active {
-                                let dur = if is_relaying { 1050 } else { 1850 };
+                            // Flow light beam during the brief handoff (`relaying`), then settle
+                            // into a calm solid sky line while the downstream Bot runs (`streaming`).
+                            if is_relaying {
                                 let edge_id = SharedString::from(format!(
                                     "chain-conduit-beam-{}-{}",
                                     parent_id, target.id
@@ -581,7 +567,7 @@ pub fn render_chain_stage(
                                 track_box.child(
                                     div().size_full().with_animation(
                                         edge_id,
-                                        Animation::new(Duration::from_millis(dur)).repeat(),
+                                        Animation::new(Duration::from_millis(1050)).repeat(),
                                         move |el, t| el.child(paint_conduit(Some(t))),
                                     ),
                                 )

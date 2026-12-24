@@ -267,6 +267,7 @@ impl AppState {
                 self.mark_bot_running(&ev.to_bot_id, Some(now));
                 self.run_logs.insert(ev.to_bot_id.clone(), Vec::new());
                 let from_id = ev.from_bot_id.clone();
+                let to_id = ev.to_bot_id.clone();
                 delay(cx, 1450, move |this, cx| {
                     let mut changed = false;
                     if let Some(cur) = this.active_relays.get_mut(&edge_key) {
@@ -275,16 +276,25 @@ impl AppState {
                             changed = true;
                         }
                     }
-                    // Always clear the matching `sending` pulse on `from_id`, even if
-                    // `active_relays[edge_key]` already transitioned to `done`/`skipped`
-                    // because the downstream Bot finished or failed faster than 1450ms.
+                    // Clear the transient handoff pulses (`sending` on upstream, `receiving` on
+                    // downstream) once the 1.45s handoff window ends so the downstream Bot
+                    // transitions cleanly into its calm running state.
                     if this
                         .node_pulse
                         .get(&from_id)
-                        .map(|p| p.ts == now)
+                        .map(|p| p.ts == now && p.phase == "sending")
                         .unwrap_or(false)
                     {
                         this.node_pulse.remove(&from_id);
+                        changed = true;
+                    }
+                    if this
+                        .node_pulse
+                        .get(&to_id)
+                        .map(|p| p.ts == now && p.phase == "receiving")
+                        .unwrap_or(false)
+                    {
+                        this.node_pulse.remove(&to_id);
                         changed = true;
                     }
                     if changed {
@@ -1804,7 +1814,7 @@ fn sweep_stale_chain_state(
         .collect();
     let live_receivers: std::collections::HashSet<&str> = active_relays
         .values()
-        .filter(|r| r.phase == "relaying" || r.phase == "streaming")
+        .filter(|r| r.phase == "relaying")
         .map(|r| r.to_bot_id.as_str())
         .collect();
     let stale_pulses: Vec<String> = node_pulse

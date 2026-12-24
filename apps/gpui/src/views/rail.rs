@@ -775,38 +775,12 @@ fn render_rail_avatar(
     wrap.into_any_element()
 }
 
-fn render_radar_dot(bot_id: &str, color: Rgba, fast: bool) -> AnyElement {
-    let dur = if fast { 750 } else { 1150 };
+fn render_live_dot(color: Rgba) -> AnyElement {
     div()
-        .relative()
-        .size(px(12.))
-        .flex()
-        .items_center()
-        .justify_center()
+        .size(px(6.))
+        .rounded(px(3.))
+        .bg(color)
         .flex_shrink_0()
-        .child(
-            div()
-                .absolute()
-                .inset_0()
-                .with_animation(
-                    SharedString::from(format!("rail-dot-pulse-{bot_id}")),
-                    Animation::new(Duration::from_millis(dur)).repeat(),
-                    move |el, t| {
-                        let d = 6.0 + t * 6.0;
-                        let alpha = (1.0 - t) * 0.55;
-                        el.flex()
-                            .items_center()
-                            .justify_center()
-                            .child(
-                                div()
-                                    .size(px(d))
-                                    .rounded(px(d * 0.5))
-                                    .bg(with_alpha(color, alpha)),
-                            )
-                    },
-                ),
-        )
-        .child(div().size(px(6.)).rounded(px(3.)).bg(color))
         .into_any_element()
 }
 
@@ -1141,7 +1115,7 @@ fn render_rail_node(
         .unwrap_or_default();
     let sub_text = if rail_state == "sending" {
         t_en(lang, "传递信号 →", "Sending signal →")
-    } else if rail_state == "receiving" && is_running {
+    } else if (rail_state == "receiving" || is_relay_active) && is_running {
         format!("{} · {}", t_en(lang, "协同执行中", "Chained run"), elapsed)
     } else if rail_state == "receiving" {
         t_en(lang, "接收协同…", "Receiving handoff…")
@@ -1232,14 +1206,6 @@ fn render_rail_node(
                 .w(px(3.))
                 .rounded(px(2.))
                 .bg(pal.sky)
-                .with_animation(
-                    SharedString::from(format!("rail-accent-sky-{}", bot.id)),
-                    Animation::new(Duration::from_millis(850)).repeat(),
-                    |el, t| {
-                        let op = 0.55 + 0.45 * (0.5 - 0.5 * (t * std::f32::consts::TAU).cos());
-                        el.opacity(op)
-                    },
-                )
                 .into_any_element(),
         ),
         "running" => {
@@ -1253,14 +1219,6 @@ fn render_rail_node(
                     .w(px(3.))
                     .rounded(px(2.))
                     .bg(bar_color)
-                    .with_animation(
-                        SharedString::from(format!("rail-accent-run-{}", bot.id)),
-                        Animation::new(Duration::from_millis(1200)).repeat(),
-                        |el, t| {
-                            let op = 0.5 + 0.5 * (0.5 - 0.5 * (t * std::f32::consts::TAU).cos());
-                            el.opacity(op)
-                        },
-                    )
                     .into_any_element(),
             )
         }
@@ -1416,11 +1374,7 @@ fn render_rail_node(
                             )
                         })
                         .child(if show_live_dot {
-                            render_radar_dot(
-                                &bot.id,
-                                dot_color,
-                                rail_state == "sending" || rail_state == "receiving",
-                            )
+                            render_live_dot(dot_color)
                         } else if rail_state == "done" {
                             div()
                                 .px(px(5.))
