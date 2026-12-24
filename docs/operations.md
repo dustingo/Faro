@@ -7,7 +7,7 @@
 将 DMG 和同名的 `.dmg.sha256` 文件放在同一目录中，进入该目录，按实际文件名执行校验。
 
 ```bash
-shasum -a 256 -c Faro-0.3.0-beta.3-arm64.dmg.sha256
+shasum -a 256 -c Faro-0.3.0-beta.4-arm64.dmg.sha256
 ```
 
 确认校验结果为 `OK` 后，挂载 DMG，将 Faro 拖入「应用程序」。可从 [GitHub Releases](https://github.com/dustingo/Faro/releases) 下载最新 Beta 安装包；若当前安装包尚未完成 Apple 公证或系统拦截，可[从源码构建](../README.zh-CN.md#快速开始)。
