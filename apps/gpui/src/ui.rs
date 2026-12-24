@@ -205,7 +205,7 @@ pub fn divider(p: &Palette) -> Div {
     div().h(px(1.)).w_full().bg(p.hairline)
 }
 
-/// Animated circular spinner using GPUI's PathBuilder and AnimationExt.
+/// Animated fine-ring spinner with smooth breathing sweep and tapered tail.
 pub fn spinner(id: impl Into<ElementId>, size_px: f32, track: Rgba, arc: Rgba) -> AnyElement {
     let elem_id = id.into();
     div()
@@ -216,32 +216,33 @@ pub fn spinner(id: impl Into<ElementId>, size_px: f32, track: Rgba, arc: Rgba) -
                 .size_full()
                 .with_animation(
                     elem_id,
-                    Animation::new(Duration::from_millis(850)).repeat(),
+                    Animation::new(Duration::from_millis(1050)).repeat(),
                     move |_el, delta| {
-                        let start_angle = delta * std::f32::consts::TAU;
-                        let sweep = std::f32::consts::TAU * 0.72;
+                        let tau = std::f32::consts::TAU;
+                        let phase = delta * tau;
+                        let start_angle = phase + 0.32 * phase.sin();
+                        let sweep = tau * (0.28 + 0.18 * (0.5 - 0.5 * phase.cos()));
                         div().size_full().child(
                             canvas(
                                 move |_bounds, _window, _cx| {},
                                 move |bounds, _, window, _| {
+                                    let dim = bounds
+                                        .size
+                                        .width
+                                        .as_f32()
+                                        .min(bounds.size.height.as_f32());
                                     let cx_p = bounds.origin.x.as_f32()
                                         + bounds.size.width.as_f32() * 0.5;
                                     let cy_p = bounds.origin.y.as_f32()
                                         + bounds.size.height.as_f32() * 0.5;
-                                    let radius = (bounds
-                                        .size
-                                        .width
-                                        .as_f32()
-                                        .min(bounds.size.height.as_f32())
-                                        * 0.5
-                                        - 1.2)
-                                        .max(2.0);
-                                    let stroke_w = px(1.8);
+                                    let stroke_f = (dim * 0.115).clamp(1.35, 1.9);
+                                    let radius = (dim * 0.5 - stroke_f * 0.65).max(2.0);
+                                    let stroke_w = px(stroke_f);
 
                                     let mut track_pb = PathBuilder::stroke(stroke_w);
-                                    let steps = 24usize;
+                                    let steps = 36usize;
                                     for i in 0..=steps {
-                                        let a = (i as f32 / steps as f32) * std::f32::consts::TAU;
+                                        let a = (i as f32 / steps as f32) * tau;
                                         let pt = point(
                                             px(cx_p + radius * a.cos()),
                                             px(cy_p + radius * a.sin()),
@@ -256,21 +257,54 @@ pub fn spinner(id: impl Into<ElementId>, size_px: f32, track: Rgba, arc: Rgba) -
                                         window.paint_path(path, track);
                                     }
 
-                                    let mut arc_pb = PathBuilder::stroke(stroke_w);
-                                    let arc_steps = 20usize;
-                                    for i in 0..=arc_steps {
-                                        let a = start_angle + (i as f32 / arc_steps as f32) * sweep;
-                                        let pt = point(
-                                            px(cx_p + radius * a.cos()),
-                                            px(cy_p + radius * a.sin()),
-                                        );
-                                        if i == 0 {
-                                            arc_pb.move_to(pt);
-                                        } else {
-                                            arc_pb.line_to(pt);
+                                    // Draw tapered arc in smooth overlapping micro-segments
+                                    let segs = 12usize;
+                                    let sub = 3usize;
+                                    for seg in 0..segs {
+                                        let f0 = seg as f32 / segs as f32;
+                                        let f1 = (seg + 1) as f32 / segs as f32;
+                                        let frac = (f0 + f1) * 0.5;
+                                        let alpha = arc.a * (0.18 + 0.82 * frac.powf(1.35));
+                                        let mut seg_pb = PathBuilder::stroke(stroke_w);
+                                        for k in 0..=sub {
+                                            let f = f0 + (f1 - f0) * (k as f32 / sub as f32);
+                                            let a = start_angle + f * sweep;
+                                            let pt = point(
+                                                px(cx_p + radius * a.cos()),
+                                                px(cy_p + radius * a.sin()),
+                                            );
+                                            if k == 0 {
+                                                seg_pb.move_to(pt);
+                                            } else {
+                                                seg_pb.line_to(pt);
+                                            }
+                                        }
+                                        if let Ok(path) = seg_pb.build() {
+                                            window.paint_path(path, Rgba { a: alpha, ..arc });
                                         }
                                     }
-                                    if let Ok(path) = arc_pb.build() {
+
+                                    // Rounded leading tip cap
+                                    let end_angle = start_angle + sweep;
+                                    let tip_x = cx_p + radius * end_angle.cos();
+                                    let tip_y = cy_p + radius * end_angle.sin();
+                                    let cap_r = stroke_f * 0.5;
+                                    let mut cap_pb = PathBuilder::fill();
+                                    let cap_steps = 10usize;
+                                    for i in 0..cap_steps {
+                                        let a = (i as f32 / cap_steps as f32) * tau;
+                                        let pt = point(
+                                            px(tip_x + cap_r * a.cos()),
+                                            px(tip_y + cap_r * a.sin()),
+                                        );
+                                        if i == 0 {
+                                            cap_pb.move_to(pt);
+                                        } else {
+                                            cap_pb.line_to(pt);
+                                        }
+                                    }
+                                    cap_pb.close();
+                                    if let Ok(path) = cap_pb.build() {
                                         window.paint_path(path, arc);
                                     }
                                 },

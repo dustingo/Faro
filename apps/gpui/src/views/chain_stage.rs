@@ -235,80 +235,63 @@ pub fn render_chain_stage(
         } else {
             t(lang, "已暂停")
         };
-        let border = if is_running || matches!(pulse.map(|p| p.phase.as_str()), Some("sending") | Some("receiving"))
-        {
-            pal.sky
-        } else if pulse.map(|p| p.phase.as_str()) == Some("done") {
-            pal.ok
+        let is_pulsing = matches!(
+            pulse.map(|p| p.phase.as_str()),
+            Some("sending") | Some("receiving")
+        );
+        let is_done = pulse.map(|p| p.phase.as_str()) == Some("done");
+        let is_active = is_running || is_pulsing;
+        let border = if is_active {
+            with_alpha(pal.sky, 0.34)
+        } else if is_done {
+            with_alpha(pal.ok, 0.34)
         } else if is_current {
             pal.hairline_strong
         } else {
             pal.hairline
         };
-        let bg = if is_current { pal.active_bg } else { pal.canvas_bg };
+        let bg = if is_active && !is_current {
+            with_alpha(pal.sky, 0.05)
+        } else if is_done && !is_current {
+            with_alpha(pal.ok, 0.05)
+        } else if is_current {
+            pal.active_bg
+        } else {
+            pal.canvas_bg
+        };
         let nid = n.id.clone();
         let avatar_id = if n.config.avatar.is_empty() {
             None
         } else {
             Some(n.config.avatar.as_str())
         };
-        let is_pulsing = matches!(
-            pulse.map(|p| p.phase.as_str()),
-            Some("sending") | Some("receiving")
-        );
-        let mut avatar_wrap = div()
-            .relative()
-            .size(px(32.))
+        let avatar_wrap = div()
+            .size(px(28.))
             .flex()
             .items_center()
             .justify_center()
             .flex_shrink_0()
             .child(ui::avatar(avatar_id, 26.));
-        if is_running || is_pulsing {
-            let ring_color = pal.sky;
-            avatar_wrap = avatar_wrap.child(
+        let trailing: Option<AnyElement> = if is_active {
+            Some(ui::spinner(
+                SharedString::from(format!("chain-node-spin-{}", n.id)),
+                13.,
+                with_alpha(pal.sky, 0.18),
+                pal.sky,
+            ))
+        } else if is_done {
+            Some(
                 div()
-                    .absolute()
-                    .inset_0()
-                    .with_animation(
-                        SharedString::from(format!("chain-node-ring-{}", n.id)),
-                        Animation::new(Duration::from_millis(1050)).repeat(),
-                        move |el, t| {
-                            let start_angle = t * std::f32::consts::TAU;
-                            let sweep = std::f32::consts::TAU * 0.65;
-                            el.child(
-                                canvas(
-                                    move |_bounds, _window, _cx| {},
-                                    move |bounds, _, window, _| {
-                                        let cx_p = bounds.origin.x.as_f32()
-                                            + bounds.size.width.as_f32() * 0.5;
-                                        let cy_p = bounds.origin.y.as_f32()
-                                            + bounds.size.height.as_f32() * 0.5;
-                                        let r = bounds.size.width.as_f32() * 0.5 - 0.5;
-                                        let mut arc_pb = PathBuilder::stroke(px(1.8));
-                                        for i in 0..=18 {
-                                            let a = start_angle + (i as f32 / 18.0) * sweep;
-                                            let pt = point(
-                                                px(cx_p + r * a.cos()),
-                                                px(cy_p + r * a.sin()),
-                                            );
-                                            if i == 0 {
-                                                arc_pb.move_to(pt);
-                                            } else {
-                                                arc_pb.line_to(pt);
-                                            }
-                                        }
-                                        if let Ok(path) = arc_pb.build() {
-                                            window.paint_path(path, ring_color);
-                                        }
-                                    },
-                                )
-                                .size_full(),
-                            )
-                        },
-                    ),
-            );
-        }
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icons::icon("check", 12., pal.ok))
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
         div()
             .id(SharedString::from(format!("chain-node-{}", n.id)))
             .w_full()
@@ -344,10 +327,11 @@ pub fn render_chain_stage(
                     .child(
                         div()
                             .text_size(px(11.))
-                            .text_color(if is_running { pal.sky } else { pal.ink_muted })
+                            .text_color(if is_active { pal.sky } else if is_done { pal.ok } else { pal.ink_muted })
                             .child(status_text),
                     ),
             )
+            .when_some(trailing, |this, el| this.child(el))
             .on_click(cx.listener(move |this, _ev, _window, cx| {
                 this.show_bot(&nid, None, cx);
             }))
@@ -593,7 +577,7 @@ pub fn render_chain_stage(
         .rounded(px(12.))
         .border_1()
         .border_color(if is_live {
-            pal.sky
+            with_alpha(pal.sky, 0.38)
         } else {
             pal.hairline
         })

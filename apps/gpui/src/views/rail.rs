@@ -635,152 +635,14 @@ fn with_alpha(c: Rgba, alpha: f32) -> Rgba {
     Rgba { a: alpha, ..c }
 }
 
-fn render_rail_avatar(
-    bot_id: &str,
-    avatar_id: Option<&str>,
-    rail_state: &str,
-    is_relay_active: bool,
-    pal: &Palette,
-) -> AnyElement {
-    let avatar_el = ui::avatar(avatar_id, 35.);
-    let active_color = if is_relay_active || rail_state == "sending" || rail_state == "receiving" {
-        pal.sky
-    } else if rail_state == "running" {
-        pal.amber
-    } else if rail_state == "done" {
-        pal.ok
-    } else if rail_state == "attention" {
-        pal.crit
-    } else {
-        return div()
-            .size(px(39.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .flex_shrink_0()
-            .child(avatar_el)
-            .into_any_element();
-    };
-
-    let mut wrap = div()
-        .relative()
-        .size(px(39.))
+fn render_rail_avatar(avatar_id: Option<&str>) -> AnyElement {
+    div()
+        .size(px(36.))
         .flex()
         .items_center()
         .justify_center()
         .flex_shrink_0()
-        .child(avatar_el);
-
-    if rail_state == "sending" || rail_state == "receiving" {
-        let anim_id = SharedString::from(format!("rail-avatar-wave-{bot_id}-{rail_state}"));
-        wrap = wrap.child(
-            div()
-                .absolute()
-                .inset_0()
-                .with_animation(
-                    anim_id,
-                    Animation::new(Duration::from_millis(950)).repeat(),
-                    move |el, t| {
-                        let pad = -t * 3.0;
-                        let alpha = (1.0 - t) * 0.85;
-                        el.child(
-                            div()
-                                .absolute()
-                                .top(px(pad))
-                                .bottom(px(pad))
-                                .left(px(pad))
-                                .right(px(pad))
-                                .rounded(px(12. + t * 2.))
-                                .border(px(1.8))
-                                .border_color(with_alpha(active_color, alpha)),
-                        )
-                    },
-                ),
-        );
-    } else if rail_state == "running" {
-        let anim_id = SharedString::from(format!("rail-avatar-orbit-{bot_id}"));
-        wrap = wrap.child(
-            div()
-                .absolute()
-                .inset_0()
-                .with_animation(
-                    anim_id,
-                    Animation::new(Duration::from_millis(1100)).repeat(),
-                    move |el, t| {
-                        let start_angle = t * std::f32::consts::TAU;
-                        let sweep = std::f32::consts::TAU * 0.62;
-                        el.child(
-                            canvas(
-                                move |_bounds, _window, _cx| {},
-                                move |bounds, _, window, _| {
-                                    let cx_p = bounds.origin.x.as_f32()
-                                        + bounds.size.width.as_f32() * 0.5;
-                                    let cy_p = bounds.origin.y.as_f32()
-                                        + bounds.size.height.as_f32() * 0.5;
-                                    let r = bounds.size.width.as_f32() * 0.5 - 0.5;
-                                    let mut track_pb = PathBuilder::stroke(px(1.5));
-                                    for i in 0..=24 {
-                                        let a = (i as f32 / 24.0) * std::f32::consts::TAU;
-                                        let pt = point(px(cx_p + r * a.cos()), px(cy_p + r * a.sin()));
-                                        if i == 0 {
-                                            track_pb.move_to(pt);
-                                        } else {
-                                            track_pb.line_to(pt);
-                                        }
-                                    }
-                                    if let Ok(path) = track_pb.build() {
-                                        window.paint_path(path, with_alpha(active_color, 0.22));
-                                    }
-
-                                    let mut arc_pb = PathBuilder::stroke(px(2.0));
-                                    for i in 0..=18 {
-                                        let a = start_angle + (i as f32 / 18.0) * sweep;
-                                        let pt = point(px(cx_p + r * a.cos()), px(cy_p + r * a.sin()));
-                                        if i == 0 {
-                                            arc_pb.move_to(pt);
-                                        } else {
-                                            arc_pb.line_to(pt);
-                                        }
-                                    }
-                                    if let Ok(path) = arc_pb.build() {
-                                        window.paint_path(path, active_color);
-                                    }
-                                },
-                            )
-                            .size_full(),
-                        )
-                    },
-                ),
-        );
-    } else if rail_state == "done" {
-        wrap = wrap.child(
-            div()
-                .absolute()
-                .inset_0()
-                .rounded(px(12.))
-                .border(px(2.))
-                .border_color(active_color),
-        );
-    } else if rail_state == "attention" {
-        wrap = wrap.child(
-            div()
-                .absolute()
-                .inset_0()
-                .rounded(px(12.))
-                .border(px(1.5))
-                .border_color(with_alpha(active_color, 0.8)),
-        );
-    }
-
-    wrap.into_any_element()
-}
-
-fn render_live_dot(color: Rgba) -> AnyElement {
-    div()
-        .size(px(6.))
-        .rounded(px(3.))
-        .bg(color)
-        .flex_shrink_0()
+        .child(ui::avatar(avatar_id, 35.))
         .into_any_element()
 }
 
@@ -1163,88 +1025,28 @@ fn render_rail_node(
     } else {
         pal.ink_muted
     };
-    let show_live_dot = is_running || rail_state == "sending" || rail_state == "receiving";
-    let dot_color = match rail_state {
-        "sending" | "receiving" => pal.sky,
-        "done" => pal.ok,
-        "attention" => pal.crit,
-        "running" if is_relay_active => pal.sky,
-        "running" => pal.amber,
-        _ => pal.ink_muted,
+    let show_live_spinner = is_running || rail_state == "sending" || rail_state == "receiving";
+    let spinner_color = if is_relay_active || rail_state == "sending" || rail_state == "receiving" {
+        pal.sky
+    } else {
+        pal.amber
     };
 
     let row_bg = if is_relay_active || rail_state == "sending" || rail_state == "receiving" {
-        pal.sky_tint
+        with_alpha(pal.sky, 0.08)
     } else if rail_state == "running" {
-        pal.amber_tint
+        with_alpha(pal.amber, 0.08)
     } else if rail_state == "done" {
-        with_alpha(pal.ok, 0.08)
+        with_alpha(pal.ok, 0.07)
     } else if is_selected {
         pal.active_bg
     } else {
         crate::theme::clear()
     };
-    let row_border = if is_relay_active || rail_state == "sending" || rail_state == "receiving" {
-        with_alpha(pal.sky, 0.38)
-    } else if rail_state == "running" {
-        with_alpha(pal.amber, 0.38)
-    } else if rail_state == "done" {
-        with_alpha(pal.ok, 0.34)
-    } else if is_selected {
+    let row_border = if is_selected {
         pal.hairline
     } else {
         crate::theme::clear()
-    };
-
-    let accent_bar: Option<AnyElement> = match rail_state {
-        "sending" | "receiving" => Some(
-            div()
-                .absolute()
-                .left(px(2.))
-                .top(px(8.))
-                .bottom(px(8.))
-                .w(px(3.))
-                .rounded(px(2.))
-                .bg(pal.sky)
-                .into_any_element(),
-        ),
-        "running" => {
-            let bar_color = if is_relay_active { pal.sky } else { pal.amber };
-            Some(
-                div()
-                    .absolute()
-                    .left(px(2.))
-                    .top(px(8.))
-                    .bottom(px(8.))
-                    .w(px(3.))
-                    .rounded(px(2.))
-                    .bg(bar_color)
-                    .into_any_element(),
-            )
-        }
-        "done" => Some(
-            div()
-                .absolute()
-                .left(px(2.))
-                .top(px(8.))
-                .bottom(px(8.))
-                .w(px(3.))
-                .rounded(px(2.))
-                .bg(pal.ok)
-                .into_any_element(),
-        ),
-        "attention" => Some(
-            div()
-                .absolute()
-                .left(px(2.))
-                .top(px(8.))
-                .bottom(px(8.))
-                .w(px(3.))
-                .rounded(px(2.))
-                .bg(pal.crit)
-                .into_any_element(),
-        ),
-        _ => None,
     };
 
     let avatar_id = if bot.config.avatar.is_empty() {
@@ -1289,14 +1091,7 @@ fn render_rail_node(
         .bg(row_bg)
         .hover(move |s| s.bg(pal.hover_bg))
         .when(!bot.enabled && !is_running, |this| this.opacity(0.65))
-        .when_some(accent_bar, |this, bar| this.child(bar))
-        .child(render_rail_avatar(
-            &bot.id,
-            avatar_id,
-            rail_state,
-            is_relay_active,
-            pal,
-        ))
+        .child(render_rail_avatar(avatar_id))
         .child(
             div()
                 .flex_1()
@@ -1373,17 +1168,20 @@ fn render_rail_node(
                                 ),
                             )
                         })
-                        .child(if show_live_dot {
-                            render_live_dot(dot_color)
+                        .child(if show_live_spinner {
+                            ui::spinner(
+                                SharedString::from(format!("rail-spin-{}", bot.id)),
+                                13.,
+                                with_alpha(spinner_color, 0.18),
+                                spinner_color,
+                            )
                         } else if rail_state == "done" {
                             div()
-                                .px(px(5.))
-                                .rounded(px(6.))
-                                .bg(pal.ok_tint)
-                                .text_size(px(11.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(pal.ok)
-                                .child("✓")
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(icons::icon("check", 12., pal.ok))
                                 .into_any_element()
                         } else if !is_running && hist_attn > 0 {
                             div()
@@ -1393,6 +1191,13 @@ fn render_rail_node(
                                 .text_size(px(11.))
                                 .text_color(pal.crit)
                                 .child(hist_attn.to_string())
+                                .into_any_element()
+                        } else if rail_state == "attention" {
+                            div()
+                                .size(px(6.))
+                                .rounded(px(3.))
+                                .bg(pal.crit)
+                                .flex_shrink_0()
                                 .into_any_element()
                         } else {
                             div().into_any_element()
