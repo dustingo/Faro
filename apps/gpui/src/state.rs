@@ -254,6 +254,12 @@ impl Default for EventEffects {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ExecEditState {
+    pub retries: Option<u8>,
+    pub no_timeout: Option<bool>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum UpdateInstallState {
     #[default]
@@ -371,7 +377,7 @@ pub struct AppState {
     pub execution_details_open: bool,
     pub history_modal_open: bool,
     pub history_selected_bot: Option<String>,
-    pub exec_edits: HashMap<String, u8>,
+    pub exec_edits: HashMap<String, ExecEditState>,
     pub pending_focus_terminal: bool,
     pub pending_focus_root: bool,
     pub pending_focus_palette: bool,

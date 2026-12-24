@@ -2245,7 +2245,7 @@ fn set_source_params_from_inputs(
                 raw.trim()
                     .parse::<i64>()
                     .ok()
-                    .map(|v| v.clamp(1, 1800))
+                    .map(|v| v.clamp(1, 86_400))
             } else {
                 prev.get("timeout_seconds").and_then(|v| v.as_i64())
             };

@@ -153,6 +153,7 @@ impl Adapter for CliAdapter {
                 working_dir: ctx.execution.cwd.clone(),
                 env: env_pairs,
                 timeout_seconds: ctx.execution.timeout,
+                no_timeout: ctx.execution.no_timeout,
             };
             let script_label = derive_script_label(command, &args);
             emit_progress(
@@ -173,7 +174,8 @@ impl Adapter for CliAdapter {
             let mut invocation = invoke_command_with_progress(
                 &spec,
                 ctx.run_dir,
-                (ctx.execution.timeout > 0).then_some(ctx.execution.timeout),
+                (!ctx.execution.no_timeout && ctx.execution.timeout > 0)
+                    .then_some(ctx.execution.timeout),
                 false,
                 cp.max_output_chars,
                 ctx.progress.as_ref(),

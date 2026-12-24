@@ -152,15 +152,24 @@ impl AppState {
         }
         let env_raw = self.input_value(&format!("{prefix}:env"), cx);
         let env = parse_env_text(&env_raw, validate)?;
-        let timeout = self
-            .input_value(&format!("{prefix}:timeout"), cx)
-            .trim()
-            .parse::<u64>()
-            .unwrap_or(0);
+        let no_timeout = self
+            .exec_edits
+            .get(prefix)
+            .and_then(|e| e.no_timeout)
+            .unwrap_or(base.no_timeout);
+        let timeout_key = format!("{prefix}:timeout");
+        let timeout = if self.inputs.contains_key(&timeout_key) {
+            self.input_value(&timeout_key, cx)
+                .trim()
+                .parse::<u64>()
+                .unwrap_or(0)
+        } else {
+            base.timeout
+        };
         let retries = self
             .exec_edits
             .get(prefix)
-            .copied()
+            .and_then(|e| e.retries)
             .unwrap_or(base.retries);
         let execution = Execution {
             cwd: self.input_value(&format!("{prefix}:cwd"), cx).trim().to_string(),
@@ -170,6 +179,7 @@ impl AppState {
                 .to_string(),
             env,
             timeout,
+            no_timeout,
             retries,
         };
         if validate {
@@ -1736,10 +1746,16 @@ pub fn execution_fields_ui(
     let retries = app
         .exec_edits
         .get(prefix)
-        .copied()
+        .and_then(|e| e.retries)
         .unwrap_or(execution.retries);
+    let no_timeout = app
+        .exec_edits
+        .get(prefix)
+        .and_then(|e| e.no_timeout)
+        .unwrap_or(execution.no_timeout);
     let lang_c = lang;
     let prefix_owned = prefix.to_string();
+    let prefix_for_timeout = prefix.to_string();
     let retries_label = if retries == 0 {
         t_en(lang, "关闭", "Off")
     } else if lang == UiLanguage::En {
@@ -1766,7 +1782,7 @@ pub fn execution_fields_ui(
                         value: n.to_string(),
                         label,
                         on_select: std::rc::Rc::new(move |this: &mut AppState, cx| {
-                            this.exec_edits.insert(key.clone(), n);
+                            this.exec_edits.entry(key.clone()).or_default().retries = Some(n);
                             cx.notify();
                         }),
                     }
@@ -1868,9 +1884,70 @@ pub fn execution_fields_ui(
                 )),
         ))
         .child(ui::field_wrap(
-            t_en(lang, "超时秒数（0 使用默认值）", "Timeout in seconds (0 = default)"),
+            t_en(lang, "执行超时", "Execution timeout"),
             &pal,
-            timeout,
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .child(
+                                    div()
+                                        .text_size(px(13.))
+                                        .text_color(pal.ink)
+                                        .child(t_en(lang, "不限制超时", "No timeout limit")),
+                                )
+                                .child(ui::hint_text(
+                                    t_en(
+                                        lang,
+                                        "适合耗时较长的 AI 编译、开发与打包任务（运行中仍可随时手动停止）。",
+                                        "For long-running AI builds, coding, or packaging tasks (you can still stop manually anytime).",
+                                    ),
+                                    &pal,
+                                )),
+                        )
+                        .child(
+                            ui::switch_control(
+                                SharedString::from(format!("{prefix}:no-timeout")),
+                                no_timeout,
+                                &pal,
+                            )
+                            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                this.exec_edits
+                                    .entry(prefix_for_timeout.clone())
+                                    .or_default()
+                                    .no_timeout = Some(!no_timeout);
+                                cx.notify();
+                            })),
+                        ),
+                )
+                .when(!no_timeout, |this| {
+                    this.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .child(timeout)
+                            .child(ui::hint_text(
+                                t_en(
+                                    lang,
+                                    "超时秒数：0 表示使用默认值（AI 300 秒 / 脚本 120 秒），上限 86400 秒（24 小时）。",
+                                    "Timeout in seconds: 0 = default (AI 300s / script 120s), up to 86400s (24h).",
+                                ),
+                                &pal,
+                            )),
+                    )
+                }),
         ))
         .child(ui::field_wrap(
             t_en(lang, "失败自动重试", "Auto-retry on failure"),

@@ -63,6 +63,14 @@ async fn resolve_onepassword_ref(key: &str, reference: &str) -> Result<String> {
     Ok(val)
 }
 
+/// Upper bound for an explicit numeric timeout (24 hours).
+/// Set `Execution::no_timeout = true` for completely unbounded runs.
+pub const MAX_EXECUTION_TIMEOUT_SECONDS: u64 = 86_400;
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Execution {
@@ -70,14 +78,17 @@ pub struct Execution {
     pub output_dir: String,
     pub env: BTreeMap<String, String>,
     pub timeout: u64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub no_timeout: bool,
     pub retries: u8,
 }
 
 impl Execution {
     pub fn validate(&self) -> Result<()> {
         ensure!(
-            self.retries <= 3 && self.timeout <= 1800,
-            "最多重试 3 次，超时不超过 1800 秒"
+            self.retries <= 3
+                && (self.no_timeout || self.timeout <= MAX_EXECUTION_TIMEOUT_SECONDS),
+            "最多重试 3 次，超时不超过 86400 秒（或开启不限制超时）"
         );
         ensure!(
             self.cwd.is_empty()
@@ -334,6 +345,29 @@ mod tests {
         };
         let err = exec.resolve_environment().await.unwrap_err().to_string();
         assert!(err.contains("FARO_DEFINITELY_UNSET_VAR_98765"), "{err}");
+    }
+
+    #[test]
+    fn execution_validate_allows_no_timeout_and_24h_ceiling() {
+        let ok_24h = Execution {
+            timeout: MAX_EXECUTION_TIMEOUT_SECONDS,
+            ..Execution::default()
+        };
+        assert!(ok_24h.validate().is_ok());
+
+        let too_large = Execution {
+            timeout: MAX_EXECUTION_TIMEOUT_SECONDS + 1,
+            no_timeout: false,
+            ..Execution::default()
+        };
+        assert!(too_large.validate().is_err());
+
+        let unlimited = Execution {
+            timeout: MAX_EXECUTION_TIMEOUT_SECONDS + 1,
+            no_timeout: true,
+            ..Execution::default()
+        };
+        assert!(unlimited.validate().is_ok());
     }
 
     #[cfg(unix)]

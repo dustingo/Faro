@@ -16,8 +16,9 @@ use tokio::process::Command;
 
 use crate::child_process::ChildProcess;
 
-/// Hard ceiling on how long any single script invocation may run.
-pub const MAX_TOOL_TIMEOUT_SECONDS: u64 = 1800;
+/// Hard ceiling on an explicit numeric script timeout (24 hours).
+/// Set `CommandSpec::no_timeout = true` to run without a timeout ceiling.
+pub const MAX_TOOL_TIMEOUT_SECONDS: u64 = crate::execution::MAX_EXECUTION_TIMEOUT_SECONDS;
 /// Hard ceiling on captured stdout/stderr per invocation.
 pub const MAX_TOOL_OUTPUT_CHARS: usize = 200_000;
 
@@ -31,6 +32,7 @@ pub struct CommandSpec {
     pub working_dir: String,
     pub env: Vec<(String, String)>,
     pub timeout_seconds: u64,
+    pub no_timeout: bool,
 }
 
 /// Result of a single command invocation.
@@ -318,13 +320,19 @@ pub async fn invoke_command_with_progress(
         return ToolInvocation::failed(spec, "blocked", e.to_string(), 0);
     }
 
-    let timeout_secs = timeout_override
-        .unwrap_or(if spec.timeout_seconds == 0 {
-            120
-        } else {
-            spec.timeout_seconds
-        })
-        .clamp(1, MAX_TOOL_TIMEOUT_SECONDS);
+    let timeout_secs: Option<u64> = if spec.no_timeout && timeout_override.is_none() {
+        None
+    } else {
+        Some(
+            timeout_override
+                .unwrap_or(if spec.timeout_seconds == 0 {
+                    120
+                } else {
+                    spec.timeout_seconds
+                })
+                .clamp(1, MAX_TOOL_TIMEOUT_SECONDS),
+        )
+    };
     let cap = max_output_chars.clamp(1, MAX_TOOL_OUTPUT_CHARS);
 
     let work_dir: PathBuf = if spec.working_dir.trim().is_empty() {
@@ -385,24 +393,40 @@ pub async fn invoke_command_with_progress(
         )?;
         Ok::<_, std::io::Error>(status)
     };
-    let status = match tokio::time::timeout(Duration::from_secs(timeout_secs), wait).await {
-        Ok(Ok(status)) => {
-            process.disarm();
-            Some(status)
-        }
-        Ok(Err(e)) => {
-            return ToolInvocation::failed(
-                spec,
-                "failed",
-                format!("读取进程输出失败: {e}"),
-                started.elapsed().as_millis() as i64,
-            )
-        }
-        Err(_) => {
-            drop(process);
-            let _ = child.kill().await;
-            None
-        }
+    let status = match timeout_secs {
+        Some(secs) => match tokio::time::timeout(Duration::from_secs(secs), wait).await {
+            Ok(Ok(status)) => {
+                process.disarm();
+                Some(status)
+            }
+            Ok(Err(e)) => {
+                return ToolInvocation::failed(
+                    spec,
+                    "failed",
+                    format!("读取进程输出失败: {e}"),
+                    started.elapsed().as_millis() as i64,
+                )
+            }
+            Err(_) => {
+                drop(process);
+                let _ = child.kill().await;
+                None
+            }
+        },
+        None => match wait.await {
+            Ok(status) => {
+                process.disarm();
+                Some(status)
+            }
+            Err(e) => {
+                return ToolInvocation::failed(
+                    spec,
+                    "failed",
+                    format!("读取进程输出失败: {e}"),
+                    started.elapsed().as_millis() as i64,
+                )
+            }
+        },
     };
     let duration_ms = started.elapsed().as_millis() as i64;
     let clean = |s: &[u8]| {
@@ -438,7 +462,10 @@ pub async fn invoke_command_with_progress(
         stderr,
         truncated: t1 || t2 || out.overflow || err.overflow,
         error: if status.is_none() {
-            Some(format!("执行超过 {timeout_secs} 秒被终止"))
+            Some(format!(
+                "执行超过 {} 秒被终止",
+                timeout_secs.unwrap_or(0)
+            ))
         } else if success {
             None
         } else {
@@ -527,5 +554,23 @@ mod tests {
         assert_eq!(captured.len(), 1);
         assert!(!captured[0].contains("SECRET_BOUNDARY_TOKEN"));
         assert!(captured[0].contains("[REDACTED]"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn invoke_command_respects_no_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = CommandSpec {
+            id: "unlimited".into(),
+            name: "Unlimited".into(),
+            command: "/bin/sh".into(),
+            args: vec!["-c".into(), "echo done-unlimited".into()],
+            timeout_seconds: 1,
+            no_timeout: true,
+            ..CommandSpec::default()
+        };
+        let inv = invoke_command(&spec, dir.path(), None, false, 4096).await;
+        assert_eq!(inv.status, "ok");
+        assert!(inv.stdout.contains("done-unlimited"));
     }
 }

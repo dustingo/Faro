@@ -17,11 +17,13 @@ use crate::pipeline::emit_progress;
 
 const DEFAULT_AGENT_TIMEOUT_SECONDS: u64 = 300;
 
-fn agent_timeout(seconds: u64) -> u64 {
-    if seconds == 0 {
-        DEFAULT_AGENT_TIMEOUT_SECONDS
+fn agent_timeout(seconds: u64, no_timeout: bool) -> Option<u64> {
+    if no_timeout {
+        None
+    } else if seconds == 0 {
+        Some(DEFAULT_AGENT_TIMEOUT_SECONDS)
     } else {
-        seconds.min(1800)
+        Some(seconds.min(crate::execution::MAX_EXECUTION_TIMEOUT_SECONDS))
     }
 }
 
@@ -111,7 +113,7 @@ impl Adapter for AgentAdapter {
                     session_dir: Some(&session_dir),
                     env: resolved_env.values,
                     text_only: false,
-                    timeout_seconds: Some(agent_timeout(ap.timeout_seconds)),
+                    timeout_seconds: agent_timeout(ap.timeout_seconds, ctx.execution.no_timeout),
                     progress: ctx.progress.clone(),
                     cancel: ctx.cancel.clone(),
                 })
@@ -189,7 +191,7 @@ impl Adapter for AgentAdapter {
                 "agent_runtime": runtime,
                 "cwd": cwd.display().to_string(),
                 "max_turns": 0,
-                "timeout_seconds": agent_timeout(ap.timeout_seconds),
+                "timeout_seconds": agent_timeout(ap.timeout_seconds, ctx.execution.no_timeout).unwrap_or(0),
             });
 
             let bridge = async {
@@ -362,12 +364,32 @@ impl Adapter for AgentAdapter {
                     }),
                 )])
             };
-            tokio::time::timeout(
-                std::time::Duration::from_secs(agent_timeout(ap.timeout_seconds)),
-                bridge,
-            )
-            .await
-            .map_err(|_| anyhow::anyhow!("Agent 执行超时"))?
+            match agent_timeout(ap.timeout_seconds, ctx.execution.no_timeout) {
+                Some(secs) => tokio::time::timeout(
+                    std::time::Duration::from_secs(secs),
+                    bridge,
+                )
+                .await
+                .map_err(|_| anyhow::anyhow!("Agent 执行超时"))?,
+                None => bridge.await,
+            }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agent_timeout_supports_default_ceiling_and_unlimited() {
+        assert_eq!(agent_timeout(0, false), Some(DEFAULT_AGENT_TIMEOUT_SECONDS));
+        assert_eq!(agent_timeout(600, false), Some(600));
+        assert_eq!(
+            agent_timeout(999_999, false),
+            Some(crate::execution::MAX_EXECUTION_TIMEOUT_SECONDS)
+        );
+        assert_eq!(agent_timeout(0, true), None);
+        assert_eq!(agent_timeout(300, true), None);
     }
 }
