@@ -94,6 +94,7 @@ pub struct PtySpawnRequest {
     pub model: String,
     pub runtime_id: Option<String>,
     pub question: Option<String>,
+    pub direct_session: Option<faro_core::agent_cli::RunCliSession>,
     pub cols: u16,
     pub rows: u16,
 }
@@ -881,9 +882,10 @@ impl Bridge {
         let tx = self.tx.clone();
         let paths = self.paths.clone();
         let pty = self.pty.clone();
+        let scheduler = self.scheduler.clone();
         self.rt.spawn(async move {
             let run_id = req.run_id;
-            let result = spawn_pty_inner(&paths, &pty, &tx, req).await;
+            let result = spawn_pty_inner(&paths, &pty, &scheduler, &tx, req).await;
             let _ = tx.send(BridgeEvent::TerminalSpawned { run_id, result }).await;
         });
     }
@@ -1169,6 +1171,7 @@ impl Bridge {
 async fn spawn_pty_inner(
     paths: &RuntimePaths,
     pty_manager: &PtyManager,
+    scheduler: &SchedulerController,
     tx: &Sender<BridgeEvent>,
     req: PtySpawnRequest,
 ) -> Result<PtySpawnPayload, String> {
@@ -1189,11 +1192,25 @@ async fn spawn_pty_inner(
     {
         return Err("请选择有效的模型".to_string());
     }
+    if req.direct_session.is_some() {
+        // Give the cancelled headless CLI a brief window to exit and flush its session file.
+        for _ in 0..24 {
+            if !scheduler.running_bot_ids().iter().any(|id| id == &req.bot_id) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(75)).await;
+        }
+    }
     let db = Database::open(&paths.db_path).map_err(|e| e.to_string())?;
-    let run = db
-        .get_bot_run(&req.bot_id, req.run_id)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "这条运行记录已不存在".to_string())?;
+    let run = if req.direct_session.is_none() {
+        Some(
+            db.get_bot_run(&req.bot_id, req.run_id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "这条运行记录已不存在".to_string())?,
+        )
+    } else {
+        None
+    };
     let bot = db
         .get_bot(&req.bot_id)
         .map_err(|e| e.to_string())?
@@ -1233,7 +1250,10 @@ async fn spawn_pty_inner(
             .ok_or("共享环境的 CLI 路径不可用，请检查设置")?;
     }
 
-    let saved_session = faro_core::agent_cli::extract_run_session(&run);
+    let saved_session = req
+        .direct_session
+        .clone()
+        .or_else(|| run.as_ref().and_then(faro_core::agent_cli::extract_run_session));
     let can_resume = saved_session.as_ref().and_then(|sess| {
         if sess.cli_id != req.cli_id {
             return None;
@@ -1252,14 +1272,13 @@ async fn spawn_pty_inner(
     let append_context = matches!(req.cli_id.as_str(), "claude" | "pi");
     let (work_dir, mut args, explored) = if let Some((cwd_path, resume_args)) = can_resume {
         (cwd_path, resume_args, None)
-    } else {
+    } else if let Some(ref run_rec) = run {
         let explore_dir = tempfile::Builder::new()
             .prefix("faro-explore-")
             .tempdir()
             .map_err(|e| e.to_string())?;
-        let dir =
-            faro_core::agent_cli::prepare_explore_dir(explore_dir.path(), &bot_name, &run)
-                .map_err(|e| format!("{e:#}"))?;
+        let dir = faro_core::agent_cli::prepare_explore_dir(explore_dir.path(), &bot_name, run_rec)
+            .map_err(|e| format!("{e:#}"))?;
         let mut fallback_args =
             faro_core::agent_cli::interactive_cli_args(&req.cli_id, &req.model, "");
         if append_context {
@@ -1269,6 +1288,8 @@ async fn spawn_pty_inner(
             );
         }
         (dir, fallback_args, Some(explore_dir))
+    } else {
+        return Err("无法衔接该运行会话，可能 CLI 尚未持久化会话或工作目录不可用".to_string());
     };
     let resumed = explored.is_none();
     if let Some(question) = req

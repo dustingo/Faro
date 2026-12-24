@@ -291,6 +291,7 @@ impl AppState {
             model: model.model,
             runtime_id: model.runtime_id,
             question,
+            direct_session: None,
             cols,
             rows,
         });
@@ -346,6 +347,7 @@ impl AppState {
             model: dock.model.clone(),
             runtime_id: dock.runtime_id.clone(),
             question,
+            direct_session: None,
             cols,
             rows,
         });
@@ -405,6 +407,92 @@ impl AppState {
         }
     }
 
+    /// Stop an active headless AI Bot run and hand over its live CLI session directly
+    /// into the right-hand interactive PTY terminal (`--resume`).
+    pub fn take_over_running_bot(&mut self, bot_id: &str, cx: &mut Context<Self>) {
+        let Some(sess) = self.running_sessions.remove(bot_id) else {
+            self.toast(t_en(
+                self.language,
+                "会话尚未建立，请稍候再试",
+                "Session is not ready yet; try again in a moment",
+            ));
+            cx.notify();
+            return;
+        };
+        if faro_core::agent_cli::resume_cli_args(&sess.cli_id, &sess.model, &sess.session_id)
+            .is_none()
+        {
+            self.toast(t_en(
+                self.language,
+                "当前 CLI 暂不支持中途转入交互终端",
+                "This CLI does not support resuming into an interactive terminal",
+            ));
+            cx.notify();
+            return;
+        }
+        let Some(bot) = self.bots.iter().find(|b| b.id == bot_id).cloned() else {
+            return;
+        };
+
+        // Gracefully cancel the headless run first; spawn_pty_inner waits briefly for exit.
+        if self.running_bots.contains(bot_id) {
+            self.stop_bot(bot_id, cx);
+        }
+
+        self.dispose_terminal_sessions();
+        self.remove_inputs_with_prefix("followup:");
+        let session_id = make_session_id();
+        let font_size = if (11.0..=22.0).contains(&self.prefs.terminal_font_size) {
+            self.prefs.terminal_font_size
+        } else {
+            14.0
+        };
+        let (cols, rows) = self.terminal_ui.borrow().estimate_dims(font_size);
+        let takeover_run_id: i64 = 0;
+        self.terminal_ui
+            .borrow_mut()
+            .create_session(&session_id, takeover_run_id, cols, rows);
+        let runtime_id = (!bot.config.agent_runtime_id.trim().is_empty())
+            .then(|| bot.config.agent_runtime_id.clone());
+        let label = t_en(
+            self.language,
+            "已从后台运行转入交互终端",
+            "Taken over from live background run",
+        );
+        self.terminal_dock = Some(TerminalDockState {
+            bot_id: bot.id.clone(),
+            bot_name: bot.name.clone(),
+            run_id: takeover_run_id,
+            run_time: t_en(self.language, "实时接管", "Live takeover"),
+            cli_id: sess.cli_id.clone(),
+            model: sess.model.clone(),
+            runtime_id: runtime_id.clone(),
+            question: label,
+            session_id: Some(session_id.clone()),
+            resumed: Some(true),
+            status: TerminalStatus::Starting,
+            error: String::new(),
+            has_output: false,
+            layout: TerminalLayout::Split,
+        });
+        self.bridge.spawn_pty(PtySpawnRequest {
+            session_id,
+            bot_id: bot.id,
+            run_id: takeover_run_id,
+            cli_id: sess.cli_id.clone(),
+            model: sess.model.clone(),
+            runtime_id,
+            question: None,
+            direct_session: Some(sess),
+            cols,
+            rows,
+        });
+        self.pending_focus_terminal = true;
+        self.wake_activity_ticker();
+        self.notify_terminal_canvas(cx);
+        cx.notify();
+    }
+
     /// Navigate straight back to the Bot + run that owns the active follow-up dock
     /// and expand it if folded.
     pub fn jump_to_terminal_dock(&mut self, cx: &mut Context<Self>) {
@@ -417,6 +505,17 @@ impl AppState {
             }
         }
         self.pending_focus_terminal = true;
+
+        if dock.run_id <= 0 {
+            self.remember_non_settings_center();
+            self.center = CenterMode::Bot {
+                bot_id: dock.bot_id.clone(),
+            };
+            self.inspector_collapsed = true;
+            self.history_modal_open = false;
+            cx.notify();
+            return;
+        }
 
         let already_on_run = self
             .active_bot()
@@ -614,8 +713,14 @@ impl AppState {
     pub fn dock_visible_for_current(&self) -> Option<TerminalDockState> {
         let dock = self.terminal_dock.clone()?;
         let bot = self.active_bot()?;
+        if dock.bot_id != bot.id || dock.layout == TerminalLayout::Fold {
+            return None;
+        }
+        if dock.run_id <= 0 {
+            return Some(dock);
+        }
         let run = self.current_run_for(&bot)?;
-        if dock.bot_id == bot.id && dock.run_id == run.id && dock.layout != TerminalLayout::Fold {
+        if dock.run_id == run.id {
             Some(dock)
         } else {
             None
@@ -1009,17 +1114,23 @@ impl AppState {
         let pal = *theme::palette(self.theme);
         let lang = self.language;
         let bot = self.active_bot()?;
-        let run = self.current_run_for(&bot)?;
         let dock = self.terminal_dock.clone();
+        let run = self.current_run_for(&bot);
         let here = dock
             .as_ref()
-            .map(|d| d.run_id == run.id && d.bot_id == bot.id)
+            .map(|d| {
+                d.bot_id == bot.id
+                    && (d.run_id <= 0 || run.as_ref().map(|r| r.id == d.run_id).unwrap_or(false))
+            })
             .unwrap_or(false);
         let dock_visible = here
             && dock
                 .as_ref()
                 .map(|d| d.layout != TerminalLayout::Fold)
                 .unwrap_or(false);
+        if dock_visible {
+            return None;
+        }
         let vw = window.viewport_size().width.as_f32();
         let rail = crate::views::rail_width(vw);
         let inspector_w = if !self.inspector_collapsed {
@@ -1106,6 +1217,7 @@ impl AppState {
         if dock_visible {
             return None;
         }
+        let run = run?;
         if !(self.selected_snapshot.is_some() || !self.running_bots.contains(&bot.id)) {
             return None;
         }

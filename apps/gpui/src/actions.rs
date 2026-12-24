@@ -204,19 +204,34 @@ impl AppState {
         );
     }
 
-    pub fn handle_progress_event(&mut self, ev: RunProgressEvent, _cx: &mut Context<Self>) {
+    pub fn handle_progress_event(&mut self, mut ev: RunProgressEvent, _cx: &mut Context<Self>) {
         if ev.phase == "prepare" && !self.running_bots.contains(&ev.bot_id) {
             clear_pulse_if_phase(&mut self.node_pulse, &ev.bot_id, &["sending", "done"]);
             self.mark_bot_running(&ev.bot_id, None);
         } else if ev.phase == "finished" && self.running_bots.contains(&ev.bot_id) {
             self.mark_bot_stopped(&ev.bot_id);
+        } else if ev.phase == "session" {
+            if let Some(raw) = ev.detail.take() {
+                if let Ok(sess) = serde_json::from_str::<faro_core::agent_cli::RunCliSession>(&raw)
+                {
+                    let resumable = faro_core::agent_cli::resume_cli_args(
+                        &sess.cli_id,
+                        &sess.model,
+                        &sess.session_id,
+                    )
+                    .is_some();
+                    let cli_name = sess.cli_id.clone();
+                    self.running_sessions.insert(ev.bot_id.clone(), sess);
+                    ev.message = if resumable {
+                        format!("{cli_name} 会话已就绪（可随时转入终端接管）")
+                    } else {
+                        format!("{cli_name} 会话已建立")
+                    };
+                }
+            }
         }
         let logs = self.run_logs.entry(ev.bot_id.clone()).or_default();
-        logs.push(ev);
-        if logs.len() > 100 {
-            let excess = logs.len() - 100;
-            logs.drain(0..excess);
-        }
+        push_bounded_run_log(logs, ev);
     }
 
     pub fn handle_chain_event(&mut self, ev: ChainEvent, cx: &mut Context<Self>) {
@@ -503,6 +518,7 @@ impl AppState {
         });
         self.mark_bot_running(bot_id, None);
         self.stopping_bots.remove(bot_id);
+        self.running_sessions.remove(bot_id);
         self.run_logs.insert(bot_id.to_string(), Vec::new());
         self.bridge.run_bot_now(bot_id.to_string());
         cx.notify();
@@ -1716,6 +1732,42 @@ impl AppState {
     }
 }
 
+pub const MAX_RUN_LOG_EVENTS: usize = 400;
+pub const MAX_RUN_LOG_BYTES: usize = 128 * 1024;
+
+fn run_log_event_bytes(ev: &RunProgressEvent) -> usize {
+    ev.phase.len() + ev.message.len() + ev.detail.as_ref().map_or(0, String::len) + ev.ts.len()
+}
+
+pub(crate) fn push_bounded_run_log(logs: &mut Vec<RunProgressEvent>, ev: RunProgressEvent) {
+    // Coalesce consecutive streaming text deltas so rolling output stays clean and compact.
+    if ev.phase == "output" && ev.message == "正在生成内容" {
+        if let Some(last) = logs.last_mut() {
+            if last.phase == "output" && last.message == "正在生成内容" {
+                last.detail = ev.detail;
+                last.ts = ev.ts;
+                return;
+            }
+        }
+    }
+    logs.push(ev);
+    if logs.len() > MAX_RUN_LOG_EVENTS {
+        let excess = logs.len() - MAX_RUN_LOG_EVENTS;
+        logs.drain(0..excess);
+    }
+    let mut total_bytes: usize = logs.iter().map(run_log_event_bytes).sum();
+    if total_bytes > MAX_RUN_LOG_BYTES {
+        let mut drop_n = 0usize;
+        while drop_n + 1 < logs.len() && total_bytes > MAX_RUN_LOG_BYTES {
+            total_bytes = total_bytes.saturating_sub(run_log_event_bytes(&logs[drop_n]));
+            drop_n += 1;
+        }
+        if drop_n > 0 {
+            logs.drain(0..drop_n);
+        }
+    }
+}
+
 fn self_node_pulse_remove(this: &mut AppState, bot_id: &str) {
     this.node_pulse.remove(bot_id);
 }
@@ -1822,5 +1874,28 @@ mod chain_state_tests {
         );
         clear_pulse_if_phase(&mut pulses, "up", &["sending"]);
         assert!(!pulses.contains_key("up"));
+    }
+
+    #[test]
+    fn push_bounded_run_log_enforces_event_and_byte_caps_and_coalesces_deltas() {
+        let mut logs = Vec::new();
+        let make = |phase: &str, msg: &str, detail: Option<&str>| RunProgressEvent {
+            bot_id: "b".into(),
+            phase: phase.into(),
+            message: msg.into(),
+            detail: detail.map(str::to_string),
+            ts: "12:00:00".into(),
+        };
+        push_bounded_run_log(&mut logs, make("output", "正在生成内容", Some("part 1")));
+        push_bounded_run_log(&mut logs, make("output", "正在生成内容", Some("part 1 part 2")));
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].detail.as_deref(), Some("part 1 part 2"));
+
+        for i in 0..(MAX_RUN_LOG_EVENTS + 40) {
+            push_bounded_run_log(&mut logs, make("tool", &format!("cmd {i}"), Some(&"x".repeat(400))));
+        }
+        assert!(logs.len() <= MAX_RUN_LOG_EVENTS);
+        let bytes: usize = logs.iter().map(run_log_event_bytes).sum();
+        assert!(bytes <= MAX_RUN_LOG_BYTES, "bytes={bytes}");
     }
 }

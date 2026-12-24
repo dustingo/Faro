@@ -616,7 +616,7 @@ fn render_progress(
     app: &mut AppState,
     bot: &BotRecord,
     pal: &Palette,
-    _cx: &mut Context<AppState>,
+    cx: &mut Context<AppState>,
 ) -> AnyElement {
     let lang = app.language;
     let logs = app.run_logs.get(&bot.id).cloned().unwrap_or_default();
@@ -632,6 +632,16 @@ fn render_progress(
         .copied()
         .map(format_elapsed_seconds)
         .unwrap_or_else(|| "0s".into());
+    let stream_collapsed = app.live_stream_collapsed.contains(&bot.id);
+    let can_takeover = app
+        .running_sessions
+        .get(&bot.id)
+        .is_some_and(|sess| {
+            faro_core::agent_cli::resume_cli_args(&sess.cli_id, &sess.model, &sess.session_id)
+                .is_some()
+        });
+    let bot_id_takeover = bot.id.clone();
+    let bot_id_toggle = bot.id.clone();
 
     let mut steps = div()
         .flex()
@@ -654,46 +664,175 @@ fn render_progress(
         );
     }
 
-    let mut log_rows = div().flex().flex_col().w_full();
-    if logs.is_empty() {
-        log_rows = log_rows.child(
-            div()
-                .text_size(px(12.))
-                .text_color(pal.ink_muted)
-                .child(t(lang, "等待执行输出…")),
-        );
-    }
-    for ev in &logs {
-        let mut row = div()
-            .flex()
-            .flex_wrap()
-            .items_baseline()
-            .gap(px(8.))
-            .py(px(2.))
-            .child(
-                div()
-                    .text_size(px(11.))
-                    .text_color(pal.ink_muted)
-                    .child(ev.ts.clone()),
-            )
-            .child(
+    // Build rows only when expanded so collapsed runs do zero list layout work.
+    let stream_panel: Option<AnyElement> = if stream_collapsed {
+        None
+    } else {
+        let mut log_rows = div().flex().flex_col().gap(px(4.)).w_full();
+        if logs.is_empty() {
+            log_rows = log_rows.child(
                 div()
                     .text_size(px(12.))
-                    .text_color(pal.ink)
-                    .child(ev.message.clone()),
-            );
-        if let Some(detail) = ev.detail.as_ref().filter(|d| !d.is_empty()) {
-            row = row.child(
-                div()
-                    .w_full()
-                    .pl(px(56.))
-                    .text_size(px(11.))
-                    .text_color(pal.ink_secondary)
-                    .child(detail.clone()),
+                    .text_color(pal.ink_muted)
+                    .child(t(lang, "等待实时执行流…")),
             );
         }
-        log_rows = log_rows.child(row);
+        for ev in &logs {
+            let (tag_label, tag_color, msg_color) = match ev.phase.as_str() {
+                "tool" => ("$", pal.sky, pal.ink),
+                "output" => ("◆", pal.ok, pal.ink),
+                "error" => ("!", pal.crit, pal.crit),
+                "session" => ("●", pal.ok, pal.ok),
+                _ => ("·", pal.ink_muted, pal.ink_secondary),
+            };
+            let mut row = div()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .py(px(3.))
+                .border_b_1()
+                .border_color(pal.hairline)
+                .child(
+                    div()
+                        .flex()
+                        .items_baseline()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(11.))
+                                .text_color(pal.ink_muted)
+                                .child(ev.ts.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .w(px(12.))
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(tag_color)
+                                .child(tag_label),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .text_size(px(12.))
+                                .text_color(msg_color)
+                                .child(ev.message.clone()),
+                        ),
+                );
+            if let Some(detail) = ev.detail.as_ref().filter(|d| !d.is_empty()) {
+                let is_stderr = detail == "stderr" || ev.phase == "error";
+                row = row.child(
+                    div()
+                        .w_full()
+                        .pl(px(68.))
+                        .text_size(px(11.5))
+                        .text_color(if is_stderr {
+                            pal.crit
+                        } else if ev.phase == "tool" {
+                            pal.ink
+                        } else {
+                            pal.ink_secondary
+                        })
+                        .child(detail.clone()),
+                );
+            }
+            log_rows = log_rows.child(row);
+        }
+        Some(
+            div()
+                .mt(px(10.))
+                .rounded(px(10.))
+                .border_1()
+                .border_color(pal.hairline)
+                .bg(pal.canvas_bg)
+                .overflow_hidden()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .px(px(12.))
+                        .py(px(7.))
+                        .border_b_1()
+                        .border_color(pal.hairline)
+                        .bg(pal.well_bg)
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(pal.ink_secondary)
+                                .child(if lang == UiLanguage::En {
+                                    format!("Live stream · {} events", logs.len())
+                                } else {
+                                    format!("实时执行流 · {} 条事件", logs.len())
+                                }),
+                        )
+                        .child(
+                            div()
+                                .font_family(theme::mono_font())
+                                .text_size(px(11.))
+                                .text_color(pal.ink_muted)
+                                .child(t_en(lang, "内存缓冲 ≤ 128 KB · 不落库", "In-memory ≤ 128 KB")),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .px(px(12.))
+                        .py(px(8.))
+                        .max_h(px(360.))
+                        .font_family(theme::mono_font())
+                        .text_size(px(12.))
+                        .child(log_rows)
+                        .overflow_y_scrollbar()
+                        .id("bot-run-log"),
+                )
+                .into_any_element(),
+        )
+    };
+
+    let mut header_actions = div().ml_auto().flex().items_center().gap(px(8.));
+    if can_takeover {
+        header_actions = header_actions.child(ui::with_tooltip(
+            ui::button(
+                "btn-takeover-terminal",
+                t_en(lang, "转入终端接管", "Take over in terminal"),
+                pal,
+                ui::BtnKind::Primary,
+                false,
+            )
+            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                this.take_over_running_bot(&bot_id_takeover, cx);
+            })),
+            t_en(
+                lang,
+                "停止后台运行，并携带当前会话无缝转入右侧交互终端",
+                "Stop the background run and resume this exact session in the interactive terminal",
+            ),
+        ));
     }
+    header_actions = header_actions.child(
+        ui::button(
+            "btn-toggle-live-stream",
+            if stream_collapsed {
+                t_en(lang, "展开实时流", "Show live stream")
+            } else {
+                t_en(lang, "收起实时流", "Hide stream")
+            },
+            pal,
+            ui::BtnKind::Normal,
+            false,
+        )
+        .on_click(cx.listener(move |this, _ev, _window, cx| {
+            if !this.live_stream_collapsed.remove(&bot_id_toggle) {
+                this.live_stream_collapsed.insert(bot_id_toggle.clone());
+            }
+            cx.notify();
+        })),
+    );
 
     content_wrap(
         div()
@@ -724,22 +863,20 @@ fn render_progress(
                             .child(phase_label),
                     )
                     .child(ui::mono_pill(elapsed, pal, None))
-                    .child(
-                        div()
-                            .ml_auto()
-                            .max_w(px(320.))
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .whitespace_nowrap()
-                            .font_family(theme::mono_font())
-                            .text_size(px(11.))
-                            .text_color(pal.ink_muted)
-                            .child(latest_msg),
-                    ),
+                    .child(header_actions),
             )
             .child(
                 div()
-                    .mt(px(16.))
+                    .mt(px(6.))
+                    .font_family(theme::mono_font())
+                    .text_size(px(11.5))
+                    .text_color(pal.ink_muted)
+                    .truncate()
+                    .child(latest_msg),
+            )
+            .child(
+                div()
+                    .mt(px(12.))
                     .h(px(4.))
                     .w_full()
                     .rounded(px(2.))
@@ -768,43 +905,7 @@ fn render_progress(
                     ),
             )
             .child(steps)
-            .child(
-                div()
-                    .mt(px(14.))
-                    .pt(px(10.))
-                    .border_t_1()
-                    .border_color(pal.hairline)
-                    .child(
-                        div()
-                            .text_size(px(13.))
-                            .text_color(pal.ink_secondary)
-                            .child(format!(
-                                "{} ({})",
-                                t_en(lang, "执行日志", "Execution log"),
-                                logs.len()
-                            )),
-                    )
-                    .child(
-                        div()
-                            .mt(px(14.))
-                            .rounded(px(8.))
-                            .border_1()
-                            .border_color(pal.hairline)
-                            .bg(pal.canvas_bg)
-                            .overflow_hidden()
-                            .child(
-                                div()
-                                    .w_full()
-                                    .p(px(10.))
-                                    .max_h(px(240.))
-                                    .font_family(theme::mono_font())
-                                    .text_size(px(12.))
-                                    .child(log_rows)
-                                    .overflow_y_scrollbar()
-                                    .id("bot-run-log"),
-                            ),
-                    ),
-            ),
+            .when_some(stream_panel, |this, panel| this.child(panel)),
     )
     .into_any_element()
 }

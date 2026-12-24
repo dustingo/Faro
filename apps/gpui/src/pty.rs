@@ -249,6 +249,9 @@ impl PtyManager {
             })
             .unwrap_or_default();
         for (session_id, bot_id, run_id) in candidates {
+            if run_id <= 0 {
+                continue;
+            }
             if matches!(db.get_bot_run(&bot_id, run_id), Ok(None)) {
                 self.close(&session_id);
             }

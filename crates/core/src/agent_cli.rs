@@ -1319,6 +1319,51 @@ pub fn actionable_error(cli_id: &str, raw: &str) -> String {
     )
 }
 
+fn emit_session_ready(
+    cb: &Option<crate::pipeline::ProgressCallback>,
+    bot_id: &str,
+    sess: &RunCliSession,
+) {
+    crate::pipeline::emit_progress(
+        cb,
+        bot_id,
+        "session",
+        format!("{} 会话已建立", sess.cli_id),
+        serde_json::to_string(sess).ok(),
+    );
+}
+
+fn tail_clip_compact(raw: &str, max_chars: usize) -> String {
+    let compact = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let count = compact.chars().count();
+    if count <= max_chars {
+        compact
+    } else {
+        let skip = count.saturating_sub(max_chars.saturating_sub(1));
+        let tail: String = compact.chars().skip(skip).collect();
+        format!("…{tail}")
+    }
+}
+
+fn extract_tool_result_preview(block: &serde_json::Value) -> (bool, Option<String>) {
+    let is_err = block["is_error"] == true;
+    let raw = block["content"]
+        .as_str()
+        .map(str::to_string)
+        .or_else(|| {
+            block["content"].as_array().map(|arr| {
+                arr.iter()
+                    .filter_map(|item| item["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+        })
+        .unwrap_or_default();
+    let trimmed = raw.trim();
+    let preview = (!trimmed.is_empty()).then(|| clip_compact(trimmed, 220));
+    (is_err, preview)
+}
+
 pub async fn execute_cli(req: CliExecRequest<'_>) -> anyhow::Result<CliExecResult> {
     use crate::pipeline::emit_progress;
     use anyhow::{bail, Context};
@@ -1430,12 +1475,14 @@ pub async fn execute_cli(req: CliExecRequest<'_>) -> anyhow::Result<CliExecResul
 
     let mut session: Option<RunCliSession> =
         if !req.text_only && !session_hint.is_empty() && matches!(cli_id, "gemini" | "pi") {
-            Some(RunCliSession {
+            let sess = RunCliSession {
                 cli_id: cli_id.to_string(),
                 session_id: session_hint,
                 cwd: cwd_str.clone(),
                 model: req.runtime.model.trim().to_string(),
-            })
+            };
+            emit_session_ready(&req.progress, req.bot_id, &sess);
+            Some(sess)
         } else {
             None
         };
@@ -1500,6 +1547,7 @@ pub async fn execute_cli(req: CliExecRequest<'_>) -> anyhow::Result<CliExecResul
     let mut last_out_emit = std::time::Instant::now()
         .checked_sub(Duration::from_secs(1))
         .unwrap_or_else(std::time::Instant::now);
+    let mut last_reason_emit = last_out_emit;
 
     if let Some(stdout) = child.stdout.take() {
         let mut lines = BufReader::new(stdout).lines();
@@ -1561,20 +1609,25 @@ pub async fn execute_cli(req: CliExecRequest<'_>) -> anyhow::Result<CliExecResul
                                 .map(str::trim)
                                 .filter(|s| !s.is_empty())
                             {
-                                session.get_or_insert_with(|| RunCliSession {
-                                    cli_id: cli_id.to_string(),
-                                    session_id: tid.to_string(),
-                                    cwd: cwd_str.clone(),
-                                    model: req.runtime.model.trim().to_string(),
-                                });
+                                if session.is_none() {
+                                    let sess = RunCliSession {
+                                        cli_id: cli_id.to_string(),
+                                        session_id: tid.to_string(),
+                                        cwd: cwd_str.clone(),
+                                        model: req.runtime.model.trim().to_string(),
+                                    };
+                                    emit_session_ready(&req.progress, req.bot_id, &sess);
+                                    session = Some(sess);
+                                }
+                            } else {
+                                emit_progress(
+                                    &req.progress,
+                                    req.bot_id,
+                                    "cli",
+                                    "Codex 会话已建立",
+                                    None,
+                                );
                             }
-                            emit_progress(
-                                &req.progress,
-                                req.bot_id,
-                                "cli",
-                                "Codex 会话已建立",
-                                None,
-                            );
                         }
                         Some(ev_type @ ("item.started" | "item.completed")) => {
                             let item = &ev["item"];
@@ -1606,30 +1659,79 @@ pub async fn execute_cli(req: CliExecRequest<'_>) -> anyhow::Result<CliExecResul
                                             req.bot_id,
                                             "output",
                                             "正在生成内容",
-                                            Some(clip_compact(t, 120)),
+                                            Some(clip_compact(t, 280)),
                                         );
                                     }
                                 }
                                 Some("command_execution") => {
-                                    let msg = if ev_type == "item.started" {
-                                        "执行命令"
-                                    } else {
-                                        "命令已返回"
-                                    };
-                                    let detail = item["command"]
+                                    let cmd_str = item["command"]
                                         .as_str()
-                                        .map(|s| clip_compact(s, 120))
+                                        .map(|s| clip_compact(s, 220))
                                         .filter(|s| !s.is_empty());
-                                    emit_progress(&req.progress, req.bot_id, "tool", msg, detail);
+                                    if ev_type == "item.started" {
+                                        emit_progress(
+                                            &req.progress,
+                                            req.bot_id,
+                                            "tool",
+                                            "执行命令",
+                                            cmd_str,
+                                        );
+                                    } else {
+                                        let exit_code = item["exit_code"].as_i64();
+                                        let out_preview = item["aggregated_output"]
+                                            .as_str()
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                            .map(|s| tail_clip_compact(s, 220));
+                                        let msg = match exit_code {
+                                            Some(0) | None => "命令已返回".to_string(),
+                                            Some(c) => format!("命令退出（exit {c}）"),
+                                        };
+                                        let phase = if exit_code.is_some_and(|c| c != 0) {
+                                            "error"
+                                        } else {
+                                            "tool"
+                                        };
+                                        let detail = match (cmd_str, out_preview) {
+                                            (Some(c), Some(o)) => Some(format!("{c} → {o}")),
+                                            (Some(c), None) => Some(c),
+                                            (None, Some(o)) => Some(o),
+                                            (None, None) => None,
+                                        };
+                                        emit_progress(&req.progress, req.bot_id, phase, msg, detail);
+                                    }
+                                }
+                                Some(kind @ ("file_change" | "mcp_tool_call" | "web_search")) => {
+                                    let label = match (kind, ev_type) {
+                                        ("file_change", "item.started") => "修改文件",
+                                        ("file_change", _) => "文件已变更",
+                                        ("mcp_tool_call", "item.started") => "调用 MCP 工具",
+                                        ("mcp_tool_call", _) => "MCP 工具已返回",
+                                        ("web_search", "item.started") => "检索信息",
+                                        _ => "检索已返回",
+                                    };
+                                    let detail = codex_item_detail(kind, item)
+                                        .map(|s| clip_compact(&s, 220));
+                                    emit_progress(&req.progress, req.bot_id, "tool", label, detail);
                                 }
                                 Some("reasoning") => {
-                                    emit_progress(
-                                        &req.progress,
-                                        req.bot_id,
-                                        "cli",
-                                        "正在推理分析…",
-                                        None,
-                                    );
+                                    let text = item["text"]
+                                        .as_str()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(|s| clip_compact(s, 200));
+                                    if text.is_some()
+                                        || last_reason_emit.elapsed() >= Duration::from_millis(250)
+                                    {
+                                        last_reason_emit = std::time::Instant::now();
+                                        emit_progress(
+                                            &req.progress,
+                                            req.bot_id,
+                                            "cli",
+                                            "推理分析",
+                                            text,
+                                        );
+                                    }
                                 }
                                 _ => {}
                             }
@@ -1641,6 +1743,13 @@ pub async fn execute_cli(req: CliExecRequest<'_>) -> anyhow::Result<CliExecResul
                                 .filter(|s| !s.is_empty())
                             {
                                 stream_error = Some(msg.to_string());
+                                emit_progress(
+                                    &req.progress,
+                                    req.bot_id,
+                                    "error",
+                                    "执行出错",
+                                    Some(clip_compact(msg, 220)),
+                                );
                             }
                         }
                         _ => {}
@@ -1654,12 +1763,14 @@ pub async fn execute_cli(req: CliExecRequest<'_>) -> anyhow::Result<CliExecResul
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
                         {
-                            session = Some(RunCliSession {
+                            let sess = RunCliSession {
                                 cli_id: cli_id.to_string(),
                                 session_id: sid.to_string(),
                                 cwd: cwd_str.clone(),
                                 model: req.runtime.model.trim().to_string(),
-                            });
+                            };
+                            emit_session_ready(&req.progress, req.bot_id, &sess);
+                            session = Some(sess);
                         }
                     }
                     match ev["event"].as_str() {
@@ -1689,9 +1800,10 @@ pub async fn execute_cli(req: CliExecRequest<'_>) -> anyhow::Result<CliExecResul
                                     if let Some(delta) = step["text_delta"].as_str() {
                                         if !delta.is_empty() {
                                             agy_delta_buf.push_str(delta);
-                                            if last_out_emit.elapsed() >= Duration::from_millis(250) {
+                                            if last_out_emit.elapsed() >= Duration::from_millis(150) {
                                                 last_out_emit = std::time::Instant::now();
-                                                let preview = clip_compact(agy_delta_buf.trim(), 120);
+                                                let preview =
+                                                    tail_clip_compact(agy_delta_buf.trim(), 260);
                                                 if !preview.is_empty() {
                                                     emit_progress(
                                                         &req.progress,
@@ -1706,14 +1818,20 @@ pub async fn execute_cli(req: CliExecRequest<'_>) -> anyhow::Result<CliExecResul
                                     }
                                 }
                                 "thinking" | "thought" => {
-                                    if last_out_emit.elapsed() >= Duration::from_millis(400) {
-                                        last_out_emit = std::time::Instant::now();
+                                    if last_reason_emit.elapsed() >= Duration::from_millis(250) {
+                                        last_reason_emit = std::time::Instant::now();
+                                        let preview = step["text_delta"]
+                                            .as_str()
+                                            .or_else(|| step["summary"].as_str())
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                            .map(|s| clip_compact(s, 200));
                                         emit_progress(
                                             &req.progress,
                                             req.bot_id,
                                             "cli",
-                                            "正在推理分析…",
-                                            None,
+                                            "推理分析",
+                                            preview,
                                         );
                                     }
                                 }
@@ -1723,8 +1841,8 @@ pub async fn execute_cli(req: CliExecRequest<'_>) -> anyhow::Result<CliExecResul
                                         .as_str()
                                         .or_else(|| step["tool"].as_str())
                                         .unwrap_or(other);
+                                    let detail = agy_step_detail(step);
                                     if step_state == "DONE" && tool_events.len() < 40 {
-                                        let detail = agy_step_detail(step);
                                         tool_events.push(format_tool_event(
                                             "completed",
                                             tool_name,
@@ -1737,7 +1855,13 @@ pub async fn execute_cli(req: CliExecRequest<'_>) -> anyhow::Result<CliExecResul
                                     } else {
                                         format!("调用工具 {tool_name}")
                                     };
-                                    emit_progress(&req.progress, req.bot_id, "tool", msg, None);
+                                    emit_progress(
+                                        &req.progress,
+                                        req.bot_id,
+                                        "tool",
+                                        msg,
+                                        detail.map(|s| clip_compact(&s, 220)),
+                                    );
                                 }
                             }
                         }
@@ -1780,12 +1904,14 @@ pub async fn execute_cli(req: CliExecRequest<'_>) -> anyhow::Result<CliExecResul
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
                         {
-                            session = Some(RunCliSession {
+                            let sess = RunCliSession {
                                 cli_id: cli_id.to_string(),
                                 session_id: sid.to_string(),
                                 cwd: cwd_str.clone(),
                                 model: req.runtime.model.trim().to_string(),
-                            });
+                            };
+                            emit_session_ready(&req.progress, req.bot_id, &sess);
+                            session = Some(sess);
                         }
                     }
                     match ev["type"].as_str() {
@@ -1827,17 +1953,27 @@ pub async fn execute_cli(req: CliExecRequest<'_>) -> anyhow::Result<CliExecResul
                                                 req.bot_id,
                                                 "tool",
                                                 format!("调用工具 {name}"),
-                                                input_summary,
+                                                input_summary.map(|s| clip_compact(&s, 220)),
                                             );
                                         }
                                         Some("thinking") => {
-                                            emit_progress(
-                                                &req.progress,
-                                                req.bot_id,
-                                                "cli",
-                                                "正在推理分析…",
-                                                None,
-                                            );
+                                            if last_reason_emit.elapsed()
+                                                >= Duration::from_millis(200)
+                                            {
+                                                last_reason_emit = std::time::Instant::now();
+                                                let preview = block["thinking"]
+                                                    .as_str()
+                                                    .map(str::trim)
+                                                    .filter(|s| !s.is_empty())
+                                                    .map(|s| clip_compact(s, 200));
+                                                emit_progress(
+                                                    &req.progress,
+                                                    req.bot_id,
+                                                    "cli",
+                                                    "推理分析",
+                                                    preview,
+                                                );
+                                            }
                                         }
                                         Some("text") => {
                                             if let Some(t) = block["text"]
@@ -1846,13 +1982,18 @@ pub async fn execute_cli(req: CliExecRequest<'_>) -> anyhow::Result<CliExecResul
                                                 .filter(|s| !s.is_empty())
                                             {
                                                 stream_texts.push(t.to_string());
-                                                emit_progress(
-                                                    &req.progress,
-                                                    req.bot_id,
-                                                    "output",
-                                                    "正在生成内容",
-                                                    Some(clip_compact(t, 120)),
-                                                );
+                                                if last_out_emit.elapsed()
+                                                    >= Duration::from_millis(120)
+                                                {
+                                                    last_out_emit = std::time::Instant::now();
+                                                    emit_progress(
+                                                        &req.progress,
+                                                        req.bot_id,
+                                                        "output",
+                                                        "正在生成内容",
+                                                        Some(clip_compact(t, 280)),
+                                                    );
+                                                }
                                             }
                                         }
                                         _ => {}
@@ -1861,17 +2002,21 @@ pub async fn execute_cli(req: CliExecRequest<'_>) -> anyhow::Result<CliExecResul
                             }
                         }
                         Some("user") => {
-                            let has_tool_result = ev["message"]["content"]
-                                .as_array()
-                                .is_some_and(|arr| arr.iter().any(|b| b["type"] == "tool_result"));
-                            if has_tool_result {
-                                emit_progress(
-                                    &req.progress,
-                                    req.bot_id,
-                                    "tool",
-                                    "工具已返回结果",
-                                    None,
-                                );
+                            if let Some(arr) = ev["message"]["content"].as_array() {
+                                for block in arr.iter().filter(|b| b["type"] == "tool_result") {
+                                    let (is_err, preview) = extract_tool_result_preview(block);
+                                    emit_progress(
+                                        &req.progress,
+                                        req.bot_id,
+                                        if is_err { "error" } else { "tool" },
+                                        if is_err {
+                                            "工具返回错误"
+                                        } else {
+                                            "工具已返回结果"
+                                        },
+                                        preview,
+                                    );
+                                }
                             }
                         }
                         Some("result") => {

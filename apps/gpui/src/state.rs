@@ -313,6 +313,8 @@ pub struct AppState {
     pub running_started_at: HashMap<String, i64>,
     pub stopping_bots: HashSet<String>,
     pub run_logs: HashMap<String, Vec<RunProgressEvent>>,
+    pub running_sessions: HashMap<String, faro_core::agent_cli::RunCliSession>,
+    pub live_stream_collapsed: HashSet<String>,
     pub active_relays: HashMap<String, ChainRelayState>,
     pub node_pulse: HashMap<String, NodePulseState>,
     pub bot_memory_cache: HashMap<String, Option<BotMemoryRecord>>,
@@ -501,6 +503,8 @@ impl AppState {
             running_started_at: HashMap::new(),
             stopping_bots: HashSet::new(),
             run_logs: HashMap::new(),
+            running_sessions: HashMap::new(),
+            live_stream_collapsed: HashSet::new(),
             active_relays: HashMap::new(),
             node_pulse: HashMap::new(),
             bot_memory_cache: HashMap::new(),
@@ -1457,6 +1461,7 @@ impl AppState {
         self.running_bots.remove(bot_id);
         self.stopping_bots.remove(bot_id);
         self.running_started_at.remove(bot_id);
+        self.running_sessions.remove(bot_id);
         self.touch_data();
     }
 
