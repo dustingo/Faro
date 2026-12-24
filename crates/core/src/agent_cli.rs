@@ -1029,6 +1029,10 @@ pub fn build_headless_cli_args(
         "gemini" => {
             args.push("--approval-mode".to_string());
             args.push("yolo".to_string());
+            if !text_only {
+                args.push("--output-format".to_string());
+                args.push("stream-json".to_string());
+            }
             if !text_only && !session_hint.is_empty() {
                 args.push("--session-id".to_string());
                 args.push(session_hint.to_string());
@@ -1051,6 +1055,10 @@ pub fn build_headless_cli_args(
         }
         "pi" => {
             args.extend(["--print"].map(str::to_owned));
+            if !text_only {
+                args.push("--mode".to_string());
+                args.push("json".to_string());
+            }
             if !text_only && !session_hint.is_empty() {
                 args.push("--session".to_string());
                 args.push(session_hint.to_string());
@@ -1079,10 +1087,12 @@ fn summarize_tool_input(input: &Value) -> Option<String> {
     let obj = input.as_object()?;
     for key in [
         "command",
+        "cmd",
         "query",
         "url",
         "file_path",
         "path",
+        "dir_path",
         "pattern",
         "description",
     ] {
@@ -1346,10 +1356,11 @@ fn tail_clip_compact(raw: &str, max_chars: usize) -> String {
 }
 
 fn extract_tool_result_preview(block: &serde_json::Value) -> (bool, Option<String>) {
-    let is_err = block["is_error"] == true;
-    let raw = block["content"]
+    let is_err = block["is_error"] == true || block["isError"] == true;
+    let raw = block
         .as_str()
         .map(str::to_string)
+        .or_else(|| block["content"].as_str().map(str::to_string))
         .or_else(|| {
             block["content"].as_array().map(|arr| {
                 arr.iter()
@@ -1362,6 +1373,17 @@ fn extract_tool_result_preview(block: &serde_json::Value) -> (bool, Option<Strin
     let trimmed = raw.trim();
     let preview = (!trimmed.is_empty()).then(|| clip_compact(trimmed, 220));
     (is_err, preview)
+}
+
+fn extract_pi_message_text(msg: &serde_json::Value) -> Option<String> {
+    let content = msg["content"].as_array()?;
+    let joined = content
+        .iter()
+        .filter(|b| b["type"] == "text")
+        .filter_map(|b| b["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("");
+    (!joined.trim().is_empty()).then_some(joined)
 }
 
 pub async fn execute_cli(req: CliExecRequest<'_>) -> anyhow::Result<CliExecResult> {
@@ -1487,7 +1509,8 @@ pub async fn execute_cli(req: CliExecRequest<'_>) -> anyhow::Result<CliExecResul
             None
         };
 
-    let stream_json = !req.text_only && matches!(cli_id, "claude" | "codex" | "agy");
+    let stream_json =
+        !req.text_only && matches!(cli_id, "claude" | "codex" | "agy" | "pi" | "gemini");
     let stderr_progress = !req.text_only && !stream_json;
     let progress_for_err = req.progress.clone();
     let bot_id_for_err = req.bot_id.to_string();
@@ -1540,6 +1563,7 @@ pub async fn execute_cli(req: CliExecRequest<'_>) -> anyhow::Result<CliExecResul
 
     let mut stream_texts = Vec::new();
     let mut agy_delta_buf = String::new();
+    let mut thinking_buf = String::new();
     let mut fallback_lines = Vec::new();
     let mut stream_result: Option<String> = None;
     let mut tool_events = Vec::new();
@@ -1905,6 +1929,333 @@ pub async fn execute_cli(req: CliExecRequest<'_>) -> anyhow::Result<CliExecResul
                                 .or_else(|| ev["message"].as_str())
                                 .unwrap_or("agy 执行出错");
                             stream_error = Some(msg.to_string());
+                        }
+                        _ => {}
+                    }
+                } else if cli_id == "pi" {
+                    match ev["type"].as_str() {
+                        Some("session") => {
+                            let model_trimmed = req.runtime.model.trim();
+                            let used = if model_trimmed.is_empty() {
+                                "默认模型"
+                            } else {
+                                model_trimmed
+                            };
+                            emit_progress(
+                                &req.progress,
+                                req.bot_id,
+                                "cli",
+                                format!("pi 已启动（{used}）"),
+                                None,
+                            );
+                        }
+                        Some("message_update") => {
+                            let ame = &ev["assistantMessageEvent"];
+                            match ame["type"].as_str() {
+                                Some("text_delta") => {
+                                    if let Some(delta) =
+                                        ame["delta"].as_str().filter(|s| !s.is_empty())
+                                    {
+                                        agy_delta_buf.push_str(delta);
+                                        if last_out_emit.elapsed() >= Duration::from_millis(150) {
+                                            last_out_emit = std::time::Instant::now();
+                                            let preview = tail_clip_compact(&agy_delta_buf, 280);
+                                            if !preview.is_empty() {
+                                                emit_progress(
+                                                    &req.progress,
+                                                    req.bot_id,
+                                                    "output",
+                                                    "正在生成内容",
+                                                    Some(preview),
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                                Some("thinking_delta") => {
+                                    if let Some(delta) =
+                                        ame["delta"].as_str().filter(|s| !s.is_empty())
+                                    {
+                                        thinking_buf.push_str(delta);
+                                        if last_reason_emit.elapsed() >= Duration::from_millis(250)
+                                        {
+                                            last_reason_emit = std::time::Instant::now();
+                                            let preview = tail_clip_compact(&thinking_buf, 200);
+                                            if !preview.is_empty() {
+                                                emit_progress(
+                                                    &req.progress,
+                                                    req.bot_id,
+                                                    "cli",
+                                                    "推理分析",
+                                                    Some(preview),
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                                Some("error") => {
+                                    let msg = ame["error"]["errorMessage"]
+                                        .as_str()
+                                        .or_else(|| ame["reason"].as_str())
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .unwrap_or("pi 执行出错");
+                                    stream_error = Some(msg.to_string());
+                                    emit_progress(
+                                        &req.progress,
+                                        req.bot_id,
+                                        "error",
+                                        "执行出错",
+                                        Some(clip_compact(msg, 220)),
+                                    );
+                                }
+                                _ => {}
+                            }
+                        }
+                        Some("tool_execution_start") => {
+                            let name = ev["toolName"].as_str().unwrap_or("tool");
+                            let detail = summarize_tool_input(&ev["args"]);
+                            if tool_events.len() < 40 {
+                                tool_events.push(format_tool_event(
+                                    "requested",
+                                    name,
+                                    detail.as_deref(),
+                                    &clean,
+                                ));
+                            }
+                            emit_progress(
+                                &req.progress,
+                                req.bot_id,
+                                "tool",
+                                format!("调用工具 {name}"),
+                                detail,
+                            );
+                        }
+                        Some("tool_execution_update") => {
+                            if last_out_emit.elapsed() >= Duration::from_millis(250) {
+                                let name = ev["toolName"].as_str().unwrap_or("tool");
+                                let (_, preview) = extract_tool_result_preview(&ev["partialResult"]);
+                                if let Some(preview) = preview {
+                                    last_out_emit = std::time::Instant::now();
+                                    emit_progress(
+                                        &req.progress,
+                                        req.bot_id,
+                                        "tool",
+                                        format!("工具 {name} 执行中"),
+                                        Some(preview),
+                                    );
+                                }
+                            }
+                        }
+                        Some("tool_execution_end") => {
+                            let name = ev["toolName"].as_str().unwrap_or("tool");
+                            let (res_err, preview) = extract_tool_result_preview(&ev["result"]);
+                            let is_err = ev["isError"] == true || res_err;
+                            emit_progress(
+                                &req.progress,
+                                req.bot_id,
+                                if is_err { "error" } else { "tool" },
+                                if is_err {
+                                    format!("工具 {name} 返回错误")
+                                } else {
+                                    format!("工具 {name} 已返回")
+                                },
+                                preview,
+                            );
+                        }
+                        Some("message_end") => {
+                            let msg = &ev["message"];
+                            if msg["role"].as_str() == Some("assistant") {
+                                let stop_reason = msg["stopReason"].as_str().unwrap_or("");
+                                if matches!(stop_reason, "error" | "aborted") {
+                                    let err_text = msg["errorMessage"]
+                                        .as_str()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(str::to_string)
+                                        .unwrap_or_else(|| format!("pi 请求失败 ({stop_reason})"));
+                                    stream_error = Some(err_text.clone());
+                                    emit_progress(
+                                        &req.progress,
+                                        req.bot_id,
+                                        "error",
+                                        "执行出错",
+                                        Some(clip_compact(&err_text, 220)),
+                                    );
+                                } else if let Some(text) = extract_pi_message_text(msg) {
+                                    stream_result = Some(text);
+                                }
+                                agy_delta_buf.clear();
+                                thinking_buf.clear();
+                            }
+                        }
+                        Some("agent_end") if stream_result.is_none() => {
+                            if let Some(msgs) = ev["messages"].as_array() {
+                                if let Some(last_assistant) = msgs
+                                    .iter()
+                                    .rev()
+                                    .find(|m| m["role"].as_str() == Some("assistant"))
+                                {
+                                    let stop_reason =
+                                        last_assistant["stopReason"].as_str().unwrap_or("");
+                                    if matches!(stop_reason, "error" | "aborted")
+                                        && stream_error.is_none()
+                                    {
+                                        let err_text = last_assistant["errorMessage"]
+                                            .as_str()
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                            .map(str::to_string)
+                                            .unwrap_or_else(|| {
+                                                format!("pi 请求失败 ({stop_reason})")
+                                            });
+                                        stream_error = Some(err_text);
+                                    } else if let Some(text) =
+                                        extract_pi_message_text(last_assistant)
+                                    {
+                                        stream_result = Some(text);
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                } else if cli_id == "gemini" {
+                    match ev["type"].as_str() {
+                        Some("init") => {
+                            if let Some(sid) = ev["session_id"]
+                                .as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                let changed = session
+                                    .as_ref()
+                                    .map(|s| s.session_id != sid)
+                                    .unwrap_or(true);
+                                if changed {
+                                    let sess = RunCliSession {
+                                        cli_id: cli_id.to_string(),
+                                        session_id: sid.to_string(),
+                                        cwd: cwd_str.clone(),
+                                        model: req.runtime.model.trim().to_string(),
+                                    };
+                                    emit_session_ready(&req.progress, req.bot_id, &sess);
+                                    session = Some(sess);
+                                }
+                            }
+                            let used = ev["model"]
+                                .as_str()
+                                .filter(|s| !s.is_empty())
+                                .or_else(|| {
+                                    (!req.runtime.model.trim().is_empty())
+                                        .then_some(req.runtime.model.trim())
+                                })
+                                .unwrap_or("默认模型");
+                            emit_progress(
+                                &req.progress,
+                                req.bot_id,
+                                "cli",
+                                format!("gemini 已启动（{used}）"),
+                                None,
+                            );
+                        }
+                        Some("message") => {
+                            if ev["role"].as_str() == Some("assistant") {
+                                if let Some(content) =
+                                    ev["content"].as_str().filter(|s| !s.is_empty())
+                                {
+                                    agy_delta_buf.push_str(content);
+                                    if last_out_emit.elapsed() >= Duration::from_millis(150) {
+                                        last_out_emit = std::time::Instant::now();
+                                        let preview = tail_clip_compact(&agy_delta_buf, 280);
+                                        if !preview.is_empty() {
+                                            emit_progress(
+                                                &req.progress,
+                                                req.bot_id,
+                                                "output",
+                                                "正在生成内容",
+                                                Some(preview),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Some("tool_use") => {
+                            if !agy_delta_buf.trim().is_empty() {
+                                stream_texts.push(std::mem::take(&mut agy_delta_buf));
+                            } else {
+                                agy_delta_buf.clear();
+                            }
+                            let name = ev["tool_name"].as_str().unwrap_or("tool");
+                            let detail = summarize_tool_input(&ev["parameters"]);
+                            if tool_events.len() < 40 {
+                                tool_events.push(format_tool_event(
+                                    "requested",
+                                    name,
+                                    detail.as_deref(),
+                                    &clean,
+                                ));
+                            }
+                            emit_progress(
+                                &req.progress,
+                                req.bot_id,
+                                "tool",
+                                format!("调用工具 {name}"),
+                                detail,
+                            );
+                        }
+                        Some("tool_result") => {
+                            let is_err = ev["status"].as_str() == Some("error");
+                            let raw_preview = if is_err {
+                                ev["error"]["message"]
+                                    .as_str()
+                                    .or_else(|| ev["output"].as_str())
+                            } else {
+                                ev["output"].as_str()
+                            };
+                            let preview = raw_preview
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(|s| clip_compact(s, 220));
+                            emit_progress(
+                                &req.progress,
+                                req.bot_id,
+                                if is_err { "error" } else { "tool" },
+                                if is_err {
+                                    "工具返回错误"
+                                } else {
+                                    "工具已返回结果"
+                                },
+                                preview,
+                            );
+                        }
+                        Some("error") => {
+                            let severity = ev["severity"].as_str().unwrap_or("error");
+                            let msg = ev["message"]
+                                .as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("gemini 执行出错");
+                            let is_fatal = severity == "error";
+                            if is_fatal {
+                                stream_error = Some(msg.to_string());
+                            }
+                            emit_progress(
+                                &req.progress,
+                                req.bot_id,
+                                if is_fatal { "error" } else { "cli" },
+                                if is_fatal { "执行出错" } else { "执行警告" },
+                                Some(clip_compact(msg, 220)),
+                            );
+                        }
+                        Some("result") => {
+                            if !agy_delta_buf.trim().is_empty() {
+                                stream_result = Some(std::mem::take(&mut agy_delta_buf));
+                            }
+                            if ev["status"].as_str() == Some("error") && stream_error.is_none() {
+                                stream_error = Some("gemini 执行失败".to_string());
+                            }
                         }
                         _ => {}
                     }
@@ -2505,6 +2856,12 @@ mod tests {
             assert!(gemini
                 .windows(2)
                 .any(|args| args == ["--approval-mode", "yolo"]));
+            assert_eq!(
+                gemini
+                    .windows(2)
+                    .any(|args| args == ["--output-format", "stream-json"]),
+                !text_only
+            );
 
             let agy = build_headless_cli_args("agy", "gemini-4-neon-high", "sys", "do it", text_only, "");
             assert!(agy.iter().any(|arg| arg == "--dangerously-skip-permissions"));
@@ -2515,6 +2872,10 @@ mod tests {
             }
 
             let pi = build_headless_cli_args("pi", "m", "", "do it", text_only, "/tmp/s.jsonl");
+            assert_eq!(
+                pi.windows(2).any(|args| args == ["--mode", "json"]),
+                !text_only
+            );
             for flag in ["--no-tools", "--no-extensions", "--no-mcp", "--no-skills"] {
                 assert!(!pi.iter().any(|arg| arg == flag));
             }
@@ -2807,5 +3168,151 @@ fi
         assert_eq!(no_sess_res.text, "no-session-ok");
         assert!(no_sess_res.session.is_none());
         assert_eq!(std::fs::read_dir(&repo_dir).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn execute_cli_parses_pi_json_mode_stream_events() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::{Arc, Mutex};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let sess_dir = tmp.path().join("sessions");
+        let bin = tmp.path().join("stub-pi-json");
+        std::fs::write(
+            &bin,
+            r#"#!/bin/sh
+echo '{"type":"session","version":3,"id":"pi-s1"}'
+echo '{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","delta":"checking disk"}}'
+echo '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"先执行巡检"}}'
+echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"先执行巡检"}],"stopReason":"toolUse"}}'
+echo '{"type":"tool_execution_start","toolCallId":"tc1","toolName":"bash","args":{"command":"curl -H \"Authorization: Bearer secret-pi\" https://example.com"}}'
+echo '{"type":"tool_execution_end","toolCallId":"tc1","toolName":"bash","result":{"content":[{"type":"text","text":"HTTP 200 OK"}]},"isError":false}'
+echo '{"type":"tool_execution_start","toolCallId":"tc2","toolName":"read","args":{"path":"Cargo.toml"}}'
+echo '{"type":"tool_execution_end","toolCallId":"tc2","toolName":"read","result":{"content":[{"type":"text","text":"file missing"}]},"isError":true}'
+echo '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"最终巡检报告"}}'
+echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"最终巡检报告"}],"stopReason":"stop"}}'
+echo '{"type":"agent_end","messages":[]}'
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let events = Arc::new(Mutex::new(Vec::<(String, String, Option<String>)>::new()));
+        let events_cb = Arc::clone(&events);
+        let runtime = crate::config::ResolvedAgentRuntime {
+            cli_id: "pi".into(),
+            command: bin.to_string_lossy().into_owned(),
+            model: "openai/gpt-5".into(),
+            env: Default::default(),
+        };
+        let res = execute_cli(CliExecRequest {
+            env: Default::default(),
+            runtime: &runtime,
+            bot_id: "b_pi_json",
+            instruction: "check",
+            system_prompt: "",
+            cwd: Some(tmp.path()),
+            session_dir: Some(&sess_dir),
+            text_only: false,
+            timeout_seconds: Some(10),
+            progress: Some(crate::pipeline::ProgressCallback::new(move |ev| {
+                events_cb
+                    .lock()
+                    .unwrap()
+                    .push((ev.phase, ev.message, ev.detail));
+            })),
+            cancel: None,
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(res.text, "最终巡检报告");
+        assert_eq!(res.tool_events.len(), 2);
+        assert!(res.tool_events[0].starts_with("requested:bash: curl "));
+        assert!(!res.tool_events[0].contains("secret-pi"));
+        assert!(res.tool_events[0].contains("[REDACTED]"));
+        assert_eq!(res.tool_events[1], "requested:read: Cargo.toml");
+
+        let evs = events.lock().unwrap();
+        assert!(evs.iter().any(|(p, m, _)| p == "cli" && m.contains("pi 已启动")));
+        assert!(evs.iter().any(|(p, m, _)| p == "cli" && m == "推理分析"));
+        assert!(evs.iter().any(|(p, m, _)| p == "tool" && m == "调用工具 bash"));
+        assert!(evs.iter().any(|(p, m, d)| {
+            p == "tool" && m == "工具 bash 已返回" && d.as_deref() == Some("HTTP 200 OK")
+        }));
+        assert!(evs.iter().any(|(p, m, _)| p == "error" && m == "工具 read 返回错误"));
+        assert!(evs.iter().any(|(p, m, _)| p == "output" && m == "正在生成内容"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn execute_cli_parses_gemini_stream_json_events() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::{Arc, Mutex};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("stub-gemini-stream");
+        std::fs::write(
+            &bin,
+            r#"#!/bin/sh
+echo '{"type":"init","session_id":"gem-real-42","model":"gemini-2.5-pro"}'
+echo '{"type":"message","role":"user","content":"check"}'
+echo '{"type":"tool_use","tool_name":"run_shell_command","tool_id":"t1","parameters":{"command":"curl -H \"Authorization: Bearer secret-gem\" https://example.com"}}'
+echo '{"type":"tool_result","tool_id":"t1","status":"success","output":"healthy"}'
+echo '{"type":"error","severity":"warning","message":"retrying rate limit"}'
+echo '{"type":"message","role":"assistant","content":"巡检结果：","delta":true}'
+echo '{"type":"message","role":"assistant","content":"一切正常","delta":true}'
+echo '{"type":"result","status":"success","stats":{"duration_ms":120}}'
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let events = Arc::new(Mutex::new(Vec::<(String, String, Option<String>)>::new()));
+        let events_cb = Arc::clone(&events);
+        let runtime = crate::config::ResolvedAgentRuntime {
+            cli_id: "gemini".into(),
+            command: bin.to_string_lossy().into_owned(),
+            model: "gemini-2.5-pro".into(),
+            env: Default::default(),
+        };
+        let res = execute_cli(CliExecRequest {
+            env: Default::default(),
+            runtime: &runtime,
+            bot_id: "b_gem",
+            instruction: "check",
+            system_prompt: "",
+            cwd: Some(tmp.path()),
+            session_dir: None,
+            text_only: false,
+            timeout_seconds: Some(10),
+            progress: Some(crate::pipeline::ProgressCallback::new(move |ev| {
+                events_cb
+                    .lock()
+                    .unwrap()
+                    .push((ev.phase, ev.message, ev.detail));
+            })),
+            cancel: None,
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(res.text, "巡检结果：一切正常");
+        assert_eq!(res.session.as_ref().unwrap().session_id, "gem-real-42");
+        assert_eq!(res.tool_events.len(), 1);
+        assert!(!res.tool_events[0].contains("secret-gem"));
+        assert!(res.tool_events[0].contains("[REDACTED]"));
+
+        let evs = events.lock().unwrap();
+        assert!(evs.iter().any(|(p, m, _)| p == "cli" && m.contains("gemini 已启动")));
+        assert!(evs
+            .iter()
+            .any(|(p, m, _)| p == "tool" && m == "调用工具 run_shell_command"));
+        assert!(evs.iter().any(|(p, m, d)| {
+            p == "tool" && m == "工具已返回结果" && d.as_deref() == Some("healthy")
+        }));
+        assert!(evs.iter().any(|(p, m, _)| p == "cli" && m == "执行警告"));
+        assert!(evs.iter().any(|(p, m, _)| p == "output" && m == "正在生成内容"));
     }
 }

@@ -1750,10 +1750,12 @@ fn run_log_event_bytes(ev: &RunProgressEvent) -> usize {
 }
 
 pub(crate) fn push_bounded_run_log(logs: &mut Vec<RunProgressEvent>, ev: RunProgressEvent) {
-    // Coalesce consecutive streaming text deltas so rolling output stays clean and compact.
-    if ev.phase == "output" && ev.message == "正在生成内容" {
+    // Coalesce consecutive streaming text or reasoning deltas so rolling output stays clean and compact.
+    if (ev.phase == "output" && ev.message == "正在生成内容")
+        || (ev.phase == "cli" && ev.message == "推理分析")
+    {
         if let Some(last) = logs.last_mut() {
-            if last.phase == "output" && last.message == "正在生成内容" {
+            if last.phase == ev.phase && last.message == ev.message {
                 last.detail = ev.detail;
                 last.ts = ev.ts;
                 return;
