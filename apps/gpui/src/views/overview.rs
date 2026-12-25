@@ -1030,7 +1030,6 @@ pub fn render_overview(
     .px(px(10.))
     .on_click(cx.listener(|this, _ev, _window, _cx| {
         this.bridge.bootstrap();
-        this.bridge.refresh_entries();
     }));
     let header = div()
         .flex()
@@ -1299,6 +1298,7 @@ mod tests {
             status: status.into(),
             finished_at: finished_at.into(),
             summary: "summary".into(),
+            summary_plain: "summary".into(),
             focus_count: 0,
             read: false,
             starred: false,

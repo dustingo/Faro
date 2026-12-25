@@ -4,184 +4,102 @@ use std::collections::{HashMap, HashSet};
 use faro_core::models::BotRecord;
 
 #[derive(Debug, Clone)]
-pub struct ActiveRelayLike {
-    pub from_bot_id: String,
-    pub to_bot_id: String,
-    pub phase: String,
-    pub ts: i64,
-}
+pub struct ActiveRelayLike { pub from_bot_id: String, pub to_bot_id: String, pub phase: String, pub ts: i64 }
 
 #[derive(Debug, Clone, Default)]
 pub struct OrderedBotGroups {
-    pub running_roots: Vec<BotRecord>,
-    pub idle_roots: Vec<BotRecord>,
+    pub running_roots: Vec<BotRecord>, pub idle_roots: Vec<BotRecord>,
     pub children_by_parent: HashMap<String, Vec<BotRecord>>,
 }
 
-/// Stable default ordering by creation timestamp ascending, breaking ties by id.
 pub fn compare_by_created_at(a: &BotRecord, b: &BotRecord) -> Ordering {
-    a.created_at
-        .cmp(&b.created_at)
-        .then_with(|| a.id.cmp(&b.id))
+    a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id))
 }
 
-/// Resolve valid upstream bot ID when chaining is enabled and points to an existing different bot.
-pub fn valid_chain_upstream(
-    bot: &BotRecord,
-    bot_map: &HashMap<String, BotRecord>,
-) -> Option<String> {
-    let trigger = bot.config.chain_trigger.as_ref()?;
-    if !trigger.enabled {
-        return None;
-    }
-    let upstream = trigger.upstream_bot_id.trim();
-    if upstream.is_empty() || upstream == bot.id || !bot_map.contains_key(upstream) {
-        return None;
-    }
-    Some(upstream.to_string())
+fn resolve_upstream(bot: &BotRecord, exists: impl Fn(&str) -> bool) -> Option<String> {
+    let t = bot.config.chain_trigger.as_ref().filter(|t| t.enabled)?;
+    let up = t.upstream_bot_id.trim();
+    (!up.is_empty() && up != bot.id && exists(up)).then(|| up.to_string())
 }
 
-/// Same resolution against a set of known ids.
+pub fn valid_chain_upstream(bot: &BotRecord, bot_map: &HashMap<String, BotRecord>) -> Option<String> {
+    resolve_upstream(bot, |id| bot_map.contains_key(id))
+}
+
 pub fn resolve_upstream_id(bot: &BotRecord, known_ids: &HashSet<&str>) -> Option<String> {
-    let trigger = bot.config.chain_trigger.as_ref()?;
-    if !trigger.enabled {
-        return None;
-    }
-    let upstream = trigger.upstream_bot_id.trim();
-    if upstream.is_empty() || upstream == bot.id || !known_ids.contains(upstream) {
-        return None;
-    }
-    Some(upstream.to_string())
+    resolve_upstream(bot, |id| known_ids.contains(id))
 }
 
-fn collect_members(
-    root_id: &str,
-    visited: &mut HashSet<String>,
-    children: &HashMap<String, Vec<BotRecord>>,
-    out: &mut HashSet<String>,
-) {
-    if out.contains(root_id) || visited.contains(root_id) {
-        return;
-    }
-    visited.insert(root_id.to_string());
-    out.insert(root_id.to_string());
+fn collect_members(root_id: &str, visited: &mut HashSet<String>, children: &HashMap<String, Vec<BotRecord>>, out: &mut HashSet<String>) {
+    if !out.insert(root_id.into()) || !visited.insert(root_id.into()) { return; }
     if let Some(list) = children.get(root_id) {
-        for child in list {
-            collect_members(&child.id, visited, children, out);
-        }
+        for c in list { collect_members(&c.id, visited, children, out); }
     }
 }
 
-/// Partition bots/chains into running-first groups sorted by earliest start time,
-/// followed by idle groups strictly in creation order.
 pub fn build_ordered_bot_groups(
-    bots: &[BotRecord],
-    running_bots: &HashSet<String>,
-    running_started_at: &HashMap<String, i64>,
-    active_relays: &HashMap<String, ActiveRelayLike>,
-    mut group_started_at: Option<&mut HashMap<String, i64>>,
+    bots: &[BotRecord], running_bots: &HashSet<String>, running_started_at: &HashMap<String, i64>,
+    active_relays: &HashMap<String, ActiveRelayLike>, mut group_started_at: Option<&mut HashMap<String, i64>>,
 ) -> OrderedBotGroups {
-    let mut ordered: Vec<BotRecord> = bots.to_vec();
+    let mut ordered = bots.to_vec();
     ordered.sort_by(compare_by_created_at);
-    let bot_map: HashMap<String, BotRecord> = ordered
-        .iter()
-        .map(|bot| (bot.id.clone(), bot.clone()))
-        .collect();
-    let mut children_by_parent: HashMap<String, Vec<BotRecord>> = HashMap::new();
-    let mut root_bots: Vec<BotRecord> = Vec::new();
-
+    let bot_map: HashMap<_, _> = ordered.iter().map(|b| (b.id.clone(), b.clone())).collect();
+    let (mut children_by_parent, mut root_bots): (HashMap<String, Vec<BotRecord>>, Vec<BotRecord>) = (HashMap::new(), Vec::new());
     for bot in &ordered {
-        if let Some(upstream) = valid_chain_upstream(bot, &bot_map) {
-            children_by_parent
-                .entry(upstream)
-                .or_default()
-                .push(bot.clone());
-        } else {
-            root_bots.push(bot.clone());
+        match valid_chain_upstream(bot, &bot_map) {
+            Some(up) => children_by_parent.entry(up).or_default().push(bot.clone()),
+            None => root_bots.push(bot.clone()),
         }
     }
-
-    let mut visited: HashSet<String> = HashSet::new();
-    let mut components: HashMap<String, HashSet<String>> = HashMap::new();
-    for root in root_bots.clone() {
-        let mut members = HashSet::new();
-        collect_members(&root.id, &mut visited, &children_by_parent, &mut members);
-        components.insert(root.id.clone(), members);
+    let (mut visited, mut components) = (HashSet::new(), HashMap::new());
+    let mut i = 0;
+    while i < ordered.len() {
+        let root_id = if i < root_bots.len() { root_bots[i].id.clone() } else { break };
+        let mut m = HashSet::new();
+        collect_members(&root_id, &mut visited, &children_by_parent, &mut m);
+        components.insert(root_id, m);
+        i += 1;
     }
     for bot in &ordered {
         if !visited.contains(&bot.id) {
             root_bots.push(bot.clone());
-            let mut members = HashSet::new();
-            collect_members(&bot.id, &mut visited, &children_by_parent, &mut members);
-            components.insert(bot.id.clone(), members);
+            let mut m = HashSet::new();
+            collect_members(&bot.id, &mut visited, &children_by_parent, &mut m);
+            components.insert(bot.id.clone(), m);
         }
     }
-
-    let relay_list: Vec<&ActiveRelayLike> = active_relays
-        .values()
-        .filter(|relay| relay.phase == "relaying" || relay.phase == "streaming")
-        .collect();
-
-    let mut running_roots: Vec<BotRecord> = Vec::new();
-    let mut idle_roots: Vec<BotRecord> = Vec::new();
-    let mut group_start_map: HashMap<String, i64> = HashMap::new();
-
+    let relays: Vec<_> = active_relays.values().filter(|r| matches!(r.phase.as_str(), "relaying" | "streaming")).collect();
+    let (mut running_roots, mut idle_roots, mut group_start_map) = (Vec::new(), Vec::new(), HashMap::new());
     for root in root_bots {
-        let members = components.get(&root.id).cloned().unwrap_or_default();
+        let members = components.get(&root.id);
+        let has = |id: &str| members.is_some_and(|m| m.contains(id));
         let mut active = false;
-        let mut candidate_ts = i64::MAX;
-
-        for id in &members {
+        let mut cand = i64::MAX;
+        for id in members.into_iter().flatten() {
             if running_bots.contains(id) {
                 active = true;
-                if let Some(&started) = running_started_at.get(id) {
-                    if started < candidate_ts {
-                        candidate_ts = started;
-                    }
-                }
+                if let Some(&ts) = running_started_at.get(id) { cand = cand.min(ts); }
             }
         }
-        for relay in &relay_list {
-            if members.contains(&relay.from_bot_id) || members.contains(&relay.to_bot_id) {
-                active = true;
-                if relay.ts < candidate_ts {
-                    candidate_ts = relay.ts;
-                }
-            }
+        for r in &relays {
+            if has(&r.from_bot_id) || has(&r.to_bot_id) { active = true; cand = cand.min(r.ts); }
         }
-
         if active {
-            let persisted = group_started_at
-                .as_deref()
-                .and_then(|map| map.get(&root.id).copied());
-            let effective = match persisted {
-                Some(ts) => ts.min(candidate_ts),
-                None => candidate_ts,
-            };
-            if let Some(map) = group_started_at.as_deref_mut() {
-                map.insert(root.id.clone(), effective);
-            }
-            group_start_map.insert(root.id.clone(), effective);
+            let eff = group_started_at.as_deref().and_then(|m| m.get(&root.id).copied()).map_or(cand, |p| p.min(cand));
+            if let Some(m) = group_started_at.as_deref_mut() { m.insert(root.id.clone(), eff); }
+            group_start_map.insert(root.id.clone(), eff);
             running_roots.push(root);
         } else {
-            if let Some(map) = group_started_at.as_deref_mut() {
-                map.remove(&root.id);
-            }
+            if let Some(m) = group_started_at.as_deref_mut() { m.remove(&root.id); }
             idle_roots.push(root);
         }
     }
-
     running_roots.sort_by(|a, b| {
-        let ta = group_start_map.get(&a.id).copied().unwrap_or(i64::MAX);
-        let tb = group_start_map.get(&b.id).copied().unwrap_or(i64::MAX);
-        ta.cmp(&tb).then_with(|| compare_by_created_at(a, b))
+        group_start_map.get(&a.id).copied().unwrap_or(i64::MAX)
+            .cmp(&group_start_map.get(&b.id).copied().unwrap_or(i64::MAX))
+            .then_with(|| compare_by_created_at(a, b))
     });
-
-    OrderedBotGroups {
-        running_roots,
-        idle_roots,
-        children_by_parent,
-    }
+    OrderedBotGroups { running_roots, idle_roots, children_by_parent }
 }
 
 #[cfg(test)]

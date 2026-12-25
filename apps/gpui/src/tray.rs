@@ -1,24 +1,14 @@
 use std::sync::{Arc, Mutex};
 
 use async_channel::Sender;
-use serde_json::Value;
 
 use crate::i18n::UiLanguage;
 
 #[derive(Debug, Clone)]
-pub enum TrayEvent {
-    Show,
-    Inbox,
-    NewBot,
-    RunNow,
-    Recent(usize),
-    Quit,
-}
+pub enum TrayEvent { Show, Inbox, NewBot, RunNow, Recent(usize), Quit }
 
 #[derive(Default)]
-struct TrayShared {
-    recent_ids: Vec<String>,
-}
+struct TrayShared { recent_ids: Vec<String> }
 
 #[cfg(target_os = "macos")]
 mod platform {
@@ -33,39 +23,25 @@ mod platform {
         NSImage, NSMenu, NSMenuItem, NSStatusBar, NSStatusBarButton, NSStatusItem,
         NSVariableStatusItemLength,
     };
-    use objc2_foundation::{NSData, NSSize, NSObject, NSObjectProtocol, NSString};
+    use objc2_foundation::{NSData, NSObject, NSObjectProtocol, NSSize, NSString};
 
-    struct TargetIvars {
-        events: Sender<TrayEvent>,
-    }
+    struct TargetIvars { events: Sender<TrayEvent> }
 
     define_class!(
         #[unsafe(super = NSObject)]
         #[thread_kind = MainThreadOnly]
         #[ivars = TargetIvars]
         struct TrayTarget;
-
         unsafe impl NSObjectProtocol for TrayTarget {}
-
         impl TrayTarget {
             #[unsafe(method(trayActivated:))]
-            fn tray_activated(&self, _sender: &NSStatusBarButton) {
-                let _ = self.ivars().events.try_send(TrayEvent::Show);
-            }
-
+            fn tray_activated(&self, _sender: &NSStatusBarButton) { let _ = self.ivars().events.try_send(TrayEvent::Show); }
             #[unsafe(method(trayMenuItemInvoked:))]
             fn tray_menu_item_invoked(&self, sender: &NSMenuItem) {
-                let tag = sender.tag();
-                let ev = match tag {
-                    1 => TrayEvent::Show,
-                    2 => TrayEvent::Inbox,
-                    3 => TrayEvent::Recent(0),
-                    4 => TrayEvent::Recent(1),
-                    5 => TrayEvent::Recent(2),
-                    6 => TrayEvent::NewBot,
-                    7 => TrayEvent::RunNow,
-                    8 => TrayEvent::Quit,
-                    _ => return,
+                let ev = match sender.tag() {
+                    1 => TrayEvent::Show, 2 => TrayEvent::Inbox, 3 => TrayEvent::Recent(0),
+                    4 => TrayEvent::Recent(1), 5 => TrayEvent::Recent(2), 6 => TrayEvent::NewBot,
+                    7 => TrayEvent::RunNow, 8 => TrayEvent::Quit, _ => return,
                 };
                 let _ = self.ivars().events.try_send(ev);
             }
@@ -74,101 +50,46 @@ mod platform {
 
     impl TrayTarget {
         fn new(mtm: MainThreadMarker, events: Sender<TrayEvent>) -> Retained<Self> {
-            let this = Self::alloc(mtm).set_ivars(TargetIvars { events });
-            unsafe { msg_send![super(this), init] }
+            unsafe { msg_send![super(Self::alloc(mtm).set_ivars(TargetIvars { events })), init] }
         }
     }
 
     pub struct TrayInner {
-        mtm: MainThreadMarker,
-        status_bar: Retained<NSStatusBar>,
-        status_item: Retained<NSStatusItem>,
-        target: Retained<TrayTarget>,
-        menu: RefCell<Option<Retained<NSMenu>>>,
-        #[allow(dead_code)]
-        image: RefCell<Option<Retained<NSImage>>>,
+        mtm: MainThreadMarker, status_bar: Retained<NSStatusBar>, status_item: Retained<NSStatusItem>,
+        target: Retained<TrayTarget>, menu: RefCell<Option<Retained<NSMenu>>>,
+        #[allow(dead_code)] image: RefCell<Option<Retained<NSImage>>>,
     }
 
     #[derive(Clone)]
-    pub struct TrayHandle {
-        inner: Rc<TrayInner>,
-        shared: Arc<Mutex<TrayShared>>,
-    }
-
-    fn template_icon_rgba() -> Vec<u8> {
-        const SIZE: usize = 18;
-        let mut rgba = vec![0u8; SIZE * SIZE * 4];
-        let set = |rgba: &mut [u8], x: usize, y: usize| {
-            let offset = (y * SIZE + x) * 4;
-            rgba[offset] = 0;
-            rgba[offset + 1] = 0;
-            rgba[offset + 2] = 0;
-            rgba[offset + 3] = 255;
-        };
-        for y in 3..16 {
-            for x in 4..7 {
-                set(&mut rgba, x, y);
-            }
-        }
-        for x in 4..15 {
-            set(&mut rgba, x, 3);
-        }
-        for x in 4..12 {
-            set(&mut rgba, x, 8);
-        }
-        set(&mut rgba, 14, 14);
-        set(&mut rgba, 15, 14);
-        set(&mut rgba, 14, 15);
-        set(&mut rgba, 15, 15);
-        rgba
-    }
+    pub struct TrayHandle { inner: Rc<TrayInner>, shared: Arc<Mutex<TrayShared>> }
 
     fn make_icon() -> Option<Retained<NSImage>> {
         use image::ImageEncoder as _;
-        let rgba = template_icon_rgba();
+        let mut rgba = vec![0u8; 18 * 18 * 4];
+        let mut set = |x: usize, y: usize| { rgba[(y * 18 + x) * 4 + 3] = 255; };
+        for y in 3..16 { for x in 4..7 { set(x, y); } }
+        for x in 4..15 { set(x, 3); }
+        for x in 4..12 { set(x, 8); }
+        for (x, y) in [(14, 14), (15, 14), (14, 15), (15, 15)] { set(x, y); }
         let mut png = Vec::new();
-        image::codecs::png::PngEncoder::new(&mut png)
-            .write_image(&rgba, 18, 18, image::ExtendedColorType::Rgba8)
-            .ok()?;
+        image::codecs::png::PngEncoder::new(&mut png).write_image(&rgba, 18, 18, image::ExtendedColorType::Rgba8).ok()?;
         let data = unsafe { NSData::dataWithBytes_length(png.as_ptr().cast(), png.len()) };
-        let image = NSImage::initWithData(NSImage::alloc(), &data)?;
-        image.setSize(NSSize::new(18.0, 18.0));
-        image.setTemplate(true);
-        Some(image)
+        let img = NSImage::initWithData(NSImage::alloc(), &data)?;
+        img.setSize(NSSize::new(18.0, 18.0));
+        img.setTemplate(true);
+        Some(img)
     }
 
-    fn add_item(
-        menu: &NSMenu,
-        mtm: MainThreadMarker,
-        title: &str,
-        tag: isize,
-        enabled: bool,
-        target: &TrayTarget,
-    ) {
+    fn add_item(menu: &NSMenu, mtm: MainThreadMarker, title: &str, tag: isize, enabled: bool, target: Option<&TrayTarget>) {
         let item = unsafe {
             NSMenuItem::initWithTitle_action_keyEquivalent(
-                NSMenuItem::alloc(mtm),
-                &NSString::from_str(title),
-                Some(sel!(trayMenuItemInvoked:)),
-                &NSString::new(),
+                NSMenuItem::alloc(mtm), &NSString::from_str(title),
+                target.map(|_| sel!(trayMenuItemInvoked:)), &NSString::new(),
             )
         };
         item.setTag(tag);
         item.setEnabled(enabled);
-        unsafe { item.setTarget(Some(target.as_ref())) };
-        menu.addItem(&item);
-    }
-
-    fn add_disabled(menu: &NSMenu, mtm: MainThreadMarker, title: &str) {
-        let item = unsafe {
-            NSMenuItem::initWithTitle_action_keyEquivalent(
-                NSMenuItem::alloc(mtm),
-                &NSString::from_str(title),
-                None,
-                &NSString::new(),
-            )
-        };
-        item.setEnabled(false);
+        if let Some(t) = target { unsafe { item.setTarget(Some(t.as_ref())); } }
         menu.addItem(&item);
     }
 
@@ -177,122 +98,71 @@ mod platform {
             let mtm = MainThreadMarker::new()?;
             let status_bar = NSStatusBar::systemStatusBar();
             let status_item = status_bar.statusItemWithLength(NSVariableStatusItemLength);
-            let target = TrayTarget::new(mtm, events);
-            let image = make_icon();
-            if let Some(button) = status_item.button(mtm) {
-                button.setToolTip(Some(&NSString::from_str("Faro · Bot 工作台")));
-                if let Some(img) = image.as_ref() {
-                    button.setImage(Some(img));
-                }
-                unsafe {
-                    button.setTarget(Some(target.as_ref()));
-                    button.setAction(Some(sel!(trayActivated:)));
-                }
+            let (target, image) = (TrayTarget::new(mtm, events), make_icon());
+            if let Some(btn) = status_item.button(mtm) {
+                btn.setToolTip(Some(&NSString::from_str("Faro · Bot 工作台")));
+                if let Some(img) = image.as_ref() { btn.setImage(Some(img)); }
+                unsafe { btn.setTarget(Some(target.as_ref())); btn.setAction(Some(sel!(trayActivated:))); }
             }
-            let handle = TrayHandle {
-                inner: Rc::new(TrayInner {
-                    mtm,
-                    status_bar,
-                    status_item,
-                    target,
-                    menu: RefCell::new(None),
-                    image: RefCell::new(image),
-                }),
+            let h = Self {
+                inner: Rc::new(TrayInner { mtm, status_bar, status_item, target, menu: RefCell::new(None), image: RefCell::new(image) }),
                 shared: Arc::new(Mutex::new(TrayShared::default())),
             };
-            handle.update_menu("运行中 0    未读 0    异常 0", &[], &[], UiLanguage::Zh);
-            Some(handle)
+            h.update_menu("运行中 0    未读 0    异常 0", &[], &[], UiLanguage::Zh);
+            Some(h)
         }
 
-        pub fn update_menu(
-            &self,
-            summary: &str,
-            recent_labels: &[String],
-            recent_ids: &[String],
-            lang: UiLanguage,
-        ) {
-            if let Ok(mut shared) = self.inner_shared().lock() {
-                shared.recent_ids = recent_ids.to_vec();
-            }
-            let mtm = self.inner.mtm;
+        pub fn update_menu(&self, summary: &str, recent_labels: &[String], recent_ids: &[String], lang: UiLanguage) {
+            if let Ok(mut s) = self.shared.lock() { s.recent_ids = recent_ids.to_vec(); }
+            let (mtm, en, t) = (self.inner.mtm, lang == UiLanguage::En, Some(&*self.inner.target));
             let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Faro"));
-            add_disabled(&menu, mtm, summary);
+            add_item(&menu, mtm, summary, 0, false, None);
             menu.addItem(&NSMenuItem::separatorItem(mtm));
-            add_item(&menu, mtm, if lang == UiLanguage::En { "Open Inbox" } else { "打开收件箱" }, 2, true, &self.inner.target);
+            add_item(&menu, mtm, if en { "Open Inbox" } else { "打开收件箱" }, 2, true, t);
             for i in 0..3 {
-                let label = recent_labels.get(i).cloned().unwrap_or_else(|| "—".to_string());
-                add_item(&menu, mtm, &label, 3 + i as isize, recent_labels.get(i).is_some(), &self.inner.target);
+                add_item(&menu, mtm, recent_labels.get(i).map_or("—", String::as_str), 3 + i as isize, recent_labels.get(i).is_some(), t);
             }
             menu.addItem(&NSMenuItem::separatorItem(mtm));
-            add_item(&menu, mtm, if lang == UiLanguage::En { "New Bot" } else { "新建 Bot" }, 6, true, &self.inner.target);
-            add_item(&menu, mtm, if lang == UiLanguage::En { "Run current Bot" } else { "运行当前 Bot" }, 7, true, &self.inner.target);
-            add_item(&menu, mtm, if lang == UiLanguage::En { "Quit Faro" } else { "退出程序" }, 8, true, &self.inner.target);
+            add_item(&menu, mtm, if en { "New Bot" } else { "新建 Bot" }, 6, true, t);
+            add_item(&menu, mtm, if en { "Run current Bot" } else { "运行当前 Bot" }, 7, true, t);
+            add_item(&menu, mtm, if en { "Quit Faro" } else { "退出程序" }, 8, true, t);
             *self.inner.menu.borrow_mut() = Some(menu.clone());
             self.inner.status_item.setMenu(Some(&menu));
         }
 
-        pub fn recent_ids(&self) -> Vec<String> {
-            self.inner_shared()
-                .lock()
-                .map(|s| s.recent_ids.clone())
-                .unwrap_or_default()
-        }
-
-        fn inner_shared(&self) -> &Arc<Mutex<TrayShared>> {
-            &self.shared
-        }
+        pub fn recent_ids(&self) -> Vec<String> { self.shared.lock().map(|s| s.recent_ids.clone()).unwrap_or_default() }
     }
 
     impl Drop for TrayInner {
-        fn drop(&mut self) {
-            self.status_item.setMenu(None);
-            self.status_bar.removeStatusItem(&self.status_item);
-        }
+        fn drop(&mut self) { self.status_item.setMenu(None); self.status_bar.removeStatusItem(&self.status_item); }
     }
 
-    pub fn hide_windows() {
+    fn each_main_window(f: impl Fn(&objc2_app_kit::NSWindow)) {
         if let Some(mtm) = MainThreadMarker::new() {
-            let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
-            let windows = app.windows();
-            for i in 0..windows.count() {
-                let win = windows.objectAtIndex(i);
-                if win.canBecomeMainWindow() {
-                    win.orderOut(None);
-                }
+            let wins = objc2_app_kit::NSApplication::sharedApplication(mtm).windows();
+            for i in 0..wins.count() {
+                let w = wins.objectAtIndex(i);
+                if w.canBecomeMainWindow() { f(&w); }
             }
         }
     }
 
+    pub fn hide_windows() { each_main_window(|w| w.orderOut(None)); }
     pub fn show_windows() {
+        each_main_window(|w| w.makeKeyAndOrderFront(None));
         if let Some(mtm) = MainThreadMarker::new() {
             let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
-            let windows = app.windows();
-            for i in 0..windows.count() {
-                let win = windows.objectAtIndex(i);
-                if win.canBecomeMainWindow() {
-                    win.makeKeyAndOrderFront(None);
-                }
-            }
-            unsafe {
-                let _: () = msg_send![&*app, activateIgnoringOtherApps: true];
-            }
+            unsafe { let _: () = msg_send![&*app, activateIgnoringOtherApps: true]; }
         }
     }
-
     pub fn sync_window_appearance(theme: crate::theme::ThemeKind) {
         if let Some(mtm) = MainThreadMarker::new() {
-            let name = match theme {
-                crate::theme::ThemeKind::Dark => unsafe { NSAppearanceNameDarkAqua },
-                crate::theme::ThemeKind::Light => unsafe { NSAppearanceNameAqua },
-            };
-            if let Some(appearance) = NSAppearance::appearanceNamed(name) {
+            let name = match theme { crate::theme::ThemeKind::Dark => unsafe { NSAppearanceNameDarkAqua }, crate::theme::ThemeKind::Light => unsafe { NSAppearanceNameAqua } };
+            if let Some(a) = NSAppearance::appearanceNamed(name) {
                 let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
-                app.setAppearance(Some(&appearance));
-                let windows = app.windows();
-                for i in 0..windows.count() {
-                    let win = windows.objectAtIndex(i);
-                    win.setAppearance(Some(&appearance));
-                }
+                app.setAppearance(Some(&a));
+                let wins = app.windows();
+                for i in 0..wins.count() { wins.objectAtIndex(i).setAppearance(Some(&a)); }
             }
         }
     }
@@ -301,107 +171,43 @@ mod platform {
 #[cfg(not(target_os = "macos"))]
 mod platform {
     use super::*;
-
     #[derive(Clone)]
     pub struct TrayHandle;
-
     impl TrayHandle {
-        pub fn create(_events: Sender<TrayEvent>) -> Option<Self> {
-            None
-        }
-        pub fn update_menu(&self, _summary: &str, _recent_labels: &[String], _recent_ids: &[String], _lang: UiLanguage) {}
-        pub fn recent_ids(&self) -> Vec<String> {
-            Vec::new()
-        }
+        pub fn create(_: Sender<TrayEvent>) -> Option<Self> { None }
+        pub fn update_menu(&self, _: &str, _: &[String], _: &[String], _: UiLanguage) {}
+        pub fn recent_ids(&self) -> Vec<String> { Vec::new() }
     }
-
     pub fn hide_windows() {}
     pub fn show_windows() {}
-    pub fn sync_window_appearance(_theme: crate::theme::ThemeKind) {}
+    pub fn sync_window_appearance(_: crate::theme::ThemeKind) {}
 }
 
-pub use platform::TrayHandle;
+pub use platform::{hide_windows, show_windows, sync_window_appearance, TrayHandle};
 
-pub fn update_menu(
-    handle: &TrayHandle,
-    summary: &str,
-    recent_labels: &[String],
-    recent_ids: &[String],
-    lang: UiLanguage,
-) {
-    handle.update_menu(summary, recent_labels, recent_ids, lang);
+pub fn update_menu(h: &TrayHandle, summary: &str, labels: &[String], ids: &[String], lang: UiLanguage) {
+    h.update_menu(summary, labels, ids, lang);
 }
 
-pub fn hide_windows() {
-    platform::hide_windows();
-}
-
-pub fn show_windows() {
-    platform::show_windows();
-}
-
-pub fn sync_window_appearance(theme: crate::theme::ThemeKind) {
-    platform::sync_window_appearance(theme);
-}
-
-pub fn attach_listener(
-    tray_rx: async_channel::Receiver<TrayEvent>,
-    cx: &mut gpui::Context<crate::state::AppState>,
-) {
-    
+pub fn attach_listener(rx: async_channel::Receiver<TrayEvent>, cx: &mut gpui::Context<crate::state::AppState>) {
     cx.spawn(async move |this, cx| {
-        while let Ok(ev) = tray_rx.recv().await {
-            let _ = this.update(cx, |this, cx| {
-                this.handle_tray_event(ev, cx);
-                cx.notify();
-            });
+        while let Ok(ev) = rx.recv().await {
+            let _ = this.update(cx, |this, cx| { this.handle_tray_event(ev, cx); cx.notify(); });
         }
-    })
-    .detach();
+    }).detach();
 }
 
 impl crate::state::AppState {
     pub fn handle_tray_event(&mut self, ev: TrayEvent, cx: &mut gpui::Context<Self>) {
         match ev {
-            TrayEvent::Show => {
-                show_windows();
-                self.pending_focus_root = true;
-            }
-            TrayEvent::Inbox => {
-                show_windows();
-                self.pending_focus_root = true;
-                self.navigate(crate::models::CenterMode::Inbox, cx);
-            }
-            TrayEvent::NewBot => {
-                show_windows();
-                self.pending_focus_root = true;
-                self.open_create_bot_modal_request(cx);
-            }
-            TrayEvent::RunNow => {
-                if let Some(bot) = self.active_bot() {
-                    self.run_bot(&bot.id, cx);
-                } else if let Some(bots) = self.bots.first().cloned() {
-                    self.run_bot(&bots.id, cx);
-                }
-            }
-            TrayEvent::Recent(idx) => {
-                if let Some(tray) = self.tray.clone() {
-                    if let Some(id) = tray.recent_ids().get(idx).cloned() {
-                        show_windows();
-                        self.pending_focus_root = true;
-                        self.show_bot(&id, None, cx);
-                    }
-                }
-            }
-            TrayEvent::Quit => {
-                self.bridge.pty.close_all();
-                self.bridge.scheduler.power.shutdown();
-                self.save_prefs();
-                cx.quit();
-            }
+            TrayEvent::Show => { show_windows(); self.pending_focus_root = true; }
+            TrayEvent::Inbox => { show_windows(); self.pending_focus_root = true; self.navigate(crate::models::CenterMode::Inbox, cx); }
+            TrayEvent::NewBot => { show_windows(); self.pending_focus_root = true; self.open_create_bot_modal_request(cx); }
+            TrayEvent::RunNow => if let Some(id) = self.active_bot().map(|b| b.id.clone()).or_else(|| self.bots.first().map(|b| b.id.clone())) { self.run_bot(&id, cx); },
+            TrayEvent::Recent(i) => if let Some(id) = self.tray.as_ref().and_then(|t| t.recent_ids().get(i).cloned()) {
+                show_windows(); self.pending_focus_root = true; self.show_bot(&id, None, cx);
+            },
+            TrayEvent::Quit => { self.bridge.pty.close_all(); self.bridge.scheduler.power.shutdown(); self.save_prefs(); cx.quit(); }
         }
     }
 }
-
-#[allow(dead_code)]
-fn _unused_json(_v: Value) {}

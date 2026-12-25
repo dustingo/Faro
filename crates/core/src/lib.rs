@@ -15,7 +15,7 @@ pub mod pipeline;
 pub mod portability;
 pub mod power;
 pub mod privacy;
-mod recurrence;
+pub mod recurrence;
 pub mod runtime;
 pub mod scheduler;
 pub mod tools;

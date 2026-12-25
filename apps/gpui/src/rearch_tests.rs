@@ -93,7 +93,7 @@ proptest! {
         let input = json!({"timeout_seconds": t});
         let out = coerce_params("http-probe", &input);
         if let Some(v) = out.get("timeout_seconds").and_then(|v| v.as_i64()) {
-            prop_assert!(v >= 1 && v <= 120, "out-of-bounds http timeout: {v}");
+            prop_assert!((1..=120).contains(&v), "out-of-bounds http timeout: {v}");
         }
     }
 

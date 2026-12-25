@@ -327,7 +327,6 @@ pub fn render_inbox(
                     .px(px(10.))
                     .on_click(cx.listener(|this, _ev, _window, _cx| {
                         this.bridge.bootstrap();
-                        this.bridge.refresh_entries();
                     })),
                 ),
         );
@@ -799,6 +798,7 @@ mod tests {
             status: "ok".into(),
             finished_at: finished_at.into(),
             summary: "ok".into(),
+            summary_plain: "ok".into(),
             focus_count: 0,
             read: false,
             starred: false,

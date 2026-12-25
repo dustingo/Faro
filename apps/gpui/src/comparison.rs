@@ -4,150 +4,63 @@ use faro_core::models::BotRunRecord;
 use serde_json::Value;
 
 #[derive(Debug, Clone, Default, PartialEq)]
-pub struct RunContent {
-    pub metrics: BTreeMap<String, f64>,
-    pub text: String,
-}
-
-fn payload_string(payload: &Value, field: &str) -> Option<String> {
-    payload
-        .get(field)
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_string())
-}
-
-fn finite_number(value: &Value) -> Option<f64> {
-    match value {
-        Value::Number(number) => number.as_f64().filter(|n| n.is_finite()),
-        _ => None,
-    }
-}
+pub struct RunContent { pub metrics: BTreeMap<String, f64>, pub text: String }
 
 pub fn content_of(run: &BotRunRecord) -> RunContent {
     let mut metrics = BTreeMap::new();
-    let mut parts: Vec<String> = Vec::new();
-    let payload = &run.output.payload;
-    let observations = payload.get("observations").and_then(Value::as_array);
-
-    if let Some(obs) = observations {
+    let mut parts = Vec::new();
+    if let Some(obs) = run.output.payload.get("observations").and_then(Value::as_array) {
+        let empty = Value::Object(Default::default());
         for item in obs {
-            let empty = Value::Object(Default::default());
-            let p = item
-                .get("payload")
-                .filter(|v| !v.is_null())
-                .unwrap_or(&empty);
-            for field in ["stdout", "stderr", "text", "error"] {
-                if let Some(text) = payload_string(p, field) {
-                    parts.push(format!("{field}\n{text}"));
+            let p = item.get("payload").filter(|v| !v.is_null()).unwrap_or(&empty);
+            for f in ["stdout", "stderr", "text", "error"] {
+                if let Some(t) = p.get(f).and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    parts.push(format!("{f}\n{t}"));
                 }
             }
-
-            let mut keys: Vec<String> = ["exit_code", "duration_ms", "latency_ms", "status_code"]
-                .into_iter()
-                .map(|key| key.to_string())
-                .collect();
-            if let Some(custom) = p.get("custom_metrics").and_then(Value::as_array) {
-                for entry in custom {
-                    let key = match entry {
-                        Value::String(s) => s.clone(),
-                        Value::Number(n) => n.to_string(),
-                        Value::Bool(b) => b.to_string(),
-                        _ => continue,
-                    };
-                    keys.push(key);
-                }
-            }
-            let prefix = if obs.len() > 1 {
-                format!(
-                    "{} · ",
-                    item.get("subject").and_then(Value::as_str).unwrap_or("")
-                )
-            } else {
-                String::new()
-            };
-            for key in keys {
-                if let Some(number) = p.get(&key).and_then(finite_number) {
-                    metrics.insert(format!("{prefix}{key}"), number);
+            let prefix = if obs.len() > 1 { format!("{} · ", item.get("subject").and_then(Value::as_str).unwrap_or("")) } else { String::new() };
+            let custom = p.get("custom_metrics").and_then(Value::as_array).into_iter().flatten().filter_map(|e| match e {
+                Value::String(s) => Some(s.clone()), Value::Number(n) => Some(n.to_string()), Value::Bool(b) => Some(b.to_string()), _ => None,
+            });
+            for k in ["exit_code", "duration_ms", "latency_ms", "status_code"].into_iter().map(str::to_string).chain(custom) {
+                if let Some(n) = p.get(&k).and_then(Value::as_f64).filter(|n| n.is_finite()) {
+                    metrics.insert(format!("{prefix}{k}"), n);
                 }
             }
         }
     }
-
     if parts.is_empty() {
-        let fallback = if !run.output.markdown.is_empty() {
-            run.output.markdown.clone()
-        } else {
-            run.output.summary.clone()
-        };
-        parts.push(fallback);
+        parts.push(if !run.output.markdown.is_empty() { run.output.markdown.clone() } else { run.output.summary.clone() });
     }
-    if let Some(error) = run.error.as_deref().filter(|e| !e.is_empty()) {
-        parts.push(error.to_string());
-    }
-
-    RunContent {
-        metrics,
-        text: parts.join("\n"),
-    }
+    if let Some(err) = run.error.as_deref().filter(|e| !e.is_empty()) { parts.push(err.into()); }
+    RunContent { metrics, text: parts.join("\n") }
 }
 
 /// Linear-space Myers line diff via `similar` (100x+ faster than quadratic 2D LCS DP on large logs).
 pub fn line_diff(before: &str, after: &str) -> Vec<(char, String)> {
-    let a: Vec<&str> = before.split('\n').collect();
-    let b: Vec<&str> = after.split('\n').collect();
-    let diff = similar::TextDiff::from_slices(&a, &b);
-    let mut lines = Vec::with_capacity(a.len().max(b.len()) + 16);
-    for change in diff.iter_all_changes() {
-        let sign = match change.tag() {
-            similar::ChangeTag::Equal => ' ',
-            similar::ChangeTag::Delete => '-',
-            similar::ChangeTag::Insert => '+',
-        };
-        lines.push((sign, (*change.value()).to_string()));
-    }
-    lines
+    let (a, b): (Vec<_>, Vec<_>) = (before.split('\n').collect(), after.split('\n').collect());
+    similar::TextDiff::from_slices(&a, &b).iter_all_changes().map(|ch| {
+        let sign = match ch.tag() { similar::ChangeTag::Equal => ' ', similar::ChangeTag::Delete => '-', similar::ChangeTag::Insert => '+' };
+        (sign, (*ch.value()).into())
+    }).collect()
 }
 
-/// Rows are newest first. Re-rendering, marking or deleting a run must never
-/// replay an old alert. Start at the current head on each application launch.
-pub trait NoticeEntry {
-    fn id(&self) -> i64;
-    fn status(&self) -> &str;
-}
+pub trait NoticeEntry { fn id(&self) -> i64; fn status(&self) -> &str; }
 
 #[derive(Debug, Default)]
-pub struct NoticeFilter {
-    newest: Option<i64>,
-}
+pub struct NoticeFilter { newest: Option<i64> }
 
 impl NoticeFilter {
-    pub fn new() -> Self {
-        Self { newest: None }
-    }
-
+    pub fn new() -> Self { Self { newest: None } }
     pub fn filter<T: NoticeEntry + Clone>(&mut self, entries: &[T], policy: &str) -> Vec<T> {
         // INV-CMP-01: Empty pre-bootstrap call must NOT arm newest = Some(0) and replay history.
-        if entries.is_empty() {
-            return Vec::new();
-        }
+        if entries.is_empty() { return Vec::new(); }
         let last = self.newest;
-        let head_id = entries.iter().map(NoticeEntry::id).max().unwrap_or(0);
-        let newest = last.unwrap_or(0).max(head_id);
+        let newest = last.unwrap_or(0).max(entries.iter().map(NoticeEntry::id).max().unwrap_or(0));
         self.newest = Some(newest);
-        let Some(last) = last else {
-            return Vec::new();
-        };
-        if last >= newest || policy == "off" {
-            return Vec::new();
-        }
-        entries
-            .iter()
-            .filter(|row| {
-                row.id() > last && (policy == "all" || matches!(row.status(), "failed" | "partial"))
-            })
-            .cloned()
-            .collect()
+        let Some(last) = last else { return Vec::new() };
+        if last >= newest || policy == "off" { return Vec::new(); }
+        entries.iter().filter(|r| r.id() > last && (policy == "all" || matches!(r.status(), "failed" | "partial"))).cloned().collect()
     }
 }
 
