@@ -1477,8 +1477,9 @@ impl AppState {
                     .trim()
                     .parse::<u32>()
                     .unwrap_or(30);
-                let unit = if self.schedule_interval_hours { 60 } else { 1 };
-                format!("interval:{}", every.max(1) * unit)
+                let unit: u32 = if self.schedule_interval_hours { 60 } else { 1 };
+                // Kani-verified (`proof_inv_sched_02_and_act_01`): saturating mul bounded to <= 1 year
+                format!("interval:{}", every.max(1).saturating_mul(unit).min(525_600))
             }
             "monthly" => {
                 let day = self
@@ -1750,19 +1751,22 @@ fn run_log_event_bytes(ev: &RunProgressEvent) -> usize {
 }
 
 pub(crate) fn push_bounded_run_log(logs: &mut Vec<RunProgressEvent>, ev: RunProgressEvent) {
-    // Coalesce consecutive streaming text or reasoning deltas so rolling output stays clean and compact.
+    // Coalesce consecutive streaming text or reasoning deltas, then still enforce MAX_RUN_LOG_BYTES (INV-ACT-04).
+    let mut coalesced = false;
     if (ev.phase == "output" && ev.message == "正在生成内容")
         || (ev.phase == "cli" && ev.message == "推理分析")
     {
         if let Some(last) = logs.last_mut() {
             if last.phase == ev.phase && last.message == ev.message {
-                last.detail = ev.detail;
-                last.ts = ev.ts;
-                return;
+                last.detail = ev.detail.clone();
+                last.ts = ev.ts.clone();
+                coalesced = true;
             }
         }
     }
-    logs.push(ev);
+    if !coalesced {
+        logs.push(ev);
+    }
     if logs.len() > MAX_RUN_LOG_EVENTS {
         let excess = logs.len() - MAX_RUN_LOG_EVENTS;
         logs.drain(0..excess);

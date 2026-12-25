@@ -26,6 +26,7 @@ url.workspace = true
 
 fs2 = "0.4"
 tempfile = "3"
+aho-corasick.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -39,3 +40,5 @@ ring = "0.17"
 
 [dev-dependencies]
 faro_core = { path = ".", features = ["test-adapter"] }
+proptest.workspace = true
+proptest-state-machine.workspace = true

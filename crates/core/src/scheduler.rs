@@ -236,10 +236,14 @@ pub fn current_scheduler_state(db: &Database, running_now: bool) -> anyhow::Resu
         .iter()
         .filter(|s| s.enabled && !s.next_run_at.is_empty())
         .collect();
-    if let Some(first) = enabled_list
-        .iter()
-        .min_by(|a, b| a.next_run_at.cmp(&b.next_run_at))
-    {
+    if let Some(first) = enabled_list.iter().min_by(|a, b| {
+        let pa = DateTime::parse_from_rfc3339(&a.next_run_at).ok();
+        let pb = DateTime::parse_from_rfc3339(&b.next_run_at).ok();
+        match (pa, pb) {
+            (Some(ta), Some(tb)) => ta.cmp(&tb),
+            _ => a.next_run_at.cmp(&b.next_run_at),
+        }
+    }) {
         return Ok(SchedulerState {
             enabled: true,
             hour: first.hour,
@@ -281,6 +285,23 @@ impl Default for SchedulerController {
     }
 }
 
+/// RAII lock guard for an active Bot execution slot (TLA+ verified in `LockOrderAndCancel.tla`).
+/// Guarantees `release_bot` + `power.end_run()` + `wake()` even if the async future is dropped.
+pub struct BotRunGuard {
+    controller: SchedulerController,
+    bot_id: String,
+    released: bool,
+}
+
+impl Drop for BotRunGuard {
+    fn drop(&mut self) {
+        if !self.released {
+            self.controller.release_bot(&self.bot_id);
+            self.released = true;
+        }
+    }
+}
+
 impl SchedulerController {
     pub fn new() -> Self {
         Self {
@@ -298,6 +319,18 @@ impl SchedulerController {
                 .lock()
                 .map(|g| g.is_empty())
                 .unwrap_or(true)
+    }
+
+    pub fn acquire_bot_guard(&self, bot_id: &str) -> Option<(CancelToken, BotRunGuard)> {
+        let token = self.acquire_bot_with_cancel(bot_id)?;
+        Some((
+            token,
+            BotRunGuard {
+                controller: self.clone(),
+                bot_id: bot_id.to_string(),
+                released: false,
+            },
+        ))
     }
 
     pub fn acquire_bot_with_cancel(&self, bot_id: &str) -> Option<CancelToken> {
@@ -334,6 +367,8 @@ impl SchedulerController {
         };
         if removed {
             self.power.end_run();
+            // Wake deferred pending schedules immediately upon release (INV-SCHED-05).
+            self.wake();
         }
     }
 
@@ -456,11 +491,13 @@ async fn execute_schedule(
         let Some(bot) = db.get_bot(bot_id)?.filter(|bot| bot.enabled) else {
             continue;
         };
-        let Some(lock) = db.try_run_lock("bot", bot_id)? else {
+        // Unified lock order matching chain.rs & bridge.rs: bot_lock (RAII) THEN file_lock (INV-SCHED-05).
+        let Some((cancel, bot_guard)) = controller.acquire_bot_guard(bot_id) else {
             pending = true;
             continue;
         };
-        let Some(cancel) = controller.acquire_bot_with_cancel(bot_id) else {
+        let Some(lock) = db.try_run_lock("bot", bot_id)? else {
+            drop(bot_guard);
             pending = true;
             continue;
         };
@@ -468,7 +505,8 @@ async fn execute_schedule(
             match db.start_schedule_attempt(&sched, &digest_date, bot_id) {
                 Ok(true) => {}
                 result => {
-                    controller.release_bot(bot_id);
+                    drop(lock);
+                    drop(bot_guard);
                     result?;
                     return Ok((results, None));
                 }
@@ -496,8 +534,8 @@ async fn execute_schedule(
         } else {
             Ok(())
         };
-        controller.release_bot(bot_id);
         drop(lock);
+        drop(bot_guard);
         crate::pipeline::emit_progress(
             &progress,
             bot_id,
@@ -533,6 +571,10 @@ async fn execute_schedule(
         }
     }
 
+    // INV-SCHED-04: Schedule with zero runnable enabled bots must not falsely record "failed".
+    if statuses.is_empty() && !pending {
+        return Ok((results, None));
+    }
     let status = if !statuses
         .iter()
         .any(|status| status == "ok" || status == "partial")

@@ -35,14 +35,27 @@ pub fn is_restricted_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_restricted_v4(v4),
         IpAddr::V6(v6) => {
-            if let Some(mapped) = v6.to_ipv4_mapped() {
+            if let Some(mapped) = v6.to_ipv4_mapped().or_else(|| v6.to_ipv4()) {
                 return is_restricted_v4(mapped);
+            }
+            let seg = v6.segments();
+            // NAT64 64:ff9b::/96 -> embedded IPv4 in low 32 bits
+            if seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2..6] == [0, 0, 0, 0] {
+                let embedded = Ipv4Addr::new(
+                    (seg[6] >> 8) as u8,
+                    (seg[6] & 0xff) as u8,
+                    (seg[7] >> 8) as u8,
+                    (seg[7] & 0xff) as u8,
+                );
+                return is_restricted_v4(embedded);
             }
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
                 || is_unique_local_v6(v6)
                 || is_unicast_link_local_v6(v6)
+                || seg[0] == 0x2002 // 6to4
+                || (seg[0] == 0x2001 && (seg[1] == 0x0000 || seg[1] == 0x0db8)) // Teredo & Docs
         }
     }
 }
@@ -56,6 +69,7 @@ fn is_restricted_v4(v4: Ipv4Addr) -> bool {
         || v4.is_unspecified()
         || v4.is_broadcast()
         || o[0] == 0
+        || o[0] >= 240 // Class E / reserved 240.0.0.0/4
         || (o[0] == 100 && (64..=127).contains(&o[1])) // CGNAT 100.64.0.0/10
         || (o[0] == 192 && o[1] == 0 && (o[2] == 0 || o[2] == 2))
         || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
@@ -101,6 +115,18 @@ struct PublicDns;
 impl Resolve for PublicDns {
     fn resolve(&self, name: Name) -> Resolving {
         Box::pin(async move {
+            static DNS_CACHE: OnceLock<Mutex<HashMap<String, (std::time::Instant, Vec<std::net::SocketAddr>)>>> =
+                OnceLock::new();
+            const TTL: Duration = Duration::from_secs(30);
+            let host = name.as_str().to_ascii_lowercase();
+            let now = std::time::Instant::now();
+            if let Ok(cache) = DNS_CACHE.get_or_init(Default::default).lock() {
+                if let Some((ts, addrs)) = cache.get(&host) {
+                    if now.duration_since(*ts) < TTL {
+                        return Ok(Box::new(addrs.clone().into_iter()) as reqwest::dns::Addrs);
+                    }
+                }
+            }
             let addrs = lookup_host((name.as_str(), 0)).await?.collect::<Vec<_>>();
             if let Some(addr) = addrs.iter().find(|addr| is_restricted_ip(addr.ip())) {
                 return Err(HttpGuardError::SsrfBlocked {
@@ -108,6 +134,12 @@ impl Resolve for PublicDns {
                     ip: addr.ip(),
                 }
                 .into());
+            }
+            if let Ok(mut cache) = DNS_CACHE.get_or_init(Default::default).lock() {
+                if cache.len() > 128 {
+                    cache.retain(|_, (ts, _)| now.duration_since(*ts) < TTL);
+                }
+                cache.insert(host, (now, addrs.clone()));
             }
             Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
         })
@@ -340,7 +372,9 @@ impl HttpClient {
             .headers(headers)
             .json(payload)
             .timeout(Duration::from_secs(
-                timeout_override_secs.unwrap_or(self.timeout.as_secs()),
+                timeout_override_secs
+                    .unwrap_or(self.timeout.as_secs())
+                    .max(1),
             ))
             .send()
             .await
@@ -584,10 +618,17 @@ fn parse_semver(raw: &str) -> Option<ParsedVersion> {
     })
 }
 
+/// Strict weak ordering over version strings (INV-HTTP-01):
+/// valid SemVer always ranks above non-SemVer strings, ensuring transitivity.
 pub fn compare_semver(a: &str, b: &str) -> std::cmp::Ordering {
     use std::cmp::Ordering;
-    let (Some(pa), Some(pb)) = (parse_semver(a), parse_semver(b)) else {
-        return a.trim_start_matches(['v', 'V']).cmp(b.trim_start_matches(['v', 'V']));
+    let (pa, pb) = match (parse_semver(a), parse_semver(b)) {
+        (Some(pa), Some(pb)) => (pa, pb),
+        (Some(_), None) => return Ordering::Greater,
+        (None, Some(_)) => return Ordering::Less,
+        (None, None) => {
+            return a.trim_start_matches(['v', 'V']).cmp(b.trim_start_matches(['v', 'V']));
+        }
     };
     match pa.core.cmp(&pb.core) {
         Ordering::Equal => {}

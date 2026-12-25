@@ -425,19 +425,17 @@ where
     let expected_sha = expected_sha
         .ok_or_else(|| anyhow!("该 Release 缺少 SHA-256 校验信息，已拒绝自动安装"))?;
 
+    // INV-UPD-01: Sanitize untrusted release asset name & isolate per-attempt staging dir.
+    crate::config::validate_safe_path_segment("更新资产文件名", &asset.name)?;
+    static STAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = STAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let safe_ver: String = version
         .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
-                c
-            } else {
-                '_'
-            }
-        })
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' })
         .collect();
     let staging_root = data_dir
         .join("updates")
-        .join(format!("stage-{safe_ver}-{}", std::process::id()));
+        .join(format!("stage-{safe_ver}-{}-{seq}", std::process::id()));
     let _ = std::fs::remove_dir_all(&staging_root);
     std::fs::create_dir_all(&staging_root)?;
     #[cfg(unix)]
@@ -467,6 +465,10 @@ where
             let _ = std::fs::remove_dir_all(&staging_root);
         })?;
 
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        let _ = std::fs::remove_dir_all(&staging_root);
+        return Err(anyhow!("已取消更新"));
+    }
     on_stage(UpdateStage::Verifying);
     if actual_sha != expected_sha {
         let _ = std::fs::remove_dir_all(&staging_root);
@@ -488,6 +490,10 @@ where
         return Err(anyhow!("解压更新包失败：{msg}"));
     }
     let _ = std::fs::remove_file(&zip_path);
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        let _ = std::fs::remove_dir_all(&staging_root);
+        return Err(anyhow!("已取消更新"));
+    }
 
     let extracted_app = find_single_app_bundle(&extract_dir).inspect_err(|_| {
         let _ = std::fs::remove_dir_all(&staging_root);
@@ -501,7 +507,8 @@ where
     // Prefer moving staged .app next to current_app so final `mv` is an instant same-FS rename.
     let mut final_staged_app = extracted_app.clone();
     if let Some(parent) = current_app.parent() {
-        let same_vol_target = parent.join(format!(".Faro-update-staged-{}.app", std::process::id()));
+        let same_vol_target =
+            parent.join(format!(".Faro-update-staged-{}-{seq}.app", std::process::id()));
         let _ = std::fs::remove_dir_all(&same_vol_target);
         if std::fs::rename(&extracted_app, &same_vol_target).is_ok() {
             final_staged_app = same_vol_target;

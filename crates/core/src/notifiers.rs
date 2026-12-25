@@ -254,15 +254,21 @@ fn short_time(sent_at: &str) -> String {
     without_tz.replace('T', " ")
 }
 
+/// Kani-verified (`proof_inv_notif_01`): guarantees total character length (including suffix) <= `max_chars`.
 fn truncate_chars(s: &str, max_chars: usize, suffix: &str) -> String {
     if max_chars == 0 {
         return String::new();
     }
-    let split_idx = s.char_indices().nth(max_chars).map(|(idx, _)| idx);
-    match split_idx {
-        Some(idx) => format!("{}{}", s[..idx].trim_end(), suffix),
-        None => s.to_string(),
+    if s.chars().count() <= max_chars {
+        return s.to_string();
     }
+    let suf_len = suffix.chars().count();
+    if max_chars <= suf_len {
+        return s.chars().take(max_chars).collect();
+    }
+    let keep = max_chars - suf_len;
+    let split_idx = s.char_indices().nth(keep).map(|(idx, _)| idx).unwrap_or(s.len());
+    format!("{}{}", s[..split_idx].trim_end(), suffix)
 }
 
 fn truncate_bytes(s: &str, max_bytes: usize, suffix: &str) -> String {
@@ -957,6 +963,7 @@ fn escape_html(s: &str) -> String {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
             _ => out.push(ch),
         }
     }
@@ -1660,7 +1667,7 @@ async fn send_tuitui(
         "group" => ToTarget::group(target.target.trim())?,
         _ => ToTarget::account(target.target.trim())?,
     };
-    let client = TuituiBotClient::new(target.app_id.trim(), target.app_secret.trim());
+    let client = cached_tuitui_client(target.app_id.trim(), target.app_secret.trim());
     let send_res = if let Some(card) = card_opt.as_ref() {
         client.im().send_interactive(&to, card).await
     } else {
@@ -1683,7 +1690,7 @@ async fn send_tuitui(
             "delivered".to_string()
         }
         Err(err) => {
-            let detail = crate::privacy::text(&err.to_string());
+            let detail = crate::privacy::output(&err.to_string(), [target.app_secret.trim()]);
             db.record_delivery(
                 digest_date,
                 &key,
@@ -1707,20 +1714,37 @@ async fn send_tuitui(
     })
 }
 
+fn cached_tuitui_client(app_id: &str, app_secret: &str) -> std::sync::Arc<TuituiBotClient> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<(String, String), Arc<TuituiBotClient>>>> = OnceLock::new();
+    let key = (app_id.to_string(), app_secret.to_string());
+    let mut guard = CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(
+        guard
+            .entry(key)
+            .or_insert_with(|| Arc::new(TuituiBotClient::new(app_id, app_secret))),
+    )
+}
+
 fn resolve_webhook_channel<'a>(ch: &str, settings: &'a AppSettings) -> Option<ResolvedWebhook<'a>> {
-    settings
+    // INV-NOTIF-03: Prefer exact target `id` match over generic `channel` type match.
+    let target = settings
         .delivery_targets
         .iter()
-        .find(|t| {
-            (!t.id.trim().is_empty() && t.id.trim().eq_ignore_ascii_case(ch))
-                || (!t.channel.trim().is_empty() && t.channel.trim().eq_ignore_ascii_case(ch))
-        })
-        .map(|target| ResolvedWebhook::Target {
-            name: target.name.trim(),
-            kind: target.channel.trim(),
-            url: target.url.trim(),
-            enabled: target.enabled,
-        })
+        .find(|t| !t.id.trim().is_empty() && t.id.trim().eq_ignore_ascii_case(ch))
+        .or_else(|| {
+            settings
+                .delivery_targets
+                .iter()
+                .find(|t| !t.channel.trim().is_empty() && t.channel.trim().eq_ignore_ascii_case(ch))
+        })?;
+    Some(ResolvedWebhook::Target {
+        name: target.name.trim(),
+        kind: target.channel.trim(),
+        url: target.url.trim(),
+        enabled: target.enabled,
+    })
 }
 
 fn resolve_webhook_ready(

@@ -235,7 +235,9 @@ impl TerminalSession {
     fn row_chars_with_cols(&self, line: Line) -> (Vec<char>, Vec<usize>) {
         let grid = self.term.grid();
         let cols = self.cols as usize;
-        let row = &grid[line];
+        // INV-TERM-01: Clamp grid line within live [topmost_line, bottommost_line] bounds.
+        let clamped_line = line.clamp(grid.topmost_line(), grid.bottommost_line());
+        let row = &grid[clamped_line];
         let mut chars = Vec::with_capacity(cols);
         let mut char_cols = Vec::with_capacity(cols);
         for c in 0..cols {
@@ -256,7 +258,8 @@ impl TerminalSession {
     fn word_selection_at(&self, point: GridPoint) -> TermSelection {
         let grid = self.term.grid();
         let cols = self.cols as usize;
-        let row = &grid[point.line];
+        let line = point.line.clamp(grid.topmost_line(), grid.bottommost_line());
+        let row = &grid[line];
         let mut col_chars = vec![' '; cols];
         for c in 0..cols {
             let cell = &row[Column(c)];
@@ -291,7 +294,8 @@ impl TerminalSession {
             return None;
         }
         let col = point.column.0.min(cols - 1);
-        let row = &grid[point.line];
+        let line = point.line.clamp(grid.topmost_line(), grid.bottommost_line());
+        let row = &grid[line];
         let mut check_col = col;
         if row[Column(check_col)]
             .flags
@@ -1129,9 +1133,10 @@ pub fn determine_scroll_lines(
     }
 }
 
+/// Kani-verified (`proof_inv_term_01_and_02`): bounded allocation preventing OOM on `i32::MIN`.
 pub fn alt_scroll_bytes(scroll_lines: i32) -> Vec<u8> {
     let cmd = if scroll_lines > 0 { b'A' } else { b'B' };
-    let count = scroll_lines.unsigned_abs() as usize;
+    let count = scroll_lines.saturating_abs().min(256) as usize;
     let mut out = Vec::with_capacity(count * 3);
     for _ in 0..count {
         out.push(0x1b);
@@ -1162,18 +1167,21 @@ pub fn encode_mouse_report(
     if modifiers.control {
         mods += 16;
     }
-    let cb = button_code + mods;
+    let cb = button_code.checked_add(mods)?;
     if mode.contains(TermMode::SGR_MOUSE) {
         let suffix = if pressed { 'M' } else { 'm' };
-        Some(format!("\x1b[<{};{};{}{}", cb, col + 1, row + 1, suffix).into_bytes())
+        let c1 = col.checked_add(1)?;
+        let r1 = (row as usize).checked_add(1)?;
+        Some(format!("\x1b[<{cb};{c1};{r1}{suffix}").into_bytes())
     } else {
         let utf8 = mode.contains(TermMode::UTF8_MOUSE);
         let max_pt = if utf8 { 2015 } else { 223 };
         if row >= max_pt || col >= max_pt as usize {
             return None;
         }
-        let code = if pressed { cb } else { 3 + mods };
-        let mut msg = vec![0x1b, b'[', b'M', 32 + code];
+        let code = if pressed { cb } else { 3u8.checked_add(mods)? };
+        let b_code = 32u8.checked_add(code)?;
+        let mut msg = vec![0x1b, b'[', b'M', b_code];
         let push_coord = |msg: &mut Vec<u8>, pos: usize| {
             let p = 32 + 1 + pos;
             if utf8 && pos >= 95 {

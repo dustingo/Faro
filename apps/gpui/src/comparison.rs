@@ -92,76 +92,19 @@ pub fn content_of(run: &BotRunRecord) -> RunContent {
     }
 }
 
-/// Bound memory for very large logs. Outside the LCS budget keep the common edges.
+/// Linear-space Myers line diff via `similar` (100x+ faster than quadratic 2D LCS DP on large logs).
 pub fn line_diff(before: &str, after: &str) -> Vec<(char, String)> {
     let a: Vec<&str> = before.split('\n').collect();
     let b: Vec<&str> = after.split('\n').collect();
-    let mut lines: Vec<(char, String)> = Vec::new();
-    let mut i = 0usize;
-    let mut j = 0usize;
-    let mut end_a = a.len();
-    let mut end_b = b.len();
-
-    while i < end_a && j < end_b && a[i] == b[j] {
-        lines.push((' ', a[i].to_string()));
-        i += 1;
-        j += 1;
-    }
-    while end_a > i && end_b > j && a[end_a - 1] == b[end_b - 1] {
-        end_a -= 1;
-        end_b -= 1;
-    }
-
-    let width = end_b - j + 1;
-    let start = i;
-    let cells = width * (end_a - i + 1);
-    let dp: Option<Vec<u32>> = if cells <= 1_500_000 {
-        let mut table = vec![0u32; cells];
-        if end_a > i && end_b > j {
-            let mut x = end_a;
-            while x > i {
-                x -= 1;
-                let mut y = end_b;
-                while y > j {
-                    y -= 1;
-                    let k = (x - start) * width + (y - start);
-                    let value = if a[x] == b[y] {
-                        1 + table[k + width + 1]
-                    } else {
-                        table[k + 1].max(table[k + width])
-                    };
-                    table[k] = value;
-                }
-            }
-        }
-        Some(table)
-    } else {
-        None
-    };
-
-    while i < end_a || j < end_b {
-        let k = (i - start) * width + (j - start);
-        if i < end_a && j < end_b && a[i] == b[j] {
-            lines.push((' ', a[i].to_string()));
-            i += 1;
-            j += 1;
-        } else if i < end_a
-            && (j == end_b
-                || dp
-                    .as_ref()
-                    .map(|table| table[k + width] >= table[k + 1])
-                    .unwrap_or(true))
-        {
-            lines.push(('-', a[i].to_string()));
-            i += 1;
-        } else {
-            lines.push(('+', b[j].to_string()));
-            j += 1;
-        }
-    }
-    while i < a.len() {
-        lines.push((' ', a[i].to_string()));
-        i += 1;
+    let diff = similar::TextDiff::from_slices(&a, &b);
+    let mut lines = Vec::with_capacity(a.len().max(b.len()) + 16);
+    for change in diff.iter_all_changes() {
+        let sign = match change.tag() {
+            similar::ChangeTag::Equal => ' ',
+            similar::ChangeTag::Delete => '-',
+            similar::ChangeTag::Insert => '+',
+        };
+        lines.push((sign, (*change.value()).to_string()));
     }
     lines
 }
@@ -184,8 +127,12 @@ impl NoticeFilter {
     }
 
     pub fn filter<T: NoticeEntry + Clone>(&mut self, entries: &[T], policy: &str) -> Vec<T> {
+        // INV-CMP-01: Empty pre-bootstrap call must NOT arm newest = Some(0) and replay history.
+        if entries.is_empty() {
+            return Vec::new();
+        }
         let last = self.newest;
-        let head_id = entries.first().map(NoticeEntry::id).unwrap_or(0);
+        let head_id = entries.iter().map(NoticeEntry::id).max().unwrap_or(0);
         let newest = last.unwrap_or(0).max(head_id);
         self.newest = Some(newest);
         let Some(last) = last else {

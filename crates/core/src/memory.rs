@@ -204,12 +204,31 @@ pub fn parse_agent_memory_output(raw: &str) -> ParsedAgentMemory {
             }
             continue;
         }
-        if lower.contains("<!-- faro:memory -->") || lower.contains("<!--faro:memory-->") {
-            in_memory_block = true;
+        let open_pos = lower
+            .find("<!-- faro:memory -->")
+            .map(|p| (p, "<!-- faro:memory -->".len()))
+            .or_else(|| lower.find("<!--faro:memory-->").map(|p| (p, "<!--faro:memory-->".len())));
+        let close_pos = lower
+            .find("<!-- /faro:memory -->")
+            .or_else(|| lower.find("<!--/faro:memory-->"));
+        if let Some((op, olen)) = open_pos {
             found_memory_block = true;
+            if let Some(cp) = close_pos.filter(|&cp| cp >= op + olen) {
+                // Single-line `<!-- faro:memory -->...<!-- /faro:memory -->` (fixes INV-MEM-01)
+                let inner = trimmed[op + olen..cp].trim();
+                if !inner.is_empty() {
+                    if !memory_buf.is_empty() {
+                        memory_buf.push('\n');
+                    }
+                    memory_buf.push_str(inner);
+                }
+                in_memory_block = false;
+            } else {
+                in_memory_block = true;
+            }
             continue;
         }
-        if lower.contains("<!-- /faro:memory -->") || lower.contains("<!--/faro:memory-->") {
+        if close_pos.is_some() {
             in_memory_block = false;
             continue;
         }
@@ -241,15 +260,18 @@ pub fn parse_agent_memory_output(raw: &str) -> ParsedAgentMemory {
 }
 
 fn extract_delta_marker(lower_trimmed_line: &str) -> Option<&'static str> {
-    if !lower_trimmed_line.contains("faro:delta") {
+    if !lower_trimmed_line.starts_with("<!--") || !lower_trimmed_line.ends_with("-->") {
         return None;
     }
-    if lower_trimmed_line.contains("unchanged") {
-        Some("unchanged")
-    } else if lower_trimmed_line.contains("changed") {
-        Some("changed")
-    } else {
-        None
+    let inner = lower_trimmed_line
+        .trim_start_matches("<!--")
+        .trim_end_matches("-->")
+        .trim();
+    let val = inner.strip_prefix("faro:delta=")?.trim();
+    match val {
+        "unchanged" => Some("unchanged"),
+        "changed" => Some("changed"),
+        _ => None,
     }
 }
 

@@ -68,9 +68,43 @@ fn now_hms() -> String {
     local_now().format("%H:%M:%S").to_string()
 }
 
-/// Validate a Bot's `chain_trigger` configuration against an in-memory map of
-/// `bot_id -> chain_trigger`: no self-link, upstream exists, no cycle, and
-/// depth <= MAX_CHAIN_DEPTH.
+impl ChainEvent {
+    #[allow(clippy::too_many_arguments)]
+    fn handoff(
+        kind: &str,
+        root_run_id: i64,
+        parent: &BotRecord,
+        child: &BotRecord,
+        from_run_id: i64,
+        to_run_id: Option<i64>,
+        reason: String,
+        status: Option<String>,
+        delta: Option<String>,
+        item_count: usize,
+        depth: u8,
+    ) -> Self {
+        Self {
+            kind: kind.to_string(),
+            root_run_id,
+            from_bot_id: parent.id.clone(),
+            from_bot_name: parent.name.clone(),
+            to_bot_id: child.id.clone(),
+            to_bot_name: child.name.clone(),
+            from_run_id,
+            to_run_id,
+            reason,
+            status,
+            delta,
+            item_count,
+            depth,
+            ts: now_hms(),
+        }
+    }
+}
+
+/// Validate a Bot's `chain_trigger` against `bot_id -> chain_trigger`:
+/// no self-link, upstream exists, no cycle, and TOTAL connected depth
+/// (upstream ancestors + downstream subtree rooted at `bot_id`) <= `MAX_CHAIN_DEPTH` (INV-CHAIN-01).
 pub fn validate_chain_trigger_in_map(
     bot_triggers: &std::collections::HashMap<String, Option<ChainTrigger>>,
     bot_id: &str,
@@ -86,7 +120,6 @@ pub fn validate_chain_trigger_in_map(
     if upstream_id == bot_id {
         anyhow::bail!("Bot 不能把自身配置为上游触发源");
     }
-
     if !bot_triggers.contains_key(upstream_id) {
         anyhow::bail!("指定的上游 Bot '{upstream_id}' 不存在");
     }
@@ -94,13 +127,14 @@ pub fn validate_chain_trigger_in_map(
     let mut visited = HashSet::new();
     visited.insert(bot_id.to_string());
     let mut cursor = Some(upstream_id.to_string());
-    let mut depth: u8 = 1;
+    let mut up_depth: u8 = 0;
 
     while let Some(cur_id) = cursor {
         if !visited.insert(cur_id.clone()) {
             anyhow::bail!("检测到链路成环：无法将 '{upstream_id}' 设为上游触发源");
         }
-        if depth > MAX_CHAIN_DEPTH {
+        up_depth = up_depth.saturating_add(1);
+        if up_depth > MAX_CHAIN_DEPTH {
             anyhow::bail!("协作链路深度不能超过 {MAX_CHAIN_DEPTH} 层");
         }
         cursor = bot_triggers
@@ -108,7 +142,42 @@ pub fn validate_chain_trigger_in_map(
             .and_then(|t| t.as_ref())
             .filter(|t| t.enabled && !t.upstream_bot_id.trim().is_empty())
             .map(|t| t.upstream_bot_id.trim().to_string());
-        depth = depth.saturating_add(1);
+    }
+
+    // Compute maximum downstream subtree depth rooted at `bot_id` (verified by Kani proof_inv_chain_01).
+    let mut max_down: u8 = 0;
+    let max_hops = bot_triggers.len().max(1);
+    for id in bot_triggers.keys() {
+        if id == bot_id {
+            continue;
+        }
+        let mut p = bot_triggers
+            .get(id)
+            .and_then(|t| t.as_ref())
+            .filter(|t| t.enabled && !t.upstream_bot_id.trim().is_empty())
+            .map(|t| t.upstream_bot_id.trim());
+        let mut dist: u8 = 0;
+        for _ in 0..max_hops {
+            let Some(u) = p else { break };
+            dist = dist.saturating_add(1);
+            if u == bot_id {
+                max_down = max_down.max(dist);
+                break;
+            }
+            p = bot_triggers
+                .get(u)
+                .and_then(|t| t.as_ref())
+                .filter(|t| t.enabled && !t.upstream_bot_id.trim().is_empty())
+                .map(|t| t.upstream_bot_id.trim());
+        }
+    }
+
+    if up_depth.saturating_add(max_down) > MAX_CHAIN_DEPTH {
+        anyhow::bail!(
+            "协作链路总深度（上游 {} 层 + 下游 {} 层）不能超过 {MAX_CHAIN_DEPTH} 层",
+            up_depth,
+            max_down
+        );
     }
 
     Ok(())
@@ -241,57 +310,28 @@ pub fn build_chain_context(
         }
     }
 
-    let first_payload = upstream_run
-        .output
-        .payload
-        .get("observations")
-        .and_then(|v| v.as_array())
-        .and_then(|arr| arr.first())
-        .and_then(|obs| obs.get("payload"));
-
     let mut upstream_metrics = std::collections::BTreeMap::new();
-    if let Some(obs_list) = upstream_run
-        .output
-        .payload
-        .get("observations")
-        .and_then(|v| v.as_array())
-    {
+    let (mut texts, mut stdouts, mut stderrs) = (Vec::new(), Vec::new(), Vec::new());
+    if let Some(obs_list) = upstream_run.output.payload.get("observations").and_then(|v| v.as_array()) {
         for obs in obs_list {
-            if let Some(p) = obs.get("payload") {
-                if let Some(keys) = p.get("custom_metrics").and_then(|v| v.as_array()) {
-                    for key in keys.iter().filter_map(|k| k.as_str()) {
-                        if let Some(val) = p.get(key).and_then(|v| v.as_f64()) {
-                            if val.is_finite() {
-                                upstream_metrics.insert(key.to_string(), val);
-                            }
-                        }
+            let Some(p) = obs.get("payload") else { continue };
+            if let Some(keys) = p.get("custom_metrics").and_then(|v| v.as_array()) {
+                for key in keys.iter().filter_map(|k| k.as_str()) {
+                    if let Some(val) = p.get(key).and_then(|v| v.as_f64()).filter(|v| v.is_finite()) {
+                        upstream_metrics.insert(key.to_string(), val);
                     }
+                }
+            }
+            for (field, dst) in [("text", &mut texts), ("stdout", &mut stdouts), ("stderr", &mut stderrs)] {
+                if let Some(s) = p.get(field).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+                    dst.push(s);
                 }
             }
         }
     }
-
-    let upstream_text = first_payload
-        .and_then(|p| p.get("text"))
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| truncate_chars(&crate::privacy::text(s), 8000))
-        .unwrap_or_default();
-    let upstream_stdout = first_payload
-        .and_then(|p| p.get("stdout"))
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| truncate_chars(&crate::privacy::text(s), 8000))
-        .unwrap_or_default();
-    let upstream_stderr = first_payload
-        .and_then(|p| p.get("stderr"))
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| truncate_chars(&crate::privacy::text(s), 4000))
-        .unwrap_or_default();
+    let upstream_text = if texts.is_empty() { String::new() } else { truncate_chars(&crate::privacy::text(&texts.join("\n\n")), 8000) };
+    let upstream_stdout = if stdouts.is_empty() { String::new() } else { truncate_chars(&crate::privacy::text(&stdouts.join("\n")), 8000) };
+    let upstream_stderr = if stderrs.is_empty() { String::new() } else { truncate_chars(&crate::privacy::text(&stderrs.join("\n")), 4000) };
 
     // If no structured findings were attached (e.g. agent_task or cli_task),
     // extract concise agent text, script stdout/stderr, or output markdown.
@@ -392,99 +432,18 @@ pub async fn trigger_downstream_chains(
             let (should_run, reason) = should_trigger_downstream(when, &parent_run);
 
             if !should_run {
-                emit_chain(
-                    &on_chain,
-                    ChainEvent {
-                        kind: "handoff_skipped".to_string(),
-                        root_run_id,
-                        from_bot_id: parent_bot.id.clone(),
-                        from_bot_name: parent_bot.name.clone(),
-                        to_bot_id: child.id.clone(),
-                        to_bot_name: child.name.clone(),
-                        from_run_id: parent_run.id,
-                        to_run_id: None,
-                        reason,
-                        status: None,
-                        delta: None,
-                        item_count: 0,
-                        depth: next_depth,
-                        ts: now_hms(),
-                    },
-                );
+                emit_chain(&on_chain, ChainEvent::handoff("handoff_skipped", root_run_id, &parent_bot, &child, parent_run.id, None, reason, None, None, 0, next_depth));
                 continue;
             }
-
             let Some(cancel) = controller.acquire_bot_with_cancel(&child.id) else {
-                emit_chain(
-                    &on_chain,
-                    ChainEvent {
-                        kind: "handoff_skipped".to_string(),
-                        root_run_id,
-                        from_bot_id: parent_bot.id.clone(),
-                        from_bot_name: parent_bot.name.clone(),
-                        to_bot_id: child.id.clone(),
-                        to_bot_name: child.name.clone(),
-                        from_run_id: parent_run.id,
-                        to_run_id: None,
-                        reason: "下游 Bot 正在执行中，本次协同跳过".to_string(),
-                        status: None,
-                        delta: None,
-                        item_count: 0,
-                        depth: next_depth,
-                        ts: now_hms(),
-                    },
-                );
+                emit_chain(&on_chain, ChainEvent::handoff("handoff_skipped", root_run_id, &parent_bot, &child, parent_run.id, None, "下游 Bot 正在执行中，本次协同跳过".into(), None, None, 0, next_depth));
                 continue;
             };
 
-            let ctx =
-                build_chain_context(&parent_bot, &parent_run, root_run_id, next_depth, &reason);
-            emit_chain(
-                &on_chain,
-                ChainEvent {
-                    kind: "handoff_start".to_string(),
-                    root_run_id,
-                    from_bot_id: parent_bot.id.clone(),
-                    from_bot_name: parent_bot.name.clone(),
-                    to_bot_id: child.id.clone(),
-                    to_bot_name: child.name.clone(),
-                    from_run_id: parent_run.id,
-                    to_run_id: None,
-                    reason: reason.clone(),
-                    status: None,
-                    delta: None,
-                    item_count: ctx.item_count,
-                    depth: next_depth,
-                    ts: now_hms(),
-                },
-            );
-
-            emit_chain(
-                &on_chain,
-                ChainEvent {
-                    kind: "bot_started".to_string(),
-                    root_run_id,
-                    from_bot_id: parent_bot.id.clone(),
-                    from_bot_name: parent_bot.name.clone(),
-                    to_bot_id: child.id.clone(),
-                    to_bot_name: child.name.clone(),
-                    from_run_id: parent_run.id,
-                    to_run_id: None,
-                    reason: reason.clone(),
-                    status: None,
-                    delta: None,
-                    item_count: ctx.item_count,
-                    depth: next_depth,
-                    ts: now_hms(),
-                },
-            );
-            emit_progress(
-                &progress,
-                &child.id,
-                "prepare",
-                format!("由「{}」协同触发：{}", parent_bot.name, reason),
-                None,
-            );
+            let ctx = build_chain_context(&parent_bot, &parent_run, root_run_id, next_depth, &reason);
+            emit_chain(&on_chain, ChainEvent::handoff("handoff_start", root_run_id, &parent_bot, &child, parent_run.id, None, reason.clone(), None, None, ctx.item_count, next_depth));
+            emit_chain(&on_chain, ChainEvent::handoff("bot_started", root_run_id, &parent_bot, &child, parent_run.id, None, reason.clone(), None, None, ctx.item_count, next_depth));
+            emit_progress(&progress, &child.id, "prepare", format!("由「{}」协同触发：{}", parent_bot.name, reason), None);
 
             let opts = BotRunOptions {
                 dry_run: false,
@@ -505,66 +464,21 @@ pub async fn trigger_downstream_chains(
             match res {
                 Ok(mut child_run) => {
                     if child_run.id > 0 {
-                        let _ = db.update_bot_run_chain_meta(
-                            child_run.id,
-                            Some(parent_run.id),
-                            Some(&parent_bot.id),
-                            Some(root_run_id),
-                            next_depth,
-                        );
+                        let _ = db.update_bot_run_chain_meta(child_run.id, Some(parent_run.id), Some(&parent_bot.id), Some(root_run_id), next_depth);
                         child_run.parent_run_id = Some(parent_run.id);
                         child_run.parent_bot_id = Some(parent_bot.id.clone());
                         child_run.root_run_id = Some(root_run_id);
                         child_run.chain_depth = next_depth;
                     }
-                    let child_delta = child_run
-                        .output
-                        .payload
-                        .get("delta")
-                        .and_then(|v| v.as_str())
-                        .map(str::to_string);
-                    emit_chain(
-                        &on_chain,
-                        ChainEvent {
-                            kind: "bot_finished".to_string(),
-                            root_run_id,
-                            from_bot_id: parent_bot.id.clone(),
-                            from_bot_name: parent_bot.name.clone(),
-                            to_bot_id: child.id.clone(),
-                            to_bot_name: child.name.clone(),
-                            from_run_id: parent_run.id,
-                            to_run_id: Some(child_run.id),
-                            reason: child_run.output.summary.clone(),
-                            status: Some(child_run.status.clone()),
-                            delta: child_delta,
-                            item_count: child_run.focus_count,
-                            depth: next_depth,
-                            ts: now_hms(),
-                        },
-                    );
+                    let child_delta = child_run.output.payload.get("delta").and_then(|v| v.as_str()).map(str::to_string);
+                    emit_progress(&progress, &child.id, "finished", child_run.output.summary.clone(), None);
+                    emit_chain(&on_chain, ChainEvent::handoff("bot_finished", root_run_id, &parent_bot, &child, parent_run.id, Some(child_run.id), child_run.output.summary.clone(), Some(child_run.status.clone()), child_delta, child_run.focus_count, next_depth));
                     produced.push(child_run.clone());
                     queue.push_back((child, child_run, next_depth));
                 }
                 Err(err) => {
-                    emit_chain(
-                        &on_chain,
-                        ChainEvent {
-                            kind: "bot_finished".to_string(),
-                            root_run_id,
-                            from_bot_id: parent_bot.id.clone(),
-                            from_bot_name: parent_bot.name.clone(),
-                            to_bot_id: child.id.clone(),
-                            to_bot_name: child.name.clone(),
-                            from_run_id: parent_run.id,
-                            to_run_id: None,
-                            reason: err.to_string(),
-                            status: Some("failed".to_string()),
-                            delta: None,
-                            item_count: 0,
-                            depth: next_depth,
-                            ts: now_hms(),
-                        },
-                    );
+                    emit_progress(&progress, &child.id, "finished", err.to_string(), None);
+                    emit_chain(&on_chain, ChainEvent::handoff("bot_finished", root_run_id, &parent_bot, &child, parent_run.id, None, err.to_string(), Some("failed".into()), None, 0, next_depth));
                 }
             }
         }

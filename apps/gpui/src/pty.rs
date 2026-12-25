@@ -23,6 +23,7 @@ pub struct PtySpawnPayload {
 
 pub struct PtySession {
     parsed: SyncSender<()>,
+    parsed_chunks: usize,
     master: Box<dyn MasterPty + Send>,
     write_tx: mpsc::Sender<Vec<u8>>,
     child: Box<dyn Child + Send + Sync>,
@@ -38,13 +39,16 @@ pub struct PtyManager {
 
 fn pump_output(mut reader: impl Read, parsed: Receiver<()>, mut send: impl FnMut(Vec<u8>) -> bool) {
     let mut buf = [0u8; CHUNK];
-    let mut in_flight = 0;
+    let mut in_flight = 0usize;
     loop {
-        if in_flight == 2 * BATCH {
+        while parsed.try_recv().is_ok() {
+            in_flight = in_flight.saturating_sub(BATCH);
+        }
+        if in_flight >= 2 * BATCH {
             if parsed.recv().is_err() {
                 return;
             }
-            in_flight -= BATCH;
+            in_flight = in_flight.saturating_sub(BATCH);
         }
         match reader.read(&mut buf) {
             Ok(0) => break,
@@ -129,6 +133,7 @@ impl PtyManager {
                 session_id.clone(),
                 PtySession {
                     parsed,
+                    parsed_chunks: 0,
                     master: pair.master,
                     write_tx,
                     child,
@@ -183,9 +188,12 @@ impl PtyManager {
     }
 
     pub fn parsed(&self, id: &str) {
-        if let Ok(sessions) = self.sessions.lock() {
-            if let Some(session) = sessions.get(id) {
-                let _ = session.parsed.try_send(());
+        if let Ok(mut sessions) = self.sessions.lock() {
+            if let Some(session) = sessions.get_mut(id) {
+                session.parsed_chunks += 1;
+                if session.parsed_chunks.is_multiple_of(BATCH) {
+                    let _ = session.parsed.try_send(());
+                }
             }
         }
     }

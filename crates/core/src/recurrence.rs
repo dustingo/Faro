@@ -79,7 +79,11 @@ impl Rule {
             Self::Once(t) => tz.from_local_datetime(t).single().filter(|t| *t > after),
             Self::Interval(n) => {
                 let start = snap(anchor);
-                Some(start + Duration::minutes(((after - start).num_minutes().max(0) / n + 1) * n))
+                let elapsed = (after - start).num_minutes().max(0);
+                let steps = (elapsed / n).checked_add(1)?;
+                let delta_mins = steps.checked_mul(*n)?;
+                // Normalize output offset to `after`'s offset (fixes INV-SCHED-01 mixed-offset sort)
+                Some((start + Duration::minutes(delta_mins)).with_timezone(&tz))
             }
             Self::Calendar(f, either) => {
                 for offset in 0..=366 * 9 {

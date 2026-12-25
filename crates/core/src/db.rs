@@ -135,16 +135,6 @@ CREATE TABLE IF NOT EXISTS bot_runs (
 
 CREATE INDEX IF NOT EXISTS bot_runs_bot_idx ON bot_runs(bot_id, id DESC);
 
-CREATE VIRTUAL TABLE IF NOT EXISTS bot_runs_fts USING fts5(
-  excerpt,
-  error,
-  finished_at,
-  digest_search,
-  content='bot_runs',
-  content_rowid='id',
-  tokenize='trigram'
-);
-
 CREATE TABLE IF NOT EXISTS schedules (
   id            TEXT PRIMARY KEY,
   name          TEXT NOT NULL,
@@ -187,6 +177,12 @@ CREATE TABLE IF NOT EXISTS bot_run_daily_stats (
   PRIMARY KEY (bot_id, day)
 );
 CREATE INDEX IF NOT EXISTS bot_run_daily_stats_day_idx ON bot_run_daily_stats(day);
+
+CREATE TABLE IF NOT EXISTS bot_runs_cjk_idx (
+  token  TEXT NOT NULL,
+  run_id INTEGER NOT NULL REFERENCES bot_runs(id) ON DELETE CASCADE,
+  PRIMARY KEY (token, run_id)
+) WITHOUT ROWID;
 "#;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -196,8 +192,6 @@ struct DbFileIdentity {
     dev: u64,
     #[cfg(unix)]
     ino: u64,
-    #[cfg(not(unix))]
-    created_len: u64,
 }
 
 static CONNECTION_CACHE: OnceLock<Mutex<HashMap<DbFileIdentity, Arc<Mutex<Connection>>>>> =
@@ -205,10 +199,10 @@ static CONNECTION_CACHE: OnceLock<Mutex<HashMap<DbFileIdentity, Arc<Mutex<Connec
 
 fn db_file_identity(path: &Path) -> Option<DbFileIdentity> {
     let canonical = std::fs::canonicalize(path).ok()?;
-    let meta = std::fs::metadata(&canonical).ok()?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::metadata(&canonical).ok()?;
         Some(DbFileIdentity {
             path: canonical,
             dev: meta.dev(),
@@ -217,11 +211,38 @@ fn db_file_identity(path: &Path) -> Option<DbFileIdentity> {
     }
     #[cfg(not(unix))]
     {
-        Some(DbFileIdentity {
-            path: canonical,
-            created_len: meta.len(),
-        })
+        // INV-DB-05: Stable path identity on Windows (never key on mutable file length).
+        Some(DbFileIdentity { path: canonical })
     }
+}
+
+/// Extract deduplicated 1- and 2-char non-ASCII (CJK) tokens from short run text
+/// so 1-2 char CJK searches hit `bot_runs_cjk_idx` in O(log N) instead of scanning blobs.
+fn extract_cjk_short_tokens(excerpt: &str, error: Option<&str>) -> Vec<String> {
+    let mut set: HashSet<String> = HashSet::new();
+    for src in [Some(excerpt), error].into_iter().flatten() {
+        let chars: Vec<char> = src.chars().take(512).collect();
+        for i in 0..chars.len() {
+            let c1 = chars[i];
+            if !c1.is_ascii() && !c1.is_whitespace() {
+                set.insert(c1.to_lowercase().to_string());
+                if i + 1 < chars.len() {
+                    let c2 = chars[i + 1];
+                    if !c2.is_ascii() && !c2.is_whitespace() {
+                        let mut bi = String::with_capacity(8);
+                        for ch in c1.to_lowercase() {
+                            bi.push(ch);
+                        }
+                        for ch in c2.to_lowercase() {
+                            bi.push(ch);
+                        }
+                        set.insert(bi);
+                    }
+                }
+            }
+        }
+    }
+    set.into_iter().collect()
 }
 
 const FTS_TRIGGERS_SQL: &str = r#"
@@ -364,7 +385,7 @@ impl Database {
             .with_context(|| format!("failed to open sqlite db {}", db_path.display()))?;
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.execute_batch(
-            "PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON; PRAGMA cache_size=-4000;",
+            "PRAGMA foreign_keys=ON; PRAGMA secure_delete=OFF; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA mmap_size=268435456; PRAGMA cache_size=-16000;",
         )?;
         Ok(conn)
     }
@@ -518,6 +539,7 @@ impl Database {
         // `CREATE TABLE IF NOT EXISTS` will not add columns to an existing table.
         let mut added_slim = false;
         let mut added_search = false;
+        let mut added_pi_session = false;
         for (table, column, decl) in [
             ("bots", "spec_json", "TEXT"),
             ("bot_runs", "is_read", "INTEGER NOT NULL DEFAULT 0"),
@@ -530,6 +552,7 @@ impl Database {
             ("bot_runs", "chain_depth", "INTEGER NOT NULL DEFAULT 0"),
             ("bot_runs", "slim_json", "TEXT NOT NULL DEFAULT ''"),
             ("bot_runs", "digest_search", "TEXT NOT NULL DEFAULT ''"),
+            ("bot_runs", "pi_session_path", "TEXT"),
         ] {
             let has: i64 = tx.query_row(
                 "SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?",
@@ -547,8 +570,22 @@ impl Database {
                 if table == "bot_runs" && column == "digest_search" {
                     added_search = true;
                 }
+                if table == "bot_runs" && column == "pi_session_path" {
+                    added_pi_session = true;
+                }
             }
         }
+        // Covering & partial indexes created AFTER additive columns exist (fixes INV-DB-07).
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS bot_runs_index_cov ON bot_runs(id DESC, bot_id, status, trigger_type, finished_at, is_read, starred, focus_count, excerpt);
+             CREATE INDEX IF NOT EXISTS bot_runs_bot_pulse_cov ON bot_runs(bot_id, id DESC, status, finished_at, focus_count);
+             CREATE INDEX IF NOT EXISTS bot_runs_unread_idx ON bot_runs(bot_id, id DESC) WHERE is_read = 0;
+             CREATE INDEX IF NOT EXISTS bot_runs_pi_session_idx ON bot_runs(pi_session_path) WHERE pi_session_path IS NOT NULL;
+             CREATE INDEX IF NOT EXISTS bot_runs_starred_finished_idx ON bot_runs(starred, finished_at);
+             CREATE INDEX IF NOT EXISTS finding_deliveries_lookup_idx ON finding_deliveries(finding_id, channel, sent_at DESC);
+             CREATE INDEX IF NOT EXISTS deliveries_sent_idx ON deliveries(sent_at);
+             CREATE INDEX IF NOT EXISTS findings_last_seen_idx ON findings(last_seen_at);",
+        )?;
         if added_slim || added_search {
             let rows: Vec<(i64, String)> = {
                 let mut stmt = tx.prepare_cached("SELECT id, digest_json FROM bot_runs")?;
@@ -566,6 +603,26 @@ impl Database {
                 )?;
             }
         }
+        if added_pi_session {
+            let rows: Vec<(i64, String)> = {
+                let mut stmt = tx.prepare_cached(
+                    "SELECT id, digest_json FROM bot_runs WHERE instr(digest_json, 'pi-session-') > 0",
+                )?;
+                let mapped = stmt.query_map([], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+                })?;
+                mapped.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            for (id, digest_json) in rows {
+                let paths = crate::agent_cli::extract_pi_session_paths_from_digest_json(&digest_json);
+                if !paths.is_empty() {
+                    tx.execute(
+                        "UPDATE bot_runs SET pi_session_path = ?1 WHERE id = ?2",
+                        params![paths.join("\n"), id],
+                    )?;
+                }
+            }
+        }
         let mut rebuild_fts = added_search;
         let fts_sql: Option<String> = tx
             .query_row(
@@ -574,10 +631,11 @@ impl Database {
                 |r| r.get(0),
             )
             .optional()?;
-        let needs_external_content = fts_sql
-            .as_deref()
-            .is_some_and(|sql| !sql.to_ascii_lowercase().contains("content='bot_runs'"));
-        if needs_external_content {
+        let needs_fts_create = fts_sql.is_none()
+            || fts_sql
+                .as_deref()
+                .is_some_and(|sql| !sql.to_ascii_lowercase().contains("content='bot_runs'"));
+        if needs_fts_create {
             tx.execute_batch(
                 "DROP TRIGGER IF EXISTS bot_runs_ai;
                  DROP TRIGGER IF EXISTS bot_runs_ad;
@@ -597,6 +655,33 @@ impl Database {
         }
         if rebuild_fts {
             tx.execute("INSERT INTO bot_runs_fts(bot_runs_fts) VALUES('rebuild')", [])?;
+        }
+        // One-time backfill for CJK short-token inverted index on existing databases.
+        let cjk_ready: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM settings WHERE key = 'migrate_cjk_idx_v1')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !cjk_ready {
+            let rows: Vec<(i64, String, Option<String>)> = {
+                let mut stmt = tx.prepare_cached("SELECT id, excerpt, error FROM bot_runs")?;
+                let mapped = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+                mapped.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            if !rows.is_empty() {
+                let mut ins = tx.prepare_cached(
+                    "INSERT OR IGNORE INTO bot_runs_cjk_idx (token, run_id) VALUES (?1, ?2)",
+                )?;
+                for (id, excerpt, error) in rows {
+                    for tok in extract_cjk_short_tokens(&excerpt, error.as_deref()) {
+                        ins.execute(params![tok, id])?;
+                    }
+                }
+            }
+            tx.execute(
+                "INSERT OR REPLACE INTO settings (key, value_json, updated_at) VALUES ('migrate_cjk_idx_v1', 'true', datetime('now'))",
+                [],
+            )?;
         }
         tx.execute_batch(FTS_TRIGGERS_SQL)?;
         tx.execute_batch(STATS_TRIGGER_SQL)?;
@@ -765,7 +850,8 @@ impl Database {
         Ok(())
     }
 
-    pub fn get_settings(&self) -> Result<AppSettings> {
+    /// Read raw persisted settings without applying transient process env overrides (INV-CLI-01).
+    pub fn get_raw_settings(&self) -> Result<AppSettings> {
         let conn = self.connect()?;
         let raw: Option<String> = conn
             .query_row(
@@ -774,13 +860,17 @@ impl Database {
                 |r| r.get(0),
             )
             .optional()?;
-        let mut settings = match raw {
-            Some(s) => serde_json::from_str::<AppSettings>(&decode(
+        match raw {
+            Some(s) => Ok(serde_json::from_str::<AppSettings>(&decode(
                 "settings.value_json:app_settings",
                 s,
-            )?)?,
-            None => AppSettings::default(),
-        };
+            )?)?),
+            None => Ok(AppSettings::default()),
+        }
+    }
+
+    pub fn get_settings(&self) -> Result<AppSettings> {
+        let mut settings = self.get_raw_settings()?;
         settings.apply_env_overrides();
         Ok(settings)
     }
@@ -852,11 +942,11 @@ impl Database {
             "INSERT INTO deliveries (digest_date, channel_id, status, content_hash, payload_preview, error, sent_at)
              VALUES (?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(digest_date, channel_id) DO UPDATE SET
-               status = excluded.status,
-               content_hash = excluded.content_hash,
-               payload_preview = excluded.payload_preview,
-               error = excluded.error,
-               sent_at = excluded.sent_at",
+               status = CASE WHEN deliveries.status = 'sent' THEN 'sent' ELSE excluded.status END,
+               content_hash = CASE WHEN deliveries.status = 'sent' AND excluded.status != 'sent' THEN deliveries.content_hash ELSE excluded.content_hash END,
+               payload_preview = CASE WHEN deliveries.status = 'sent' AND excluded.status != 'sent' THEN deliveries.payload_preview ELSE excluded.payload_preview END,
+               error = CASE WHEN deliveries.status = 'sent' AND excluded.status != 'sent' THEN deliveries.error ELSE excluded.error END,
+               sent_at = CASE WHEN deliveries.status = 'sent' AND excluded.status != 'sent' THEN deliveries.sent_at ELSE excluded.sent_at END",
             params![digest_date, channel_id, status, content_hash, preview, error, sent_at],
         )?;
         Ok(())
@@ -992,15 +1082,11 @@ impl Database {
     pub fn delete_bot(&self, bot_id: &str, now_iso: &str) -> Result<bool> {
         let mut conn = self.connect()?;
         let tx = conn.transaction()?;
-        let session_paths = {
-            let mut stmt = tx.prepare_cached(
-                "SELECT digest_json FROM bot_runs WHERE bot_id = ? AND instr(digest_json, 'pi-session-') > 0",
-            )?;
-            let rows = stmt
-                .query_map(params![bot_id], |r| r.get::<_, String>(0))?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            collect_pi_sessions_for_query(rows)
-        };
+        let session_paths = collect_pi_paths_from_column(
+            &tx,
+            "SELECT pi_session_path FROM bot_runs WHERE bot_id = ?1 AND pi_session_path IS NOT NULL",
+            params![bot_id],
+        )?;
         tx.execute(
             "DELETE FROM finding_deliveries WHERE finding_id IN (SELECT id FROM findings WHERE bot_id = ?)",
             params![bot_id],
@@ -1008,14 +1094,8 @@ impl Database {
         tx.execute("DELETE FROM findings WHERE bot_id = ?", params![bot_id])?;
         tx.execute("DELETE FROM observations WHERE bot_id = ?", params![bot_id])?;
         tx.execute("DELETE FROM source_health WHERE bot_id = ?", params![bot_id])?;
-        tx.execute(
-            "DELETE FROM scheduled_bot_attempts WHERE bot_id = ?",
-            params![bot_id],
-        )?;
-        tx.execute(
-            "DELETE FROM bot_run_daily_stats WHERE bot_id = ?",
-            params![bot_id],
-        )?;
+        tx.execute("DELETE FROM scheduled_bot_attempts WHERE bot_id = ?", params![bot_id])?;
+        tx.execute("DELETE FROM bot_run_daily_stats WHERE bot_id = ?", params![bot_id])?;
         tx.execute("DELETE FROM bot_runs WHERE bot_id = ?", params![bot_id])?;
         let changed = tx.execute("DELETE FROM bots WHERE id = ?", params![bot_id])?;
         if changed > 0 {
@@ -1034,6 +1114,30 @@ impl Database {
                         "UPDATE schedules SET bot_ids_json = ?, updated_at = ? WHERE id = ?",
                         params![next_json, now_iso, sid],
                     )?;
+                }
+            }
+            // INV-DB-03: Clear dangling downstream `chain_trigger` references pointing to deleted bot.
+            let mut bstmt = tx.prepare_cached("SELECT id, config_json FROM bots")?;
+            let bot_rows: Vec<(String, String)> = bstmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            drop(bstmt);
+            for (other_id, raw_cfg) in bot_rows {
+                if let Ok(decoded) = decode(&format!("bots.config_json:{other_id}"), raw_cfg) {
+                    if let Ok(mut cfg) = serde_json::from_str::<BotConfig>(&decoded) {
+                        if cfg
+                            .chain_trigger
+                            .as_ref()
+                            .is_some_and(|t| t.upstream_bot_id.trim() == bot_id)
+                        {
+                            cfg.chain_trigger = None;
+                            let next_cfg = serde_json::to_string(&cfg)?;
+                            tx.execute(
+                                "UPDATE bots SET config_json = ?, updated_at = ? WHERE id = ?",
+                                params![next_cfg, now_iso, other_id],
+                            )?;
+                        }
+                    }
                 }
             }
         }
@@ -1126,12 +1230,21 @@ impl Database {
             .take(180)
             .collect();
         let deliveries_json = serde_json::to_string(deliveries)?;
-        conn.execute(
+        let pi_paths = if output_json.contains("pi-session-") {
+            let paths = crate::agent_cli::extract_pi_session_paths_from_digest_json(&output_json);
+            (!paths.is_empty()).then(|| paths.join("\n"))
+        } else {
+            None
+        };
+        let cjk_tokens = extract_cjk_short_tokens(&excerpt, error);
+        let mut conn = conn;
+        let tx = conn.transaction()?;
+        tx.execute(
             "INSERT INTO bot_runs (
                bot_id, schedule_id, trigger_type, started_at, finished_at, status,
                digest_date, window_start, window_end, focus_count, secondary_count,
-               all_sources_failed, digest_json, slim_json, digest_search, deliveries_json, error, excerpt
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+               all_sources_failed, digest_json, slim_json, digest_search, deliveries_json, error, excerpt, pi_session_path
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             params![
                 bot_id,
                 schedule_id,
@@ -1150,10 +1263,21 @@ impl Database {
                 digest_search,
                 deliveries_json,
                 error,
-                excerpt
+                excerpt,
+                pi_paths
             ],
         )?;
-        Ok(conn.last_insert_rowid())
+        let run_id = tx.last_insert_rowid();
+        if !cjk_tokens.is_empty() {
+            let mut ins = tx.prepare_cached(
+                "INSERT OR IGNORE INTO bot_runs_cjk_idx (token, run_id) VALUES (?1, ?2)",
+            )?;
+            for tok in cjk_tokens {
+                ins.execute(params![tok, run_id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(run_id)
     }
 
     pub fn update_bot_run_chain_meta(
@@ -1231,6 +1355,8 @@ impl Database {
     }
 
     // The index never sends report bodies or full logs to the desktop.
+    // Optimized: covering index for empty queries, WITHOUT ROWID CJK index for 1-2 char CJK,
+    // and decoupled bot-name + FTS5 UNION for >=3 char queries (eliminating OR full-table scans).
     pub fn run_index(&self, query: &str) -> Result<Vec<RunIndexRecord>> {
         let q = query.trim();
         let conn = self.connect()?;
@@ -1239,45 +1365,89 @@ impl Database {
             let mut stmt = conn.prepare_cached(
                 "SELECT r.id, r.bot_id, r.status, r.trigger_type, r.finished_at,
                         r.is_read, r.starred, r.excerpt, r.focus_count
-                 FROM bot_runs r JOIN bots b ON b.id = r.bot_id
+                 FROM bot_runs r INDEXED BY bot_runs_index_cov
+                 WHERE r.bot_id IN (SELECT id FROM bots)
                  ORDER BY r.id DESC LIMIT ?1",
             )?;
-            let rows = stmt.query_map(params![RUN_INDEX_LIMIT], row_to_run_index_record)?;
-            for row in rows {
+            for row in stmt.query_map(params![RUN_INDEX_LIMIT], row_to_run_index_record)? {
                 out.push(row?);
             }
-        } else if q.chars().count() < 3 {
-            let mut stmt = conn.prepare_cached(
-                "SELECT r.id, r.bot_id, r.status, r.trigger_type, r.finished_at,
-                        r.is_read, r.starred, r.excerpt, r.focus_count
-                 FROM bot_runs r JOIN bots b ON b.id = r.bot_id
-                 WHERE instr(lower(b.name), lower(?1)) > 0
-                    OR instr(lower(r.excerpt), lower(?1)) > 0
-                    OR instr(lower(coalesce(r.error, '')), lower(?1)) > 0
-                    OR instr(r.finished_at, ?1) > 0
-                    OR instr(lower(r.digest_search), lower(?1)) > 0
-                 ORDER BY r.id DESC LIMIT ?2",
-            )?;
-            let rows = stmt.query_map(params![q, RUN_INDEX_LIMIT], row_to_run_index_record)?;
-            for row in rows {
-                out.push(row?);
+            return Ok(out);
+        }
+
+        let q_lower = q.to_lowercase();
+        let matching_bot_ids: Vec<String> = {
+            let mut stmt = conn.prepare_cached("SELECT id, name FROM bots")?;
+            let out: Vec<String> = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                .filter_map(|r| r.ok())
+                .filter(|(_, name)| name.to_lowercase().contains(&q_lower))
+                .map(|(id, _)| id)
+                .collect();
+            out
+        };
+
+        let mut hit_ids: Vec<i64> = Vec::new();
+        if q.chars().count() < 3 {
+            let has_non_ascii = q.chars().any(|c| !c.is_ascii());
+            if has_non_ascii {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT run_id FROM bot_runs_cjk_idx WHERE token = ?1 ORDER BY run_id DESC LIMIT ?2",
+                )?;
+                for id in stmt.query_map(params![q_lower, RUN_INDEX_LIMIT], |r| r.get::<_, i64>(0))? {
+                    hit_ids.push(id?);
+                }
+            } else {
+                // Lightweight covering-index scan (avoids reading 300MB digest_json / digest_search blobs)
+                let mut stmt = conn.prepare_cached(
+                    "SELECT r.id, r.bot_id, r.status, r.trigger_type, r.finished_at,
+                            r.is_read, r.starred, r.excerpt, r.focus_count
+                     FROM bot_runs r INDEXED BY bot_runs_index_cov
+                     WHERE r.bot_id IN (SELECT id FROM bots)
+                       AND (instr(lower(r.excerpt), ?1) > 0
+                            OR instr(r.finished_at, ?2) > 0
+                            OR r.bot_id IN (SELECT id FROM bots WHERE instr(lower(name), ?1) > 0))
+                     ORDER BY r.id DESC LIMIT ?3",
+                )?;
+                for row in stmt.query_map(params![q_lower, q, RUN_INDEX_LIMIT], row_to_run_index_record)? {
+                    out.push(row?);
+                }
+                return Ok(out);
             }
         } else {
             let phrase = format!("\"{}\"", q.replace('"', "\"\""));
             let mut stmt = conn.prepare_cached(
-                "SELECT r.id, r.bot_id, r.status, r.trigger_type, r.finished_at,
-                        r.is_read, r.starred, r.excerpt, r.focus_count
-                 FROM bot_runs r JOIN bots b ON b.id = r.bot_id
-                 WHERE instr(lower(b.name), lower(?1)) > 0
-                    OR r.id IN (
-                        SELECT rowid FROM bot_runs_fts WHERE bot_runs_fts MATCH ?2
-                    )
-                 ORDER BY r.id DESC LIMIT ?3",
+                "SELECT rowid FROM bot_runs_fts WHERE bot_runs_fts MATCH ?1 ORDER BY rowid DESC LIMIT ?2",
             )?;
-            let rows =
-                stmt.query_map(params![q, phrase, RUN_INDEX_LIMIT], row_to_run_index_record)?;
-            for row in rows {
-                out.push(row?);
+            for id in stmt.query_map(params![phrase, RUN_INDEX_LIMIT], |r| r.get::<_, i64>(0))? {
+                hit_ids.push(id?);
+            }
+        }
+
+        for bot_id in &matching_bot_ids {
+            let mut stmt = conn.prepare_cached(
+                "SELECT id FROM bot_runs WHERE bot_id = ?1 ORDER BY id DESC LIMIT ?2",
+            )?;
+            for id in stmt.query_map(params![bot_id, RUN_INDEX_LIMIT], |r| r.get::<_, i64>(0))? {
+                hit_ids.push(id?);
+            }
+        }
+        if hit_ids.is_empty() {
+            return Ok(out);
+        }
+        hit_ids.sort_unstable_by(|a, b| b.cmp(a));
+        hit_ids.dedup();
+        hit_ids.truncate(RUN_INDEX_LIMIT as usize);
+
+        let mut stmt = conn.prepare_cached(
+            "SELECT r.id, r.bot_id, r.status, r.trigger_type, r.finished_at,
+                    r.is_read, r.starred, r.excerpt, r.focus_count
+             FROM bot_runs r
+             WHERE r.id = ?1 AND EXISTS (SELECT 1 FROM bots b WHERE b.id = r.bot_id)",
+        )?;
+        for id in hit_ids {
+            if let Some(rec) = stmt.query_row(params![id], row_to_run_index_record).optional()? {
+                out.push(rec);
             }
         }
         Ok(out)
@@ -1294,12 +1464,11 @@ impl Database {
 
         let conn = self.connect()?;
 
+        // Uses partial index `bot_runs_unread_idx` without touching blob overflow pages.
         let unread: usize = conn
             .query_row(
-                "SELECT COUNT(*)
-                 FROM bot_runs br
-                 INNER JOIN bots b ON b.id = br.bot_id
-                 WHERE br.is_read = 0",
+                "SELECT COUNT(*) FROM bot_runs br INDEXED BY bot_runs_unread_idx
+                 WHERE br.is_read = 0 AND br.bot_id IN (SELECT id FROM bots)",
                 [],
                 |r| r.get::<_, i64>(0),
             )?
@@ -1389,38 +1558,39 @@ impl Database {
             }
         }
 
+        // Covering index per-bot LIMIT 12 (O(B * 12) instead of O(N log N) full-history window sort).
         {
+            let bot_ids: Vec<String> = {
+                let mut stmt = conn.prepare_cached("SELECT id FROM bots")?;
+                let ids = stmt
+                    .query_map([], |r| r.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                ids
+            };
             let mut stmt = conn.prepare_cached(
-                "SELECT bot_id, id, finished_at, status, focus_count, rn
-                 FROM (
-                   SELECT br.bot_id, br.id, br.finished_at, br.status, br.focus_count,
-                          ROW_NUMBER() OVER (PARTITION BY br.bot_id ORDER BY br.id DESC) AS rn
-                   FROM bot_runs br
-                   INNER JOIN bots b ON b.id = br.bot_id
-                 )
-                 WHERE rn <= ?1
-                 ORDER BY bot_id, rn DESC",
+                "SELECT id, finished_at, status, focus_count
+                 FROM bot_runs INDEXED BY bot_runs_bot_pulse_cov
+                 WHERE bot_id = ?1
+                 ORDER BY id DESC
+                 LIMIT ?2",
             )?;
-            let rows = stmt.query_map(params![OVERVIEW_BOT_PULSE_RUNS as i64], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, i64>(4)?,
-                    r.get::<_, i64>(5)?,
-                ))
-            })?;
-            for row in rows {
-                let (bot_id, id, finished_at, status, focus_count, rn) = row?;
-                let entry = by_bot.entry(bot_id).or_default();
-                entry.recent_statuses.push(status.clone());
-                if rn == 1 {
-                    entry.latest_id = Some(id);
-                    entry.latest_finished_at = Some(finished_at);
-                    entry.latest_status = Some(status);
-                    entry.latest_focus_count = focus_count;
+            for bot_id in bot_ids {
+                let mut rows: Vec<(i64, String, String, i64)> = stmt
+                    .query_map(params![bot_id, OVERVIEW_BOT_PULSE_RUNS as i64], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                if rows.is_empty() {
+                    continue;
                 }
+                let entry = by_bot.entry(bot_id).or_default();
+                let (latest_id, latest_finished_at, latest_status, latest_focus_count) = rows[0].clone();
+                entry.latest_id = Some(latest_id);
+                entry.latest_finished_at = Some(latest_finished_at);
+                entry.latest_status = Some(latest_status);
+                entry.latest_focus_count = latest_focus_count;
+                rows.reverse(); // chronological order (oldest -> newest)
+                entry.recent_statuses = rows.into_iter().map(|(_, _, s, _)| s).collect();
             }
         }
 
@@ -1594,19 +1764,12 @@ impl Database {
 
     pub fn list_active_pi_session_paths(&self) -> Result<HashSet<PathBuf>> {
         let conn = self.connect()?;
-        let mut stmt = conn.prepare_cached(
-            "SELECT digest_json FROM bot_runs WHERE instr(digest_json, 'pi-session-') > 0",
+        let paths = collect_pi_paths_from_column(
+            &conn,
+            "SELECT pi_session_path FROM bot_runs INDEXED BY bot_runs_pi_session_idx WHERE pi_session_path IS NOT NULL",
+            [],
         )?;
-        let rows = stmt
-            .query_map([], |r| r.get::<_, String>(0))?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        let mut out = HashSet::new();
-        for digest_json in rows {
-            for path in crate::agent_cli::extract_pi_session_paths_from_digest_json(&digest_json) {
-                out.insert(PathBuf::from(path));
-            }
-        }
-        Ok(out)
+        Ok(paths.into_iter().collect())
     }
 
     pub fn delete_bot_run(&self, bot_id: &str, run_id: i64) -> Result<bool> {
@@ -1623,15 +1786,11 @@ impl Database {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        let session_paths = {
-            let mut stmt = tx.prepare_cached(
-                "SELECT digest_json FROM bot_runs WHERE id = ? AND bot_id = ? AND instr(digest_json, 'pi-session-') > 0",
-            )?;
-            let rows = stmt
-                .query_map(params![run_id, bot_id], |r| r.get::<_, String>(0))?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            collect_pi_sessions_for_query(rows)
-        };
+        let session_paths = collect_pi_paths_from_column(
+            &tx,
+            "SELECT pi_session_path FROM bot_runs WHERE id = ?1 AND bot_id = ?2 AND pi_session_path IS NOT NULL",
+            params![run_id, bot_id],
+        )?;
         let changed = tx.execute(
             "DELETE FROM bot_runs WHERE id = ? AND bot_id = ?",
             params![run_id, bot_id],
@@ -1674,20 +1833,13 @@ impl Database {
     pub fn clear_bot_runs(&self, bot_id: &str) -> Result<usize> {
         let mut conn = self.connect()?;
         let tx = conn.transaction()?;
-        let session_paths = {
-            let mut stmt = tx.prepare_cached(
-                "SELECT digest_json FROM bot_runs WHERE bot_id = ? AND instr(digest_json, 'pi-session-') > 0",
-            )?;
-            let rows = stmt
-                .query_map(params![bot_id], |r| r.get::<_, String>(0))?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            collect_pi_sessions_for_query(rows)
-        };
-        let changed = tx.execute("DELETE FROM bot_runs WHERE bot_id = ?", params![bot_id])?;
-        tx.execute(
-            "DELETE FROM bot_run_daily_stats WHERE bot_id = ?",
+        let session_paths = collect_pi_paths_from_column(
+            &tx,
+            "SELECT pi_session_path FROM bot_runs WHERE bot_id = ?1 AND pi_session_path IS NOT NULL",
             params![bot_id],
         )?;
+        let changed = tx.execute("DELETE FROM bot_runs WHERE bot_id = ?", params![bot_id])?;
+        tx.execute("DELETE FROM bot_run_daily_stats WHERE bot_id = ?", params![bot_id])?;
         if changed > 0 {
             Self::sync_bot_last_run_from_history(&tx, bot_id)?;
         }
@@ -1702,29 +1854,21 @@ impl Database {
         if keep_latest == 0 {
             return Ok(0);
         }
+        let keep_i64 = i64::try_from(keep_latest).unwrap_or(i64::MAX);
         let mut conn = self.connect()?;
         let tx = conn.transaction()?;
-        let session_paths = {
-            let mut stmt = tx.prepare_cached(
-                "SELECT digest_json FROM bot_runs
-                 WHERE bot_id = ? AND starred = 0
-                   AND id NOT IN (
-                     SELECT id FROM bot_runs WHERE bot_id = ? ORDER BY id DESC LIMIT ?
-                   )
-                   AND instr(digest_json, 'pi-session-') > 0",
-            )?;
-            let rows = stmt
-                .query_map(params![bot_id, bot_id, keep_latest as i64], |r| r.get::<_, String>(0))?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            collect_pi_sessions_for_query(rows)
-        };
+        let session_paths = collect_pi_paths_from_column(
+            &tx,
+            "SELECT pi_session_path FROM bot_runs
+             WHERE bot_id = ?1 AND starred = 0 AND pi_session_path IS NOT NULL
+               AND id NOT IN (SELECT id FROM bot_runs WHERE bot_id = ?1 ORDER BY id DESC LIMIT ?2)",
+            params![bot_id, keep_i64],
+        )?;
         let changed = tx.execute(
             "DELETE FROM bot_runs
-             WHERE bot_id = ? AND starred = 0
-               AND id NOT IN (
-                 SELECT id FROM bot_runs WHERE bot_id = ? ORDER BY id DESC LIMIT ?
-               )",
-            params![bot_id, bot_id, keep_latest as i64],
+             WHERE bot_id = ?1 AND starred = 0
+               AND id NOT IN (SELECT id FROM bot_runs WHERE bot_id = ?1 ORDER BY id DESC LIMIT ?2)",
+            params![bot_id, keep_i64],
         )?;
         if changed > 0 {
             Self::sync_bot_last_run_from_history(&tx, bot_id)?;
@@ -1866,8 +2010,14 @@ impl Database {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?;
+        let mut norm_new_wds: Vec<u8> = weekdays.to_vec();
+        norm_new_wds.sort_unstable();
+        norm_new_wds.dedup();
         let timing_changed = prev.as_ref().is_some_and(|(h, m, w, rule)| {
-            rule != recurrence || *h != clamped_hour || *m != clamped_minute || *w != weekdays_json
+            let mut norm_old_wds: Vec<u8> = serde_json::from_str(w).unwrap_or_default();
+            norm_old_wds.sort_unstable();
+            norm_old_wds.dedup();
+            rule != recurrence || *h != clamped_hour || *m != clamped_minute || norm_old_wds != norm_new_wds
         });
 
         if timing_changed {
@@ -2377,9 +2527,11 @@ impl Database {
             )
             .optional()?
             .unwrap_or(0);
-        let fails = prev + 1;
-        let base = every_seconds.max(60) as i64;
-        let delay = (base * (1i64 << fails.min(6))).min(3600);
+        // Kani-verified safe backoff shift (INV-DB-06)
+        let fails = prev.max(0).saturating_add(1);
+        let shift = (fails.min(6)) as u32;
+        let base = every_seconds.clamp(60, 86_400) as i64;
+        let delay = base.saturating_mul(1i64 << shift).min(3600);
         let next = crate::config::format_local_sec(now + chrono::Duration::seconds(delay));
         conn.execute(
             "INSERT INTO source_health (bot_id, source_id, consecutive_fails, next_attempt_at, last_error, updated_at)
@@ -2421,18 +2573,13 @@ impl Database {
         if affected_bots.is_empty() {
             return Ok(0);
         }
-        let session_paths = {
-            let mut stmt = tx.prepare_cached(
-                "SELECT digest_json FROM bot_runs
-                 WHERE starred = 0 AND finished_at < ?1
-                   AND id NOT IN (SELECT MAX(id) FROM bot_runs GROUP BY bot_id)
-                   AND instr(digest_json, 'pi-session-') > 0",
-            )?;
-            let rows = stmt
-                .query_map(params![older_than_iso], |r| r.get::<_, String>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            collect_pi_sessions_for_query(rows)
-        };
+        let session_paths = collect_pi_paths_from_column(
+            &tx,
+            "SELECT pi_session_path FROM bot_runs
+             WHERE starred = 0 AND finished_at < ?1 AND pi_session_path IS NOT NULL
+               AND id NOT IN (SELECT MAX(id) FROM bot_runs GROUP BY bot_id)",
+            params![older_than_iso],
+        )?;
         let changed = tx.execute(
             "DELETE FROM bot_runs
              WHERE starred = 0 AND finished_at < ?1
@@ -2468,12 +2615,20 @@ impl Database {
         Ok(changed)
     }
 
-    /// Retention: drop delivery ledger records sent before `older_than_iso`.
+    /// Retention: drop delivery ledger records sent before `older_than_iso` while preserving
+    /// active fingerprint dedupe rows whose finding is still current (INV-DB-04).
     pub fn prune_deliveries_older_than(&self, older_than_iso: &str) -> Result<usize> {
         let mut conn = self.connect()?;
         let tx = conn.transaction()?;
         let a = tx.execute(
-            "DELETE FROM finding_deliveries WHERE sent_at < ?1",
+            "DELETE FROM finding_deliveries
+             WHERE sent_at < ?1
+               AND NOT EXISTS (
+                 SELECT 1 FROM findings f
+                 WHERE f.id = finding_deliveries.finding_id
+                   AND f.fingerprint = finding_deliveries.fingerprint
+                   AND f.last_seen_at >= ?1
+               )",
             params![older_than_iso],
         )?;
         let b = tx.execute(
@@ -2484,8 +2639,9 @@ impl Database {
         Ok(a + b)
     }
 
-    /// Enforce a soft database file-size budget by deleting oldest non-starred runs
-    /// (always preserving the latest run per Bot) in small batches and reclaiming pages.
+    /// Enforce a soft database file-size budget by estimating reclaimable bytes in one pass,
+    /// batch-deleting oldest non-starred runs (always preserving latest per Bot), and running
+    /// incremental space reclamation once per pass.
     pub fn prune_runs_to_db_budget(&self, max_db_bytes: u64) -> Result<usize> {
         if max_db_bytes == 0 {
             return Ok(0);
@@ -2494,47 +2650,67 @@ impl Database {
             let conn = self.connect()?;
             conn.execute_batch("PRAGMA incremental_vacuum; PRAGMA wal_checkpoint(TRUNCATE);")?;
         }
-        if self.storage_stats()?.db_bytes <= max_db_bytes {
+        let mut stats = self.storage_stats()?;
+        if stats.db_bytes <= max_db_bytes {
             return Ok(0);
         }
         let mut total_deleted = 0usize;
-        for _ in 0..20 {
+        for _ in 0..3 {
+            let excess = stats.db_bytes.saturating_sub(max_db_bytes);
+            if excess == 0 {
+                break;
+            }
+            let target_raw_bytes = (excess / 2).max(1);
             let (deleted, session_paths) = {
                 let mut conn = self.connect()?;
                 let tx = conn.transaction()?;
-                let target_rows: Vec<(i64, String, String)> = {
+                let candidates: Vec<(i64, String, Option<String>, u64)> = {
                     let mut stmt = tx.prepare_cached(
-                        "SELECT id, bot_id,
-                                CASE WHEN instr(digest_json, 'pi-session-') > 0 THEN digest_json ELSE '' END
+                        "SELECT id, bot_id, pi_session_path,
+                                length(digest_json) + length(slim_json) + length(digest_search)
                          FROM bot_runs
                          WHERE starred = 0
                            AND id NOT IN (SELECT MAX(id) FROM bot_runs GROUP BY bot_id)
-                         ORDER BY id ASC
-                         LIMIT 50",
+                         ORDER BY id ASC",
                     )?;
-                    let rows = stmt.query_map([], |r| {
-                        Ok((
-                            r.get::<_, i64>(0)?,
-                            r.get::<_, String>(1)?,
-                            r.get::<_, String>(2)?,
-                        ))
-                    })?;
-                    rows.collect::<rusqlite::Result<Vec<_>>>()?
+                    let list = stmt
+                        .query_map([], |r| {
+                            Ok((
+                                r.get::<_, i64>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, Option<String>>(2)?,
+                                r.get::<_, i64>(3)?.max(0) as u64,
+                            ))
+                        })?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    list
                 };
-                if target_rows.is_empty() {
+                if candidates.is_empty() {
                     break;
                 }
+                let mut chosen_ids: Vec<i64> = Vec::new();
                 let mut affected_bots: HashSet<String> = HashSet::new();
-                let mut digests: Vec<String> = Vec::new();
-                for (_, bot_id, digest) in &target_rows {
-                    affected_bots.insert(bot_id.clone());
-                    if !digest.is_empty() {
-                        digests.push(digest.clone());
+                let mut sessions: Vec<PathBuf> = Vec::new();
+                let mut acc_bytes: u64 = 0;
+                for (id, bot_id, pi_col, bytes) in candidates {
+                    chosen_ids.push(id);
+                    affected_bots.insert(bot_id);
+                    if let Some(raw) = pi_col {
+                        for line in raw.lines().filter(|s| !s.is_empty()) {
+                            sessions.push(PathBuf::from(line));
+                        }
+                    }
+                    acc_bytes = acc_bytes.saturating_add(bytes.max(512));
+                    if acc_bytes >= target_raw_bytes && chosen_ids.len() >= 64 {
+                        break;
                     }
                 }
                 let mut changed = 0usize;
-                for (id, _, _) in &target_rows {
-                    changed += tx.execute("DELETE FROM bot_runs WHERE id = ?1", params![id])?;
+                {
+                    let mut del = tx.prepare_cached("DELETE FROM bot_runs WHERE id = ?1")?;
+                    for id in &chosen_ids {
+                        changed += del.execute(params![id])?;
+                    }
                 }
                 if changed > 0 {
                     for bot_id in &affected_bots {
@@ -2542,7 +2718,7 @@ impl Database {
                     }
                 }
                 tx.commit()?;
-                (changed, collect_pi_sessions_for_query(digests))
+                (changed, sessions)
             };
             if deleted == 0 {
                 break;
@@ -2551,11 +2727,10 @@ impl Database {
             total_deleted += deleted;
             {
                 let conn = self.connect()?;
-                conn.execute_batch(
-                    "PRAGMA incremental_vacuum(500); PRAGMA wal_checkpoint(TRUNCATE);",
-                )?;
+                conn.execute_batch("PRAGMA incremental_vacuum; PRAGMA wal_checkpoint(TRUNCATE);")?;
             }
-            if self.storage_stats()?.db_bytes <= max_db_bytes {
+            stats = self.storage_stats()?;
+            if stats.db_bytes <= max_db_bytes {
                 break;
             }
         }
@@ -2801,12 +2976,56 @@ fn collect_json_text(value: &Value, out: &mut String) {
 /// Remove expired date-named subdirectories under `<data_dir>/runs/<bot_id>/<YYYY-MM-DD>`
 /// and expired date-named `.md` files under `<reports_dir>/<bot_id>/<YYYY-MM-DD>.md`.
 /// Non-date entries such as `memory.md` are never touched.
+fn collect_pi_paths_from_column<P: rusqlite::Params>(
+    conn: &Connection,
+    sql: &str,
+    params: P,
+) -> Result<Vec<PathBuf>> {
+    let mut stmt = conn.prepare_cached(sql)?;
+    let rows = stmt
+        .query_map(params, |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut out = Vec::new();
+    for raw in rows {
+        for line in raw.lines().filter(|s| !s.is_empty()) {
+            out.push(PathBuf::from(line));
+        }
+    }
+    Ok(out)
+}
+
 pub fn prune_companion_dirs(paths: &crate::config::RuntimePaths, older_than_date: &str) -> usize {
+    prune_companion_dirs_preserving(None, paths, older_than_date)
+}
+
+/// INV-DB-01: Remove expired date-named companion artifacts while preserving any
+/// `(bot_id, digest_date)` still referenced by a surviving DB run (e.g. starred or latest).
+pub fn prune_companion_dirs_preserving(
+    db: Option<&Database>,
+    paths: &crate::config::RuntimePaths,
+    older_than_date: &str,
+) -> usize {
+    let preserved: HashSet<(String, String)> = db
+        .and_then(|d| {
+            let conn = d.connect().ok()?;
+            let mut stmt = conn
+                .prepare_cached("SELECT DISTINCT bot_id, digest_date FROM bot_runs WHERE digest_date < ?1")
+                .ok()?;
+            let rows = stmt
+                .query_map(params![older_than_date], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .ok()?;
+            Some(rows.filter_map(|r| r.ok()).collect())
+        })
+        .unwrap_or_default();
+
     let mut removed = 0usize;
     let runs_root = paths.data_dir.join("runs");
     if let Ok(bot_dirs) = std::fs::read_dir(&runs_root) {
         for bot_entry in bot_dirs.flatten() {
             let bot_path = bot_entry.path();
+            let Some(bot_id) = bot_path.file_name().and_then(|n| n.to_str()) else { continue };
             if !bot_path.is_dir() {
                 continue;
             }
@@ -2816,13 +3035,13 @@ pub fn prune_companion_dirs(paths: &crate::config::RuntimePaths, older_than_date
                     if !path.is_dir() {
                         continue;
                     }
-                    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                        continue;
-                    };
-                    if crate::config::validate_date_str(name).is_ok() && name < older_than_date {
-                        if std::fs::remove_dir_all(&path).is_ok() {
-                            removed += 1;
-                        }
+                    let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+                    if crate::config::validate_date_str(name).is_ok()
+                        && name < older_than_date
+                        && !preserved.contains(&(bot_id.to_string(), name.to_string()))
+                        && std::fs::remove_dir_all(&path).is_ok()
+                    {
+                        removed += 1;
                     }
                 }
             }
@@ -2831,6 +3050,7 @@ pub fn prune_companion_dirs(paths: &crate::config::RuntimePaths, older_than_date
     if let Ok(bot_dirs) = std::fs::read_dir(&paths.reports_dir) {
         for bot_entry in bot_dirs.flatten() {
             let bot_path = bot_entry.path();
+            let Some(bot_id) = bot_path.file_name().and_then(|n| n.to_str()) else { continue };
             if !bot_path.is_dir() {
                 continue;
             }
@@ -2840,13 +3060,13 @@ pub fn prune_companion_dirs(paths: &crate::config::RuntimePaths, older_than_date
                     if !path.is_file() || path.extension().and_then(|e| e.to_str()) != Some("md") {
                         continue;
                     }
-                    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-                        continue;
-                    };
-                    if crate::config::validate_date_str(stem).is_ok() && stem < older_than_date {
-                        if std::fs::remove_file(&path).is_ok() {
-                            removed += 1;
-                        }
+                    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else { continue };
+                    if crate::config::validate_date_str(stem).is_ok()
+                        && stem < older_than_date
+                        && !preserved.contains(&(bot_id.to_string(), stem.to_string()))
+                        && std::fs::remove_file(&path).is_ok()
+                    {
+                        removed += 1;
                     }
                 }
             }
@@ -2889,7 +3109,7 @@ pub fn run_storage_maintenance(
         pruned_runs += db.prune_bot_runs_older_than(&cutoff_iso)?;
         pruned_findings = db.prune_findings_older_than(&cutoff_iso)?;
         pruned_deliveries = db.prune_deliveries_older_than(&cutoff_iso)?;
-        pruned_files = prune_companion_dirs(paths, &cutoff_date);
+        pruned_files = prune_companion_dirs_preserving(Some(db), paths, &cutoff_date);
     }
 
     if settings.max_db_size_mb > 0 {
@@ -2925,11 +3145,16 @@ fn digest_search_text(raw_json: &str) -> String {
 }
 
 fn digest_search_for_output(output: &BotRunOutput) -> String {
-    let Ok(value) = serde_json::to_value(output) else {
-        return String::new();
-    };
     let mut out = String::new();
-    collect_json_text(&value, &mut out);
+    for s in [&output.title, &output.summary] {
+        if !s.is_empty() {
+            collect_json_text(&Value::String(s.clone()), &mut out);
+        }
+    }
+    collect_json_text(&output.payload, &mut out);
+    if !output.markdown.is_empty() {
+        collect_json_text(&Value::String(output.markdown.clone()), &mut out);
+    }
     out
 }
 
@@ -2971,16 +3196,6 @@ fn slim_bot_run(rec: &mut BotRunRecord) {
         }
         root.insert("_slim".to_string(), Value::Bool(true));
     }
-}
-
-fn collect_pi_sessions_for_query(rows: Vec<String>) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    for digest_json in rows {
-        for path in crate::agent_cli::extract_pi_session_paths_from_digest_json(&digest_json) {
-            out.push(PathBuf::from(path));
-        }
-    }
-    out
 }
 
 fn remove_pi_session_files(paths: Vec<PathBuf>) {

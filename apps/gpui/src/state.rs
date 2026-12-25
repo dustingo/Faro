@@ -1005,14 +1005,7 @@ impl AppState {
                             self.touch_data();
                         }
                     }
-                    Err(_) => {
-                        if let Some(compare) = self.compare.as_mut() {
-                            if compare.loading {
-                                compare.loading = false;
-                                compare.failure = None;
-                            }
-                        }
-                    }
+                    Err(_) => {}
                 }
             }
             BridgeEvent::RunMarked {
@@ -1612,8 +1605,10 @@ impl AppState {
 
     pub fn sync_running_bots(&mut self, ids: &[String]) {
         let next: HashSet<String> = ids.iter().cloned().collect();
-        self.running_started_at
-            .retain(|id, _| next.contains(id));
+        self.running_started_at.retain(|id, _| next.contains(id));
+        // INV-STATE-02: stopping_bots & running_sessions must remain strict subsets of running_bots.
+        self.stopping_bots.retain(|id| next.contains(id));
+        self.running_sessions.retain(|id, _| next.contains(id));
         let now = now_ms();
         for (idx, id) in ids.iter().enumerate() {
             self.running_started_at
@@ -2143,21 +2138,17 @@ pub fn merge_latest_run(
 pub fn merge_bootstrap_runs(
     prev: &HashMap<String, BotRunRecord>,
     mut next: HashMap<String, BotRunRecord>,
-    bot_ids: &[String],
+    _bot_ids: &[String],
 ) -> HashMap<String, BotRunRecord> {
+    // INV-STATE-01: DB bootstrap is authoritative for deletion (bots absent from `next` are not
+    // resurrected from `prev`), while preserving a newer or already-hydrated full record when a
+    // stale or slim bootstrap snapshot arrives out of order.
     for (id, run) in next.iter_mut() {
         if let Some(prev_run) = prev.get(id) {
             if prev_run.id > run.id
                 || (prev_run.id == run.id && !is_slim_run(prev_run) && is_slim_run(run))
             {
                 *run = prev_run.clone();
-            }
-        }
-    }
-    for id in bot_ids {
-        if !next.contains_key(id) {
-            if let Some(prev_run) = prev.get(id) {
-                next.insert(id.clone(), prev_run.clone());
             }
         }
     }

@@ -638,6 +638,7 @@ async fn main() -> Result<()> {
                     weekdays,
                     recurrence,
                 } => {
+                    faro_core::config::validate_safe_path_segment("定时任务 ID", &id)?;
                     let parts: Vec<&str> = time.split(':').collect();
                     if parts.len() != 2 {
                         bail!("--time 格式应为 HH:MM，例如 09:00");
@@ -649,11 +650,18 @@ async fn main() -> Result<()> {
                         .map(|s| s.trim().to_string())
                         .filter(|s| !s.is_empty())
                         .collect();
-                    let wds: Vec<u8> = weekdays
-                        .split(',')
-                        .filter_map(|s| s.trim().parse::<u8>().ok())
-                        .filter(|&d| (1..=7).contains(&d))
-                        .collect();
+                    let mut wds: Vec<u8> = Vec::new();
+                    for raw in weekdays.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                        let d: u8 = raw
+                            .parse()
+                            .map_err(|_| anyhow::anyhow!("--weekdays 包含无效星期值 '{raw}'（应为 1..7）"))?;
+                        if !(1..=7).contains(&d) {
+                            bail!("--weekdays 数值 '{d}' 超出 1..7 范围");
+                        }
+                        if !wds.contains(&d) {
+                            wds.push(d);
+                        }
+                    }
                     if h > 23 || m > 59 {
                         bail!("--time 需要在 00:00 到 23:59 之间");
                     }
@@ -725,7 +733,7 @@ async fn main() -> Result<()> {
                 max_runs,
                 max_db_mb,
             } => {
-                let mut settings = db.get_settings()?;
+                let mut settings = db.get_raw_settings()?;
                 if let Some(v) = schedule_enabled {
                     settings.schedule_enabled = v;
                 }

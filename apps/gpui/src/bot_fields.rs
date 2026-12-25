@@ -102,8 +102,14 @@ pub fn fields_by_source(kind: &str) -> Option<&'static [FieldDef]> {
     }
 }
 
+/// Kani-verified (`proof_inv_field_01`): rejects `2^63` (`9223372036854775808.0`) which
+/// silently saturated to `i64::MAX` under `value <= i64::MAX as f64`.
 fn json_number(value: f64) -> Value {
-    if value.fract() == 0.0 && value >= i64::MIN as f64 && value <= i64::MAX as f64 {
+    if value.is_finite()
+        && value.fract() == 0.0
+        && value >= (i64::MIN as f64)
+        && value < 9223372036854775808.0
+    {
         Value::Number(Number::from(value as i64))
     } else {
         Number::from_f64(value)
@@ -146,7 +152,7 @@ pub fn coerce_params(kind: &str, params: &Value) -> Value {
         let Some(raw) = raw else {
             continue;
         };
-        if raw.is_null() || matches!(&raw, Value::String(s) if s.is_empty()) {
+        if raw.is_null() || matches!(&raw, Value::String(s) if s.trim().is_empty()) {
             continue;
         }
         match js_to_number(&raw) {

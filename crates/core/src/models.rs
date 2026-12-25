@@ -468,14 +468,19 @@ pub enum CompareOp {
 }
 
 impl CompareOp {
+    /// Kani-verified (`proof_inv_model_01`): `Eq` and `Ne` are strict logical complements
+    /// for all `f64` including `NaN`, `+Inf`, and `-Inf`.
     pub fn apply(&self, actual: f64, expected: f64) -> bool {
+        let eq = !actual.is_nan()
+            && !expected.is_nan()
+            && (actual == expected || (actual - expected).abs() < 1e-9);
         match self {
             CompareOp::Lt => actual < expected,
             CompareOp::Lte => actual <= expected,
             CompareOp::Gt => actual > expected,
             CompareOp::Gte => actual >= expected,
-            CompareOp::Eq => (actual - expected).abs() < f64::EPSILON,
-            CompareOp::Ne => (actual - expected).abs() >= f64::EPSILON,
+            CompareOp::Eq => eq,
+            CompareOp::Ne => !eq,
             CompareOp::IsNew | CompareOp::Changed | CompareOp::Missing => false,
         }
     }

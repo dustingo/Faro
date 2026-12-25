@@ -27,6 +27,10 @@ thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "signal", "process", "io-util"] }
 tuitui-bot = "=1.0.28"
 url = "2"
+aho-corasick = "1"
+similar = "2"
+proptest = "1"
+proptest-state-machine = "0.9"
 
 [profile.release]
 lto = "thin"

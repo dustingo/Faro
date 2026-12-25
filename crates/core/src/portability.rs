@@ -113,8 +113,17 @@ fn default_weekdays() -> Vec<u8> {
 
 fn is_dynamic_secret_ref(val: &str) -> bool {
     let trimmed = val.trim();
-    trimmed.starts_with("op://")
-        || (trimmed.starts_with("${") && trimmed.ends_with('}') && trimmed.len() > 3)
+    if trimmed.starts_with("op://") && trimmed.len() > 5 && !trimmed.chars().any(char::is_whitespace) {
+        return true;
+    }
+    // Strict single `${ENV_VAR}` placeholder (INV-PORT-03: rejects `${A}literal-secret${B}`).
+    if let Some(inner) = trimmed.strip_prefix("${").and_then(|s| s.strip_suffix('}')) {
+        return !inner.is_empty()
+            && inner
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    }
+    false
 }
 
 fn sanitize_env_map(

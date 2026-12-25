@@ -251,13 +251,16 @@ fn evaluate(
 
     let observed_value = metric_of(current, &pred.metric);
 
+    // INV-RUN-01: Include `op` and `value` in Finding::id so distinct predicates on the same metric never collide.
     Some(Finding {
         id: sha256_hex(&format!(
-            "{}\u{1}{}\u{1}{}\u{1}{}",
+            "{}\u{1}{}\u{1}{}\u{1}{}\u{1}{}\u{1}{}",
             current.bot_id,
             pred.metric,
             current.subject,
-            pred.severity.as_str()
+            pred.severity.as_str(),
+            pred.op_str(),
+            pred.value.to_bits()
         ))[..32]
             .to_string(),
         bot_id: current.bot_id.clone(),
@@ -346,15 +349,17 @@ fn judge_with_history(
     history_lookup: &dyn Fn(&Observation, usize) -> Vec<Observation>,
     use_history_for_windows: bool,
 ) -> Vec<Finding> {
-    // Group by subject so window checks work per-entity.
-    let mut by_subject: Vec<(&str, Vec<&Observation>)> = Vec::new();
+    // O(N) grouping by `(source_id, subject)` (fixes INV-RUN-03 & O(N^2) Vec lookup).
+    let mut group_idx: std::collections::HashMap<(&str, &str), usize> = std::collections::HashMap::new();
+    let mut by_subject: Vec<((&str, &str), Vec<&Observation>)> = Vec::new();
     for obs in observations {
-        match by_subject
-            .iter_mut()
-            .find(|(s, _)| *s == obs.subject.as_str())
-        {
-            Some((_, list)) => list.push(obs),
-            None => by_subject.push((obs.subject.as_str(), vec![obs])),
+        let key = (obs.source_id.as_str(), obs.subject.as_str());
+        if let Some(&idx) = group_idx.get(&key) {
+            by_subject[idx].1.push(obs);
+        } else {
+            let idx = by_subject.len();
+            group_idx.insert(key, idx);
+            by_subject.push((key, vec![obs]));
         }
     }
 
@@ -471,11 +476,13 @@ fn synthesize_agent_alert_finding(obs: &Observation) -> Option<Finding> {
 }
 
 fn format_metric_num(v: f64) -> String {
+    let v = if v.abs() < 1e-9 { 0.0 } else { v };
     if (v - v.round()).abs() < 1e-9 && v.abs() < 1e15 {
         format!("{:.0}", v)
     } else {
         let s = format!("{v:.2}");
-        s.trim_end_matches('0').trim_end_matches('.').to_string()
+        let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+        if trimmed == "-0" { "0".to_string() } else { trimmed.to_string() }
     }
 }
 

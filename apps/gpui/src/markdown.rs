@@ -260,7 +260,7 @@ fn find_first_number(display: &str) -> Option<f64> {
             }
         }
         let slice: String = chars[start..j].iter().collect();
-        return slice.parse::<f64>().ok();
+        return slice.parse::<f64>().ok().filter(|n| n.is_finite());
     }
     None
 }
@@ -743,7 +743,8 @@ fn strip_trailing_hashes(input: &str) -> String {
     trimmed.to_string()
 }
 
-/// Convert a Markdown summary/excerpt into a clean single-line plain-text preview.
+/// Convert a Markdown summary/excerpt into a clean single-line plain-text preview
+/// in a single fast pass (no full-document `.replace()` allocations or 11-pass string churn).
 pub fn strip_markdown_excerpt(raw: Option<&str>) -> String {
     let Some(raw) = raw else {
         return String::new();
@@ -751,26 +752,90 @@ pub fn strip_markdown_excerpt(raw: Option<&str>) -> String {
     if raw.is_empty() {
         return String::new();
     }
-    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
-    for original in normalized.split('\n') {
-        let line = original.trim();
+    for original in raw.split('\n') {
+        let line = original.trim_end_matches('\r').trim();
         if line.is_empty() || line.starts_with("```") || is_hr(line) {
             continue;
         }
-        let mut work = strip_leading_heading(line).to_string();
-        work = strip_blockquote_prefix(&work).to_string();
-        work = strip_list_prefix(&work).to_string();
-        work = strip_task_marker(&work).to_string();
-        work = replace_images(&work);
-        work = replace_links(&work);
-        work = replace_code_spans(&work);
-        work = replace_marked(&work, &["**", "__"]);
-        work = replace_marked(&work, &["*", "_"]);
-        work = replace_marked(&work, &["~~"]);
-        work = strip_trailing_hashes(&work);
-        let collapsed = work.split_whitespace().collect::<Vec<_>>().join(" ");
-        if !collapsed.is_empty() {
-            return collapsed;
+        let s = strip_task_marker(strip_list_prefix(strip_blockquote_prefix(
+            strip_leading_heading(line),
+        )));
+        // Strip trailing ATX heading hashes (`### Title ###`) without allocating
+        let s = {
+            let t = s.trim_end();
+            let stripped = t.trim_end_matches('#');
+            if stripped.len() < t.len() && (stripped.is_empty() || stripped.ends_with([' ', '\t'])) {
+                stripped.trim_end()
+            } else {
+                t
+            }
+        };
+        // Single-pass inline markdown stripper + whitespace collapse
+        let bytes = s.as_bytes();
+        let mut out = String::with_capacity(s.len().min(200));
+        let mut i = 0usize;
+        let mut last_space = true;
+        let push_ch = |out: &mut String, last_space: &mut bool, ch: char| {
+            if ch.is_whitespace() {
+                if !*last_space {
+                    out.push(' ');
+                    *last_space = true;
+                }
+            } else {
+                out.push(ch);
+                *last_space = false;
+            }
+        };
+        while i < bytes.len() {
+            // Image `![alt](url)` or link `[label](url)`
+            if bytes[i] == b'!' && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+                if let Some(close_br) = s[i + 2..].find(']') {
+                    let after_br = i + 2 + close_br + 1;
+                    if after_br < bytes.len() && bytes[after_br] == b'(' {
+                        if let Some(close_p) = s[after_br + 1..].find(')') {
+                            for ch in s[i + 2..i + 2 + close_br].chars() {
+                                push_ch(&mut out, &mut last_space, ch);
+                            }
+                            i = after_br + 1 + close_p + 1;
+                            continue;
+                        }
+                    }
+                }
+            } else if bytes[i] == b'[' {
+                if let Some(close_br) = s[i + 1..].find(']') {
+                    let after_br = i + 1 + close_br + 1;
+                    if after_br < bytes.len() && bytes[after_br] == b'(' {
+                        if let Some(close_p) = s[after_br + 1..].find(')') {
+                            for ch in s[i + 1..i + 1 + close_br].chars() {
+                                push_ch(&mut out, &mut last_space, ch);
+                            }
+                            i = after_br + 1 + close_p + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+            // Strip inline code backticks & emphasis/strikethrough delimiters (`**`, `__`, `~~`, `*`, `_`, `` ` ``)
+            if matches!(bytes[i], b'`' | b'*' | b'~') {
+                i += 1;
+                continue;
+            }
+            if bytes[i] == b'_' {
+                // Only strip `_` when used as emphasis boundary (not snake_case identifiers)
+                let prev_alnum = i > 0 && bytes[i - 1].is_ascii_alphanumeric();
+                let next_alnum = i + 1 < bytes.len() && bytes[i + 1].is_ascii_alphanumeric();
+                if !(prev_alnum && next_alnum) {
+                    i += 1;
+                    continue;
+                }
+            }
+            let ch = s[i..].chars().next().unwrap();
+            push_ch(&mut out, &mut last_space, ch);
+            i += ch.len_utf8();
+        }
+        let trimmed = out.trim_end();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
         }
     }
     String::new()

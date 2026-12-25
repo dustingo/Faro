@@ -28,6 +28,8 @@ mod theme;
 mod tray;
 mod ui;
 mod views;
+#[cfg(test)]
+mod rearch_tests;
 
 use gpui::{prelude::*, Bounds, KeyBinding, Menu, MenuItem, OsAction, WindowBounds, WindowOptions, px, size};
 use gpui_component::input::{Copy, Cut, Paste, Redo, SelectAll, Undo};

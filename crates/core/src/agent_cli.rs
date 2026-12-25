@@ -805,8 +805,8 @@ pub fn remove_pi_session_file(path: &Path) {
 }
 
 /// Minimum age before an unreferenced `pi` session file may be garbage-collected.
-/// Kept well above the 1800s max `agent_timeout` so in-flight runs cannot be evicted.
-pub const ORPHAN_PI_SESSION_MIN_AGE: Duration = Duration::from_secs(3600);
+/// Kept above the 24h (86400s) Bot timeout cap so long-running sessions cannot be evicted (INV-AGENT-01).
+pub const ORPHAN_PI_SESSION_MIN_AGE: Duration = Duration::from_secs(90_000);
 
 /// Removes orphaned `pi-session-*.jsonl` files in `<data_dir>/sessions/pi/` and legacy
 /// `<data_dir>/runs/<bot>/<date>/` directories that are no longer referenced by any `bot_runs` row
@@ -1110,7 +1110,7 @@ fn redact_json_value(v: &mut Value, clean: &dyn Fn(&str) -> String) {
     match v {
         Value::Object(m) => {
             for (k, val) in m {
-                if crate::privacy::sensitive(k) && val.is_string() {
+                if crate::privacy::sensitive(k) && !val.is_null() {
                     *val = Value::String("[REDACTED]".into());
                 } else {
                     redact_json_value(val, clean);
@@ -1206,12 +1206,11 @@ fn cli_failure_detail(cli_id: &str, stderr: &str, stdout: &str) -> String {
             "CLI 没有返回错误详情。".to_string()
         }
     };
-    let re = regex::Regex::new(r"(https?://[^\s?]+)\?[^\s]+").ok();
-    let cleaned = match re {
-        Some(r) => r.replace_all(&raw, "$1").into_owned(),
-        None => raw,
-    };
-    cleaned.chars().take(500).collect()
+    static URL_QUERY_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = URL_QUERY_RE.get_or_init(|| regex::Regex::new(r"(https?://[^\s?]+)\?[^\s]+").unwrap());
+    let stripped = re.replace_all(&raw, "$1");
+    // INV-AGENT-02: Redact secrets BEFORE truncating to 500 chars so crossing secrets never leak.
+    crate::privacy::text(&stripped).chars().take(500).collect()
 }
 
 // Restricted Claude ignores settings files. Forward only the user's paired
@@ -1343,10 +1342,22 @@ fn emit_session_ready(
     );
 }
 
+/// O(1) tail whitespace compaction: slices at most `~(max_chars * 4 + 128)` trailing UTF-8 bytes
+/// before splitting whitespace, avoiding O(N^2) rescans on growing 500KB streaming buffers.
 fn tail_clip_compact(raw: &str, max_chars: usize) -> String {
-    let compact = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let tail_budget = max_chars.saturating_mul(4).saturating_add(128);
+    let (clipped_prefix, slice) = if raw.len() > tail_budget {
+        let mut start = raw.len() - tail_budget;
+        while start < raw.len() && !raw.is_char_boundary(start) {
+            start += 1;
+        }
+        (true, &raw[start..])
+    } else {
+        (false, raw)
+    };
+    let compact = slice.split_whitespace().collect::<Vec<_>>().join(" ");
     let count = compact.chars().count();
-    if count <= max_chars {
+    if !clipped_prefix && count <= max_chars {
         compact
     } else {
         let skip = count.saturating_sub(max_chars.saturating_sub(1));
@@ -1528,7 +1539,12 @@ pub async fn execute_cli(req: CliExecRequest<'_>) -> anyhow::Result<CliExecResul
     let stderr_progress = !req.text_only && !stream_json;
     let progress_for_err = req.progress.clone();
     let bot_id_for_err = req.bot_id.to_string();
-    let stderr_secrets = cli_env.clone();
+    let stderr_redactor = crate::privacy::Redactor::new(
+        cli_env
+            .iter()
+            .filter(|(k, _)| crate::privacy::sensitive(k))
+            .map(|(_, v)| v.as_str()),
+    );
     let stderr_task = child.stderr.take().map(|err| {
         tokio::spawn(async move {
             let mut buf = String::new();
@@ -1537,13 +1553,7 @@ pub async fn execute_cli(req: CliExecRequest<'_>) -> anyhow::Result<CliExecResul
                 .checked_sub(Duration::from_secs(1))
                 .unwrap_or_else(std::time::Instant::now);
             while let Ok(Some(line)) = lines.next_line().await {
-                let line = crate::privacy::output(
-                    &line,
-                    stderr_secrets
-                        .iter()
-                        .filter(|(k, _)| crate::privacy::sensitive(k))
-                        .map(|(_, v)| v.as_str()),
-                );
+                let line = stderr_redactor.redact(&line);
                 if buf.len() < 256 * 1024 {
                     buf.push_str(&line);
                     buf.push('\n');

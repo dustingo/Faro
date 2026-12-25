@@ -264,12 +264,16 @@ impl Bridge {
             move |paths| {
                 let db = Database::open(&paths.db_path).map_err(|e| e.to_string())?;
                 ensure_initialized(&db, paths).map_err(|e| e.to_string())?;
-                let _ = faro_core::agent_cli::remove_legacy_explore_files(&paths.data_dir);
-                let _ = faro_core::agent_cli::cleanup_orphaned_pi_sessions(
-                    &db,
-                    &paths.data_dir,
-                    faro_core::agent_cli::ORPHAN_PI_SESSION_MIN_AGE,
-                );
+                // Run disk cleanup ONCE per process launch instead of on every bootstrap/chain hop.
+                static STARTUP_CLEANED: std::sync::Once = std::sync::Once::new();
+                STARTUP_CLEANED.call_once(|| {
+                    let _ = faro_core::agent_cli::remove_legacy_explore_files(&paths.data_dir);
+                    let _ = faro_core::agent_cli::cleanup_orphaned_pi_sessions(
+                        &db,
+                        &paths.data_dir,
+                        faro_core::agent_cli::ORPHAN_PI_SESSION_MIN_AGE,
+                    );
+                });
                 let bots = workspace_bots(&db)?;
                 let schedules = list_schedules_with_next(&db).map_err(|e| e.to_string())?;
                 let settings = db.get_settings().map_err(|e| e.to_string())?;
@@ -342,17 +346,20 @@ impl Bridge {
                 let db = Database::open(&paths.db_path).map_err(|e| e.to_string())?;
                 ensure_initialized(&db, paths).map_err(|e| e.to_string())?;
                 let now_iso = format_local_sec(local_now());
-                let mut final_id = slugify_id(&req.id, &req.name, "bot");
-                if db
-                    .get_bot(&final_id)
-                    .map_err(|e| e.to_string())?
-                    .is_some()
-                {
-                    let suffix = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_secs() % 10000)
-                        .unwrap_or(1);
-                    final_id = format!("{final_id}_{suffix}");
+                let base_id = slugify_id(&req.id, &req.name, "bot");
+                let mut final_id = base_id.clone();
+                // TLA+ verified (`CreateBotAtomicity.tla`): loop until truly unique ID (never overwrite same-second collision)
+                // and validate chain trigger BEFORE writing to DB (never expose invalid bot or delete pre-existing bot).
+                let mut suffix_seq: u32 = 2;
+                while db.get_bot(&final_id).map_err(|e| e.to_string())?.is_some() {
+                    final_id = format!("{base_id}_{suffix_seq}");
+                    suffix_seq = suffix_seq.saturating_add(1);
+                }
+                if let Some(trigger) = req.config.chain_trigger.as_ref() {
+                    if trigger.enabled {
+                        validate_chain_trigger(&db, &final_id, trigger)
+                            .map_err(|e| e.to_string())?;
+                    }
                 }
                 let bot = db
                     .upsert_bot_with_spec(
@@ -366,14 +373,6 @@ impl Bridge {
                         &now_iso,
                     )
                     .map_err(|e| e.to_string())?;
-                if let Some(trigger) = req.config.chain_trigger.as_ref() {
-                    if trigger.enabled {
-                        if let Err(err) = validate_chain_trigger(&db, &bot.id, trigger) {
-                            let _ = db.delete_bot(&bot.id, &now_iso);
-                            return Err(err.to_string());
-                        }
-                    }
-                }
                 let bots = workspace_bots(&db)?;
                 scheduler.wake();
                 Ok(BotMutatedPayload { bot, bots })
