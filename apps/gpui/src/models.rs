@@ -62,6 +62,7 @@ impl crate::comparison::NoticeEntry for RunEntry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CenterMode {
     Bot { bot_id: String },
+    BotBuilder,
     Inbox,
     Overview,
     Automations,
@@ -72,11 +73,76 @@ impl CenterMode {
     pub fn kind(&self) -> &'static str {
         match self {
             CenterMode::Bot { .. } => "bot",
+            CenterMode::BotBuilder => "bot_builder",
             CenterMode::Inbox => "inbox",
             CenterMode::Overview => "overview",
             CenterMode::Automations => "automations",
             CenterMode::Settings => "settings",
         }
+    }
+}
+
+pub const BUILDER_RUN_ID: i64 = -2;
+
+#[derive(Debug, Clone)]
+pub enum BuilderBundleStatus {
+    Idle,
+    Checking,
+    Ready {
+        bundle: faro_core::BotExportBundle,
+        preview: faro_core::ImportPreview,
+    },
+    Error(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct BotBuilderState {
+    pub selected_model: Option<FollowUpModel>,
+    pub work_dir: Option<std::path::PathBuf>,
+    pub bundle_stamp: Option<(u64, std::time::SystemTime)>,
+    pub bundle_status: BuilderBundleStatus,
+    pub bundle_dirty_since_import: bool,
+    pub importing: bool,
+    pub imported_bot_ids: Vec<String>,
+    pub imported_schedule_ids: Vec<String>,
+    pub bot_remaps: std::collections::HashMap<String, String>,
+    pub schedule_remaps: std::collections::HashMap<String, String>,
+    pub last_import_warnings: Vec<String>,
+    pub details_expanded: bool,
+}
+
+impl Default for BotBuilderState {
+    fn default() -> Self {
+        Self {
+            selected_model: None,
+            work_dir: None,
+            bundle_stamp: None,
+            bundle_status: BuilderBundleStatus::Idle,
+            bundle_dirty_since_import: false,
+            importing: false,
+            imported_bot_ids: Vec::new(),
+            imported_schedule_ids: Vec::new(),
+            bot_remaps: std::collections::HashMap::new(),
+            schedule_remaps: std::collections::HashMap::new(),
+            last_import_warnings: Vec::new(),
+            details_expanded: false,
+        }
+    }
+}
+
+impl BotBuilderState {
+    pub fn reset_session(&mut self) {
+        self.work_dir = None;
+        self.bundle_stamp = None;
+        self.bundle_status = BuilderBundleStatus::Idle;
+        self.bundle_dirty_since_import = false;
+        self.importing = false;
+        self.imported_bot_ids.clear();
+        self.imported_schedule_ids.clear();
+        self.bot_remaps.clear();
+        self.schedule_remaps.clear();
+        self.last_import_warnings.clear();
+        self.details_expanded = false;
     }
 }
 

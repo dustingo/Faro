@@ -510,6 +510,7 @@ impl AppState {
         match effective_center {
             CenterMode::Inbox => views::inbox::render_inbox(self, window, cx),
             CenterMode::Overview => views::overview::render_overview(self, window, cx),
+            CenterMode::BotBuilder => views::bot_builder::render_bot_builder(self, window, cx),
             CenterMode::Bot { bot_id } => {
                 let bot = self
                     .bots
@@ -584,7 +585,7 @@ impl Render for AppState {
 
         let content = self.render_main_content(&effective_center, window, cx);
         let content_el: AnyElement =
-            if matches!(effective_center, CenterMode::Inbox) {
+            if matches!(effective_center, CenterMode::Inbox | CenterMode::BotBuilder) {
                 div()
                     .flex()
                     .flex_1()
@@ -775,6 +776,7 @@ impl Render for AppState {
                 .unwrap_or_else(|| t(self.language, "Bot").to_string()),
             CenterMode::Inbox => t_en(self.language, "收件箱", "Inbox"),
             CenterMode::Overview => t_en(self.language, "数据概览", "Overview"),
+            CenterMode::BotBuilder => t_en(self.language, "AI 创建工作台", "AI Bot Builder"),
             CenterMode::Automations => t(self.language, "定时计划"),
             CenterMode::Settings => t_en(self.language, "全局设置", "Settings"),
         };

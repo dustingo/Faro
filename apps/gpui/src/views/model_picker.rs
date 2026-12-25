@@ -156,6 +156,27 @@ impl AppState {
                     runtime.is_some(),
                 )
             }
+            ModelPickerTarget::BotBuilder => {
+                let selected = self.resolved_builder_model();
+                let cli = selected.as_ref().map(|m| m.cli_id.clone());
+                let model = selected.as_ref().map(|m| m.model.clone()).unwrap_or_default();
+                let rid = selected
+                    .as_ref()
+                    .and_then(|m| m.runtime_id.clone())
+                    .unwrap_or_default();
+                let label = selected
+                    .as_ref()
+                    .and_then(|m| {
+                        self.settings.as_ref().and_then(|s| {
+                            s.agent_runtimes
+                                .iter()
+                                .find(|r| r.id == m.runtime_id.clone().unwrap_or_default())
+                                .map(|r| r.name.clone())
+                        })
+                    })
+                    .unwrap_or_default();
+                (cli, model, rid, label, selected.is_some())
+            }
             ModelPickerTarget::FollowUp { run_id, .. }
             | ModelPickerTarget::TerminalModel { run_id } => {
                 let selected = self
@@ -286,6 +307,59 @@ impl AppState {
                     }
                 }
                 self.remember_model(&local);
+            }
+            ModelPickerTarget::BotBuilder => {
+                let fu = FollowUpModel {
+                    cli_id: cli.id.clone(),
+                    model: model_id,
+                    command: cli.command.clone(),
+                    runtime_id: if runtime_id.is_empty() {
+                        None
+                    } else {
+                        Some(runtime_id)
+                    },
+                };
+                self.bot_builder.selected_model = Some(fu.clone());
+                self.prefs.set_last_follow_up(&fu);
+                self.save_prefs();
+                let builder_active = self
+                    .terminal_dock
+                    .as_ref()
+                    .is_some_and(|d| d.run_id == BUILDER_RUN_ID);
+                if builder_active {
+                    self.terminal_confirm_action(
+                        t_en(self.language, "切换模型", "Switch model"),
+                        ConfirmAction::TerminalSwitchModel {
+                            run_id: BUILDER_RUN_ID,
+                            model: fu,
+                            anchor: None,
+                        },
+                        cx,
+                    );
+                } else {
+                    let other_running = self.terminal_dock.as_ref().is_some_and(|d| {
+                        d.run_id != BUILDER_RUN_ID
+                            && matches!(d.status, TerminalStatus::Starting | TerminalStatus::Running)
+                    });
+                    if other_running {
+                        let lang = self.language;
+                        self.confirm_dialog = Some(ConfirmDialogState {
+                            title: t_en(lang, "切换至 AI 创建", "Switch to AI Builder"),
+                            message: t_en(
+                                lang,
+                                "当前追问终端将停止。",
+                                "The active follow-up terminal will stop.",
+                            ),
+                            confirm_label: t_en(lang, "切换", "Switch"),
+                            danger: false,
+                            action: ConfirmAction::TerminalRestart {
+                                run_id: BUILDER_RUN_ID,
+                            },
+                        });
+                    } else {
+                        self.start_builder_session(None, cx);
+                    }
+                }
             }
             ModelPickerTarget::FollowUp {
                 run_id,
@@ -423,11 +497,14 @@ impl AppState {
                     submit_question: Some(_),
                     ..
                 } => t_en(lang, "选择模型并发送", "Select a model and send"),
+                ModelPickerTarget::BotBuilder => t_en(lang, "选择 Agent", "Select Agent"),
                 _ => t_en(lang, "选择模型", "Select a model"),
             };
             let is_followup = matches!(
                 picker.target,
-                ModelPickerTarget::FollowUp { .. } | ModelPickerTarget::TerminalModel { .. }
+                ModelPickerTarget::FollowUp { .. }
+                    | ModelPickerTarget::TerminalModel { .. }
+                    | ModelPickerTarget::BotBuilder
             );
             let visible_clis: Vec<DetectedAgentCli> = if is_followup {
                 clis.iter()

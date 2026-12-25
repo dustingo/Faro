@@ -412,7 +412,13 @@ pub fn render_rail(
     let hidden_followup_dock = app
         .terminal_dock
         .as_ref()
-        .filter(|_| app.dock_visible_for_current().is_none())
+        .filter(|d| {
+            if d.run_id == BUILDER_RUN_ID {
+                !matches!(app.center, CenterMode::BotBuilder)
+            } else {
+                app.dock_visible_for_current().is_none()
+            }
+        })
         .cloned();
 
     let update_available_ver = app
@@ -435,7 +441,27 @@ pub fn render_rail(
                 crate::models::TerminalStatus::Starting | crate::models::TerminalStatus::Running
             );
             let dot_color = if is_live { pal.ok } else { pal.ink_muted };
-            let sub = if dock.run_time.is_empty() {
+            let is_builder = dock.run_id == BUILDER_RUN_ID;
+            let pill_title = if is_builder {
+                t_en(lang, "AI 创建 · 返回", "AI Builder · Return")
+            } else {
+                t_en(lang, "AI 追问进行中 · 返回", "Follow-up active · Return")
+            };
+            let sub = if is_builder {
+                if !app.bot_builder.imported_bot_ids.is_empty()
+                    && app.bot_builder.bundle_dirty_since_import
+                {
+                    t_en(lang, "待更新", "Update ready").to_string()
+                } else if matches!(
+                    app.bot_builder.bundle_status,
+                    BuilderBundleStatus::Ready { .. }
+                ) && app.bot_builder.imported_bot_ids.is_empty()
+                {
+                    t_en(lang, "待导入", "Ready").to_string()
+                } else {
+                    dock.cli_id.clone()
+                }
+            } else if dock.run_time.is_empty() {
                 dock.bot_name.clone()
             } else {
                 format!("{} · {}", dock.bot_name, dock.run_time)
@@ -486,7 +512,7 @@ pub fn render_rail(
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(pal.ink)
                                             .truncate()
-                                            .child(t_en(lang, "AI 追问进行中 · 返回", "Follow-up active · Return")),
+                                            .child(pill_title),
                                     )
                                     .child(
                                         div()

@@ -44,6 +44,7 @@ impl InputRef {
 pub enum ModelPickerTarget {
     BotAgent { bot_id: String },
     CreateAgent,
+    BotBuilder,
     FollowUp { run_id: i64, submit_question: Option<String> },
     TerminalModel { run_id: i64 },
 }
@@ -332,6 +333,7 @@ pub struct AppState {
     pub create_draft: Option<CreateDraft>,
     pub import_modal: Option<ImportModalState>,
     pub edit_draft: Option<EditBotDraft>,
+    pub bot_builder: BotBuilderState,
     pub terminal_dock: Option<TerminalDockState>,
     pub terminal_ui: Rc<RefCell<crate::terminal::TerminalUi>>,
     pub terminal_focus: FocusHandle,
@@ -522,6 +524,7 @@ impl AppState {
             create_draft: None,
             import_modal: None,
             edit_draft: None,
+            bot_builder: BotBuilderState::default(),
             terminal_dock: None,
             terminal_ui,
             terminal_focus,
@@ -672,7 +675,9 @@ impl AppState {
         // Elapsed & terminal dirty ticker (sleeps on activity_wake_rx when idle)
         cx.spawn(async move |this, cx| loop {
             let active = this.update(cx, |this, _| {
-                !this.running_bots.is_empty() || this.terminal_dock.is_some()
+                !this.running_bots.is_empty()
+                    || this.terminal_dock.is_some()
+                    || this.bot_builder.work_dir.is_some()
             });
             match active {
                 Ok(true) => {
@@ -684,6 +689,7 @@ impl AppState {
                         let has_running = !this.running_bots.is_empty();
                         let term_dirty = this.terminal_dock.is_some()
                             && this.terminal_ui.borrow_mut().take_dirty();
+                        this.poll_builder_bundle_if_needed();
                         if has_running {
                             cx.notify();
                         }
@@ -1109,6 +1115,108 @@ impl AppState {
                     }
                 }
             },
+            BridgeEvent::BuilderBundleInspected { stamp, result } => {
+                effects.sync_tray = false;
+                if self.bot_builder.bundle_stamp != Some(stamp) {
+                    return effects;
+                }
+                match result {
+                    Ok(Some((bundle, preview))) => {
+                        if !self.bot_builder.imported_bot_ids.is_empty() {
+                            self.bot_builder.bundle_dirty_since_import = true;
+                        }
+                        self.bot_builder.bundle_status =
+                            BuilderBundleStatus::Ready { bundle, preview };
+                    }
+                    Ok(None) => {
+                        self.bot_builder.bundle_status = BuilderBundleStatus::Idle;
+                    }
+                    Err(err) => {
+                        self.bot_builder.bundle_status = BuilderBundleStatus::Error(err);
+                    }
+                }
+            }
+            BridgeEvent::BuilderBundleCommitted { stamp, result } => {
+                self.bot_builder.importing = false;
+                match result {
+                    Ok(payload) => {
+                        let was_update = !self.bot_builder.imported_bot_ids.is_empty();
+                        self.bots = payload.bots;
+                        self.schedules = payload.schedules;
+                        self.touch_data();
+                        self.bridge.refresh_entries();
+                        let outcome = payload.outcome;
+                        let count = outcome.imported_bot_ids.len();
+                        for (orig, target) in outcome.id_remaps {
+                            self.bot_builder.bot_remaps.insert(orig, target);
+                        }
+                        for (orig, target) in outcome.schedule_id_remaps {
+                            self.bot_builder.schedule_remaps.insert(orig, target);
+                        }
+                        for id in outcome.imported_bot_ids {
+                            if !self.bot_builder.imported_bot_ids.contains(&id) {
+                                self.bot_builder.imported_bot_ids.push(id);
+                            }
+                        }
+                        for sid in outcome.imported_schedule_ids {
+                            if !self.bot_builder.imported_schedule_ids.contains(&sid) {
+                                self.bot_builder.imported_schedule_ids.push(sid);
+                            }
+                        }
+                        self.bot_builder.last_import_warnings = outcome.warnings.clone();
+                        self.bot_builder.bundle_dirty_since_import = false;
+                        if stamp.is_some() {
+                            self.bot_builder.bundle_stamp = stamp;
+                        }
+                        // Refresh preview flags (`will_update`) immediately for the new scoped IDs.
+                        if let Some(work_dir) = self.bot_builder.work_dir.clone() {
+                            if let Some(st) = self.bot_builder.bundle_stamp {
+                                let allowed_bots: HashSet<String> =
+                                    self.bot_builder.imported_bot_ids.iter().cloned().collect();
+                                let allowed_schs: HashSet<String> = self
+                                    .bot_builder
+                                    .imported_schedule_ids
+                                    .iter()
+                                    .cloned()
+                                    .collect();
+                                self.bridge.inspect_builder_bundle(
+                                    work_dir.join(faro_core::bot_builder::BUILDER_BUNDLE_FILENAME),
+                                    st,
+                                    allowed_bots,
+                                    allowed_schs,
+                                    self.bot_builder.bot_remaps.clone(),
+                                    self.bot_builder.schedule_remaps.clone(),
+                                );
+                            }
+                        }
+                        let warn_suffix = if outcome.warnings.is_empty() {
+                            String::new()
+                        } else if self.language == UiLanguage::En {
+                            format!(" ({} warning(s))", outcome.warnings.len())
+                        } else {
+                            format!("（{} 条提示）", outcome.warnings.len())
+                        };
+                        let msg = if self.language == UiLanguage::En {
+                            if was_update {
+                                format!("Updated {count} Bot(s) in place{warn_suffix}")
+                            } else {
+                                format!("Imported {count} Bot(s){warn_suffix}")
+                            }
+                        } else if was_update {
+                            format!("已原地更新 {count} 个 Bot{warn_suffix}")
+                        } else {
+                            format!("已导入 {count} 个 Bot{warn_suffix}")
+                        };
+                        self.toast(msg);
+                    }
+                    Err(err) => {
+                        self.toast(format!(
+                            "{}：{err}",
+                            crate::i18n::t_en(self.language, "应用配置失败", "Apply failed")
+                        ));
+                    }
+                }
+            }
             BridgeEvent::RunDeleted { bot_id, result } => match result {
                 Ok(payload) => {
                     self.bots = payload.bots;

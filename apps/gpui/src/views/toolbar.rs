@@ -34,6 +34,7 @@ pub fn render_toolbar(app: &AppState, window: &mut gpui::Window, cx: &mut Contex
         match effective_center {
             CenterMode::Inbox => t_en(lang, "收件箱", "Inbox"),
             CenterMode::Overview => t_en(lang, "数据概览", "Overview"),
+            CenterMode::BotBuilder => t_en(lang, "AI 创建工作台", "AI Bot Builder"),
             CenterMode::Automations => t(lang, "定时计划"),
             CenterMode::Settings => t_en(lang, "设置", "Settings"),
             CenterMode::Bot { .. } => "Faro".to_string(),
@@ -57,6 +58,8 @@ pub fn render_toolbar(app: &AppState, window: &mut gpui::Window, cx: &mut Contex
             },
             30.,
         ));
+    } else if matches!(effective_center, CenterMode::BotBuilder) {
+        title_row = title_row.child(icons::icon("spark", 19., pal.sky));
     }
     title_row = title_row.child(
         div()

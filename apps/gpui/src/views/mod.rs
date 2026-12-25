@@ -1,3 +1,4 @@
+pub mod bot_builder;
 pub mod chain_stage;
 pub mod command_palette;
 pub mod compare;

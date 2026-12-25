@@ -16,6 +16,7 @@ use crate::ui;
 enum PaletteChoice {
     Inbox,
     Overview,
+    BotBuilder,
     NewBot,
     ImportBots,
     Automations,
@@ -39,6 +40,11 @@ fn base_choices(app: &AppState, query: &str) -> Vec<(String, PaletteChoice, Stri
             t_en(lang, "数据概览", "Overview"),
             PaletteChoice::Overview,
             "⌘4".into(),
+        ),
+        (
+            t_en(lang, "用 AI 创建 Bot", "Build Bot with AI"),
+            PaletteChoice::BotBuilder,
+            String::new(),
         ),
         (t(lang, "新建 Bot"), PaletteChoice::NewBot, "⌘N".into()),
         (
@@ -183,6 +189,7 @@ impl AppState {
         match choice {
             PaletteChoice::Inbox => self.navigate(CenterMode::Inbox, cx),
             PaletteChoice::Overview => self.navigate(CenterMode::Overview, cx),
+            PaletteChoice::BotBuilder => self.open_bot_builder(cx),
             PaletteChoice::NewBot => self.open_create_bot_modal_request(cx),
             PaletteChoice::ImportBots => self.open_import_bots_modal(cx),
             PaletteChoice::Automations => self.navigate(CenterMode::Automations, cx),

@@ -16,7 +16,7 @@ use crate::theme::{self};
 use crate::ui;
 use crate::views::model_picker::model_name;
 
-fn make_session_id() -> String {
+pub(crate) fn make_session_id() -> String {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
@@ -293,6 +293,8 @@ impl AppState {
             runtime_id: model.runtime_id,
             question,
             direct_session: None,
+            is_builder: false,
+            available_clis: Vec::new(),
             cols,
             rows,
         });
@@ -302,7 +304,7 @@ impl AppState {
         cx.notify();
     }
 
-    fn dispose_terminal_sessions(&mut self) {
+    pub(crate) fn dispose_terminal_sessions(&mut self) {
         if let Some(dock) = self.terminal_dock.clone() {
             if let Some(sid) = dock.session_id.as_ref() {
                 self.bridge.pty_close(sid);
@@ -349,6 +351,8 @@ impl AppState {
             runtime_id: dock.runtime_id.clone(),
             question,
             direct_session: dock.direct_session.clone(),
+            is_builder: false,
+            available_clis: Vec::new(),
             cols,
             rows,
         });
@@ -373,6 +377,20 @@ impl AppState {
             self.follow_up_questions.insert(run_id, dock.question.clone());
         } else if run_id > 0 {
             self.follow_up_questions.remove(&run_id);
+        }
+        if run_id == BUILDER_RUN_ID {
+            let first_bot = self.bot_builder.imported_bot_ids.first().cloned();
+            self.bot_builder.reset_session();
+            self.terminal_dock = None;
+            if matches!(self.center, CenterMode::BotBuilder) {
+                if let Some(bid) = first_bot.filter(|id| self.bots.iter().any(|b| b.id == *id)) {
+                    self.navigate(CenterMode::Bot { bot_id: bid }, cx);
+                } else {
+                    self.navigate(CenterMode::Inbox, cx);
+                }
+            }
+            cx.notify();
+            return;
         }
         self.terminal_dock = None;
         if self.selected_snapshot.as_ref().map(|r| r.id) == Some(run_id)
@@ -486,6 +504,8 @@ impl AppState {
             runtime_id,
             question: None,
             direct_session: Some(sess),
+            is_builder: false,
+            available_clis: Vec::new(),
             cols,
             rows,
         });
@@ -508,6 +528,11 @@ impl AppState {
         }
         self.pending_focus_terminal = true;
 
+        if dock.run_id == BUILDER_RUN_ID {
+            self.navigate(CenterMode::BotBuilder, cx);
+            self.pending_focus_terminal = true;
+            return;
+        }
         if dock.run_id <= 0 {
             self.remember_non_settings_center();
             self.center = CenterMode::Bot {
@@ -574,7 +599,7 @@ impl AppState {
         let Some(dock) = self.terminal_dock.as_mut() else {
             return false;
         };
-        if dock.layout == TerminalLayout::Fold {
+        if dock.run_id == BUILDER_RUN_ID || dock.layout == TerminalLayout::Fold {
             return false;
         }
         dock.layout = TerminalLayout::Fold;
@@ -583,10 +608,24 @@ impl AppState {
     }
 
     pub fn restart_terminal(&mut self, run_id: i64, cx: &mut Context<Self>) {
+        if run_id == BUILDER_RUN_ID {
+            self.start_builder_session(None, cx);
+            return;
+        }
         self.relaunch_terminal(run_id, None, cx);
     }
 
     pub fn apply_terminal_model(&mut self, run_id: i64, model: FollowUpModel, cx: &mut Context<Self>) {
+        if run_id == BUILDER_RUN_ID {
+            self.bot_builder.selected_model = Some(model.clone());
+            if let Some(d) = self.terminal_dock.as_mut().filter(|d| d.run_id == BUILDER_RUN_ID) {
+                d.cli_id = model.cli_id;
+                d.model = model.model;
+                d.runtime_id = model.runtime_id;
+            }
+            self.start_builder_session(None, cx);
+            return;
+        }
         let Some(dock) = self.terminal_dock.as_mut() else {
             return;
         };
@@ -674,9 +713,22 @@ impl AppState {
                 if dock.status == TerminalStatus::Starting
                     && dock.session_id.as_deref() == Some(payload.session_id.as_str())
                 {
+                    let work_dir = payload.work_dir.clone();
                     dock.status = TerminalStatus::Running;
                     dock.session_id = Some(payload.session_id);
                     dock.resumed = Some(payload.resumed);
+                    if run_id == BUILDER_RUN_ID {
+                        self.bot_builder.work_dir = Some(std::path::PathBuf::from(work_dir));
+                        self.bot_builder.bundle_stamp = None;
+                        self.bot_builder.bundle_status = BuilderBundleStatus::Idle;
+                        self.bot_builder.bundle_dirty_since_import = false;
+                        self.bot_builder.imported_bot_ids.clear();
+                        self.bot_builder.imported_schedule_ids.clear();
+                        self.bot_builder.bot_remaps.clear();
+                        self.bot_builder.schedule_remaps.clear();
+                        self.bot_builder.last_import_warnings.clear();
+                        self.wake_activity_ticker();
+                    }
                 } else {
                     self.bridge.pty_close(&payload.session_id);
                 }
@@ -692,6 +744,9 @@ impl AppState {
     }
 
     pub fn schedule_terminal_cleanup(&mut self, run_id: i64, cx: &mut Context<Self>) {
+        if run_id == BUILDER_RUN_ID {
+            return;
+        }
         delay(cx, 60_000, move |this, cx| {
             let current_id = this
                 .active_bot()
@@ -714,6 +769,9 @@ impl AppState {
 
     pub fn dock_visible_for_current(&self) -> Option<TerminalDockState> {
         let dock = self.terminal_dock.clone()?;
+        if dock.run_id == BUILDER_RUN_ID {
+            return None;
+        }
         let bot = self.active_bot()?;
         if dock.bot_id != bot.id || dock.layout == TerminalLayout::Fold {
             return None;

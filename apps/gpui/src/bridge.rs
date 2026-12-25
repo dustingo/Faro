@@ -95,8 +95,17 @@ pub struct PtySpawnRequest {
     pub runtime_id: Option<String>,
     pub question: Option<String>,
     pub direct_session: Option<faro_core::agent_cli::RunCliSession>,
+    pub is_builder: bool,
+    pub available_clis: Vec<DetectedAgentCli>,
     pub cols: u16,
     pub rows: u16,
+}
+
+#[derive(Debug, Clone)]
+pub struct BuilderCommitPayload {
+    pub bots: Vec<BotRecord>,
+    pub schedules: Vec<ScheduleRecord>,
+    pub outcome: faro_core::ImportOutcome,
 }
 
 #[derive(Debug, Clone)]
@@ -124,6 +133,14 @@ pub enum BridgeEvent {
     AllRunsMarkedRead { bot_id: Option<String>, result: Result<usize, String> },
     BotsExported(Result<(String, usize, usize), String>),
     BotsImported(Result<faro_core::ImportOutcome, String>),
+    BuilderBundleInspected {
+        stamp: (u64, std::time::SystemTime),
+        result: Result<Option<(faro_core::BotExportBundle, faro_core::ImportPreview)>, String>,
+    },
+    BuilderBundleCommitted {
+        stamp: Option<(u64, std::time::SystemTime)>,
+        result: Result<BuilderCommitPayload, String>,
+    },
     RunDeleted { bot_id: String, result: Result<BotRunsMutatedPayload, String> },
     RunsCleared { bot_id: String, result: Result<BotRunsMutatedPayload, String> },
     SchedulesUpdated(Result<Vec<ScheduleRecord>, String>),
@@ -626,6 +643,68 @@ impl Bridge {
                 faro_core::import_bots(&db, &bundle, overwrite).map_err(|e| e.to_string())
             },
             BridgeEvent::BotsImported,
+        );
+    }
+
+    pub fn inspect_builder_bundle(
+        &self,
+        bundle_path: PathBuf,
+        stamp: (u64, std::time::SystemTime),
+        allowed_overwrite_bots: std::collections::HashSet<String>,
+        allowed_overwrite_schedules: std::collections::HashSet<String>,
+        prior_bot_remaps: HashMap<String, String>,
+        prior_schedule_remaps: HashMap<String, String>,
+    ) {
+        self.spawn_db_task(
+            move |paths| {
+                let db = Database::open(&paths.db_path).map_err(|e| e.to_string())?;
+                faro_core::bot_builder::inspect_builder_bundle(
+                    &db,
+                    &bundle_path,
+                    &allowed_overwrite_bots,
+                    &allowed_overwrite_schedules,
+                    &prior_bot_remaps,
+                    &prior_schedule_remaps,
+                )
+                .map_err(|e| format!("{e:#}"))
+            },
+            move |result| BridgeEvent::BuilderBundleInspected { stamp, result },
+        );
+    }
+
+    pub fn commit_builder_bundle(
+        &self,
+        bundle: faro_core::BotExportBundle,
+        stamp: Option<(u64, std::time::SystemTime)>,
+        allowed_overwrite_bots: std::collections::HashSet<String>,
+        allowed_overwrite_schedules: std::collections::HashSet<String>,
+        prior_bot_remaps: HashMap<String, String>,
+        prior_schedule_remaps: HashMap<String, String>,
+    ) {
+        let scheduler = self.scheduler.clone();
+        self.spawn_db_task(
+            move |paths| {
+                let db = Database::open(&paths.db_path).map_err(|e| e.to_string())?;
+                let outcome = faro_core::import_bots_scoped(
+                    &db,
+                    &bundle,
+                    false,
+                    &allowed_overwrite_bots,
+                    &allowed_overwrite_schedules,
+                    &prior_bot_remaps,
+                    &prior_schedule_remaps,
+                )
+                .map_err(|e| format!("{e:#}"))?;
+                scheduler.wake();
+                let bots = workspace_bots(&db)?;
+                let schedules = list_schedules_with_next(&db).map_err(|e| e.to_string())?;
+                Ok(BuilderCommitPayload {
+                    bots,
+                    schedules,
+                    outcome,
+                })
+            },
+            move |result| BridgeEvent::BuilderBundleCommitted { stamp, result },
         );
     }
 
@@ -1202,20 +1281,6 @@ async fn spawn_pty_inner(
         }
     }
     let db = Database::open(&paths.db_path).map_err(|e| e.to_string())?;
-    let run = if req.direct_session.is_none() {
-        Some(
-            db.get_bot_run(&req.bot_id, req.run_id)
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| "这条运行记录已不存在".to_string())?,
-        )
-    } else {
-        None
-    };
-    let bot = db
-        .get_bot(&req.bot_id)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "Bot 已删除".to_string())?;
-    let bot_name = bot.name.clone();
     let settings = db.get_settings().map_err(|e| e.to_string())?;
     let profile = match req.runtime_id.as_deref() {
         Some("") => None,
@@ -1231,6 +1296,97 @@ async fn spawn_pty_inner(
             .iter()
             .find(|r| r.cli_id == req.cli_id),
     };
+
+    if req.is_builder {
+        let shared = profile.map(|r| r.env.clone()).unwrap_or_default();
+        let builder_env = faro_core::execution::resolve_environment_map(&shared)
+            .await
+            .map_err(|e| e.to_string())?
+            .values;
+        let (mut command, cli_name, full_path) =
+            faro_core::agent_cli::resolve_cli_command(&req.cli_id).map_err(|e| format!("{e:#}"))?;
+        if let Some(path) = profile.map(|r| r.command.trim()).filter(|p| !p.is_empty()) {
+            command = faro_core::agent_cli::resolve_runtime_command(path, &full_path)
+                .ok_or("共享环境的 CLI 路径不可用，请检查设置")?;
+        }
+
+        let builder_temp = tempfile::Builder::new()
+            .prefix("faro-builder-")
+            .tempdir()
+            .map_err(|e| e.to_string())?;
+        let work_dir = faro_core::bot_builder::prepare_builder_dir(
+            builder_temp.path(),
+            paths,
+            &db,
+            &req.available_clis,
+            &req.cli_id,
+            &req.model,
+        )
+        .map_err(|e| format!("{e:#}"))?;
+
+        let append_sys = matches!(req.cli_id.as_str(), "claude" | "pi");
+        let mut args = faro_core::agent_cli::interactive_cli_args(&req.cli_id, &req.model, "");
+        let sys_prompt = faro_core::bot_builder::builder_system_prompt();
+        if append_sys {
+            args.push("--append-system-prompt".to_string());
+            args.push(sys_prompt.clone());
+        }
+        let user_prompt = req
+            .question
+            .as_deref()
+            .map(str::trim)
+            .filter(|q| !q.is_empty());
+        if let Some(q) = user_prompt {
+            if q.len() > 16000 || q.contains('\0') {
+                return Err("需求描述过长或含无效字符".into());
+            }
+        }
+        let kickoff = match (append_sys, user_prompt) {
+            (true, Some(q)) => q.to_string(),
+            (true, None) => faro_core::bot_builder::default_kickoff_prompt().to_string(),
+            (false, Some(q)) => format!("{sys_prompt}\n\n用户需求：\n{q}"),
+            (false, None) => format!(
+                "{sys_prompt}\n\n{}",
+                faro_core::bot_builder::default_kickoff_prompt()
+            ),
+        };
+        faro_core::agent_cli::append_interactive_prompt(&mut args, &req.cli_id, &kickoff);
+
+        return pty_manager
+            .spawn(
+                tx.clone(),
+                req.session_id.clone(),
+                req.bot_id.clone(),
+                req.run_id,
+                Some(builder_temp),
+                &command,
+                &args,
+                &work_dir,
+                &full_path,
+                &builder_env,
+                &req.cli_id,
+                &cli_name,
+                false,
+                req.cols,
+                req.rows,
+            )
+            .map_err(|e| format!("{e:#}"));
+    }
+
+    let run = if req.direct_session.is_none() {
+        Some(
+            db.get_bot_run(&req.bot_id, req.run_id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "这条运行记录已不存在".to_string())?,
+        )
+    } else {
+        None
+    };
+    let bot = db
+        .get_bot(&req.bot_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "Bot 已删除".to_string())?;
+    let bot_name = bot.name.clone();
     let inline_runtime = bot
         .config
         .agent_runtime

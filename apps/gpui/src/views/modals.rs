@@ -564,13 +564,37 @@ impl AppState {
                     }),
             )
             .child(
-                ui::with_tooltip(
-                    ui::icon_button("create-close", "x", 16., &pal, Some(pal.ink_secondary))
-                        .on_click(cx.listener(|this, _ev, _window, cx| {
-                            this.close_create_bot(cx);
-                        })),
-                    t_en(lang, "关闭 (Esc)", "Close (Esc)"),
-                ),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .when(draft.editing.is_none(), |this| {
+                        this.child(
+                            ui::button(
+                                "create-with-ai",
+                                t_en(lang, "用 AI 创建", "Build with AI"),
+                                &pal,
+                                ui::BtnKind::Ghost,
+                                false,
+                            )
+                            .h(px(30.))
+                            .px(px(10.))
+                            .child(icons::icon("spark", 14., pal.sky))
+                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                this.close_create_bot_inner(false, cx);
+                                this.open_bot_builder(cx);
+                            })),
+                        )
+                    })
+                    .child(
+                        ui::with_tooltip(
+                            ui::icon_button("create-close", "x", 16., &pal, Some(pal.ink_secondary))
+                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                    this.close_create_bot(cx);
+                                })),
+                            t_en(lang, "关闭 (Esc)", "Close (Esc)"),
+                        ),
+                    ),
             );
 
         let mut body = div()
