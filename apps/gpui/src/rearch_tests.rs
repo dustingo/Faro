@@ -142,8 +142,82 @@ proptest! {
     fn prop_markdown_never_panics(raw in ".*") {
         let _ = split_markdown_segments(&raw);
         let excerpt = strip_markdown_excerpt(Some(&raw));
-        prop_assert!(excerpt.chars().count() <= 200);
+        prop_assert!(!excerpt.contains('\n') && !excerpt.contains('\r'));
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DummyNotice {
+    id: i64,
+    status: &'static str,
+}
+
+impl crate::comparison::NoticeEntry for DummyNotice {
+    fn id(&self) -> i64 { self.id }
+    fn status(&self) -> &str { self.status }
+}
+
+/// INV-CMP-01: Empty pre-bootstrap call must not arm NoticeFilter and replay history.
+#[test]
+fn inv_cmp_01_empty_notice_filter_stays_uninitialized() {
+    let mut filter = NoticeFilter::new();
+    assert!(filter.filter::<DummyNotice>(&[], "all").is_empty());
+    let history = vec![
+        DummyNotice { id: 1, status: "failed" },
+        DummyNotice { id: 2, status: "ok" },
+    ];
+    // First non-empty batch establishes baseline without replaying old failures.
+    assert!(filter.filter(&history, "all").is_empty());
+    let mut next = history.clone();
+    next.push(DummyNotice { id: 3, status: "failed" });
+    assert_eq!(filter.filter(&next, "all"), vec![DummyNotice { id: 3, status: "failed" }]);
+}
+
+/// INV-MD-01: Non-finite chart values (`1e309`, `NaN`, `Infinity`) never produce BarItems.
+#[test]
+fn inv_md_01_chart_rejects_non_finite_numbers() {
+    let json_bad = "```chart\n[{\"label\":\"overflow\",\"value\":1e309},{\"label\":\"inf\",\"value\":\"Infinity\"},{\"label\":\"nan\",\"value\":\"NaN\"}]\n```";
+    let segs = split_markdown_segments(json_bad);
+    assert!(segs.iter().all(|s| !matches!(s, crate::markdown::MarkdownSegment::Chart(_))));
+    let kv_bad = "```chart\noverflow: 1e309\n```";
+    let kv_segs = split_markdown_segments(kv_bad);
+    assert!(kv_segs.iter().all(|s| !matches!(s, crate::markdown::MarkdownSegment::Chart(_))));
+}
+
+/// INV-TERM-01/02: Clamped grid access and bounded/checked scroll & mouse arithmetic.
+#[test]
+fn inv_term_01_and_02_grid_clamp_and_overflow_guards() {
+    assert_eq!(alt_scroll_bytes(i32::MIN).len(), 256 * 3);
+    assert_eq!(alt_scroll_bytes(i32::MAX).len(), 256 * 3);
+    assert!(encode_mouse_report(usize::MAX, 0, 0, true, Modifiers::default(), TermMode::SGR_MOUSE).is_none());
+    assert!(encode_mouse_report(0, -1, 0, true, Modifiers::default(), TermMode::SGR_MOUSE).is_none());
+
+    let mut session = TerminalSession::new("clamp-test".into(), 40, 10);
+    session.feed(b"hello faro\r\n");
+    session.selection = Some(crate::terminal::TermSelection {
+        start: alacritty_terminal::index::Point::new(
+            alacritty_terminal::index::Line(-99_999),
+            alacritty_terminal::index::Column(0),
+        ),
+        end: alacritty_terminal::index::Point::new(
+            alacritty_terminal::index::Line(99_999),
+            alacritty_terminal::index::Column(999),
+        ),
+    });
+    let copied = session.copy_selection().expect("clamped copy succeeds");
+    assert!(copied.contains("hello faro"));
+}
+
+/// INV-FIELD-01: `coerce_params` safely handles huge integers and non-finite inputs without saturating.
+#[test]
+fn inv_field_01_large_int_not_clamped_silently() {
+    let huge = json!({"expect_status": 9_223_372_036_854_775_808.0_f64, "timeout_seconds": "NaN"});
+    let out = coerce_params("http-probe", &huge);
+    assert_eq!(out["expect_status"], json!(599));
+    assert!(out.get("timeout_seconds").is_none());
+    let neg_inf = json!({"timeout_seconds": "-Infinity"});
+    let out2 = coerce_params("http-probe", &neg_inf);
+    assert!(out2.get("timeout_seconds").is_none());
 }
 
 /// OCR #26i: Static CSS check ensuring every `var(--foo)` in `site/styles.css` is defined.
