@@ -185,11 +185,13 @@ proptest! {
         std::fs::create_dir_all(&cwd_path).unwrap();
         std::fs::create_dir_all(&out_path).unwrap();
         let db = Database::open(tmp.path().join("faro.db")).unwrap();
-        let mut cfg = BotConfig::default();
-        cfg.execution = Execution {
-            cwd: cwd_path.to_string_lossy().to_string(),
-            output_dir: out_path.to_string_lossy().to_string(),
-            ..Execution::default()
+        let cfg = BotConfig {
+            execution: Execution {
+                cwd: cwd_path.to_string_lossy().to_string(),
+                output_dir: out_path.to_string_lossy().to_string(),
+                ..Execution::default()
+            },
+            ..BotConfig::default()
         };
         db.upsert_bot("bot_exp", "Export Bot", "", "cli_task", true, &cfg, "2026-12-25T00:00:00+08:00").unwrap();
         let outcome = export_bots(&db, &["bot_exp".into()], false, false).unwrap();
@@ -650,12 +652,14 @@ async fn dst_chain_busy_child_emits_only_handoff_skipped() {
     let db = Database::open(&paths.db_path).unwrap();
 
     db.upsert_bot("up", "Upstream", "", "cli_task", true, &BotConfig::default(), "2026-12-25T00:00:00+08:00").unwrap();
-    let mut down_cfg = BotConfig::default();
-    down_cfg.chain_trigger = Some(ChainTrigger {
-        enabled: true,
-        upstream_bot_id: "up".into(),
-        when: "always".into(),
-    });
+    let down_cfg = BotConfig {
+        chain_trigger: Some(ChainTrigger {
+            enabled: true,
+            upstream_bot_id: "up".into(),
+            when: "always".into(),
+        }),
+        ..BotConfig::default()
+    };
     db.upsert_bot("down", "Downstream", "", "cli_task", true, &down_cfg, "2026-12-25T00:00:00+08:00").unwrap();
 
     let up_bot = db.get_bot("up").unwrap().unwrap();
@@ -788,8 +792,7 @@ fn counterexample_regressions_all_fixed() {
     let tmp = tempfile::tempdir().unwrap();
     let db = Database::open(tmp.path().join("cx.db")).unwrap();
     db.upsert_bot("up", "Up", "", "cli_task", true, &BotConfig::default(), "2026-12-25T00:00:00+08:00").unwrap();
-    let mut down_cfg = BotConfig::default();
-    down_cfg.chain_trigger = Some(ChainTrigger { enabled: true, upstream_bot_id: "up".into(), when: "always".into() });
+    let down_cfg = BotConfig { chain_trigger: Some(ChainTrigger { enabled: true, upstream_bot_id: "up".into(), when: "always".into() }), ..BotConfig::default() };
     db.upsert_bot("down", "Down", "", "cli_task", true, &down_cfg, "2026-12-25T00:00:00+08:00").unwrap();
     db.delete_bot("up", "2026-12-25T01:00:00+08:00").unwrap();
     let down_after = db.get_bot("down").unwrap().unwrap();

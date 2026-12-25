@@ -1,14 +1,7 @@
 //! Agent cross-run memory, structured alert verdicts, and upstream chain context.
-//!
-//! Supports two distinct context layouts:
-//! - **Standalone Agent Bot**: injects its own rolling baseline memory so it reports
-//!   what changed since the previous run and emits `changed` / `unchanged`.
-//! - **Chained Downstream Bot**: carries redacted upstream metadata, findings,
-//!   custom metrics, and text/stdout/stderr for both AI Bots (prompt injection)
-//!   and Script Bots (`FARO_UPSTREAM_*` env vars & temp context files).
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -47,24 +40,17 @@ pub struct ParsedAgentMemory {
     pub clean_markdown: String,
     pub delta: String,
     pub next_memory: String,
-    /// Optional explicit alert severity emitted via `<!-- faro:alert=... -->`.
-    /// `None` means no alert marker was emitted or `none` was explicitly chosen.
     pub alert_severity: Option<Severity>,
-    /// Optional explicit alert title emitted via `<!-- faro:alert_title=... -->`.
     pub alert_title: Option<String>,
 }
 
 pub fn truncate_chars(text: &str, max_chars: usize) -> String {
     let trimmed = text.trim();
-    if trimmed.chars().count() <= max_chars {
-        return trimmed.to_string();
-    }
+    if trimmed.chars().count() <= max_chars { return trimmed.to_string(); }
     let prefix: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
     format!("{prefix}…")
 }
 
-/// Build the full instruction handed to an Agent Bot, injecting cross-run memory,
-/// upstream chain trigger delta, and optional structured alert verdict instructions.
 pub fn build_agent_memory_instruction(
     base_instruction: &str,
     memory: Option<&BotMemoryRecord>,
@@ -74,7 +60,6 @@ pub fn build_agent_memory_instruction(
     build_agent_instruction(base_instruction, memory, chain_ctx, memory_enabled, false)
 }
 
-/// Full instruction builder supporting both memory markers and optional AI alert markers.
 pub fn build_agent_instruction(
     base_instruction: &str,
     memory: Option<&BotMemoryRecord>,
@@ -82,160 +67,94 @@ pub fn build_agent_instruction(
     memory_enabled: bool,
     alert_enabled: bool,
 ) -> String {
-    let mem_block = memory
-        .filter(|_| memory_enabled)
-        .map(|m| truncate_chars(&m.summary_md, MAX_MEMORY_CHARS))
-        .filter(|s| !s.is_empty())
-        .map(|summary| {
-            let ts = memory
-                .map(|m| m.updated_at.trim())
-                .filter(|t| !t.is_empty())
-                .unwrap_or("上次运行");
-            (ts.to_string(), summary)
-        });
-
+    let mem_block = memory.filter(|_| memory_enabled).and_then(|m| {
+        let summary = truncate_chars(&m.summary_md, MAX_MEMORY_CHARS);
+        let ts = Some(m.updated_at.trim()).filter(|t| !t.is_empty()).unwrap_or("上次运行");
+        (!summary.is_empty()).then_some((ts, summary))
+    });
+    let base = base_instruction.trim();
     let mut sections: Vec<String> = Vec::new();
-
-    if let Some(ctx) = chain_ctx {
-        sections.push(format!(
-            "## 1. 本次上游触发事件（仅增量信号）\n\
-             - 上游 Bot：{} (`{}`)\n\
-             - 触发 Run：#{}（链路根 Run #{}，层级 {}）\n\
-             - 触发原因：{}（状态：{}，摘要：{}）\n\n\
-             {}",
-            ctx.upstream_bot_name,
-            ctx.upstream_bot_id,
-            ctx.upstream_run_id,
-            ctx.root_run_id,
-            ctx.depth,
-            ctx.trigger_reason,
-            ctx.upstream_status,
-            ctx.upstream_summary,
-            ctx.delta_markdown.trim(),
-        ));
-        if let Some((ts, summary)) = &mem_block {
+    match (chain_ctx, mem_block) {
+        (Some(ctx), mem) => {
             sections.push(format!(
-                "## 2. 你的历史处置记忆（跨次去重参考，更新于 {ts}）\n\
-                 请对比「本次上游触发事件」与下述过往结论，明确区分：\n\
-                 - 同一已知问题在持续未恢复（仅简述持续状态，delta 标 `unchanged`）；\n\
-                 - 新出现的问题、新诱因或状态恶化（重点排查，delta 标 `changed`）。\n\n\
-                 {summary}"
+                "## 1. 本次上游触发事件（仅增量信号）\n- 上游 Bot：{} (`{}`)\n- 触发 Run：#{}（链路根 Run #{}，层级 {}）\n- 触发原因：{}（状态：{}，摘要：{}）\n\n{}",
+                ctx.upstream_bot_name, ctx.upstream_bot_id, ctx.upstream_run_id, ctx.root_run_id,
+                ctx.depth, ctx.trigger_reason, ctx.upstream_status, ctx.upstream_summary, ctx.delta_markdown.trim(),
             ));
-            sections.push(format!("## 3. 本次任务指令\n{}", base_instruction.trim()));
-        } else {
-            sections.push(format!("## 2. 本次任务指令\n{}", base_instruction.trim()));
+            if let Some((ts, summary)) = mem {
+                sections.push(format!(
+                    "## 2. 你的历史处置记忆（跨次去重参考，更新于 {ts}）\n请对比「本次上游触发事件」与下述过往结论，明确区分：\n- 同一已知问题在持续未恢复（仅简述持续状态，delta 标 `unchanged`）；\n- 新出现的问题、新诱因或状态恶化（重点排查，delta 标 `changed`）。\n\n{summary}"
+                ));
+                sections.push(format!("## 3. 本次任务指令\n{base}"));
+            } else {
+                sections.push(format!("## 2. 本次任务指令\n{base}"));
+            }
         }
-    } else if let Some((ts, summary)) = &mem_block {
-        sections.push(format!(
-            "## 上次运行记忆（更新于 {ts}）\n\
-             请优先对比并突出「相比上次记忆的新增变化或状态变动」；若一切与上次记忆一致、没有需要关注的新增信息，请说明无新增变化并把 delta 标记为 `unchanged`。\n\n\
-             {summary}"
-        ));
-        sections.push(format!("## 本次任务指令\n{}", base_instruction.trim()));
-    } else {
-        sections.push(base_instruction.trim().to_string());
+        (None, Some((ts, summary))) => {
+            sections.push(format!(
+                "## 上次运行记忆（更新于 {ts}）\n请优先对比并突出「相比上次记忆的新增变化或状态变动」；若一切与上次记忆一致、没有需要关注的新增信息，请说明无新增变化并把 delta 标记为 `unchanged`。\n\n{summary}"
+            ));
+            sections.push(format!("## 本次任务指令\n{base}"));
+        }
+        (None, None) => sections.push(base.to_string()),
     }
-
     if memory_enabled || alert_enabled {
-        let mut footer_lines: Vec<&str> = Vec::new();
-        let mut notes: Vec<&str> = Vec::new();
+        let (mut footer, mut notes) = (Vec::new(), Vec::new());
         if alert_enabled {
-            footer_lines.push("<!-- faro:alert=none -->");
-            footer_lines.push("<!-- faro:alert_title=可选：一句话告警标题 -->");
-            notes.push(
-                "- 告警判定：`<!-- faro:alert=none|info|low|medium|high|critical -->`。若一切正常或已确认属预期/计划内情况无需打扰，填 `none`；若需要触发告警推送，按严重度填 `info` / `low` / `medium` / `high` / `critical`，并可在下一行补充 `<!-- faro:alert_title=... -->`。",
-            );
+            footer.extend(["<!-- faro:alert=none -->", "<!-- faro:alert_title=可选：一句话告警标题 -->"]);
+            notes.push("- 告警判定：`<!-- faro:alert=none|info|low|medium|high|critical -->`。若一切正常或已确认属预期/计划内情况无需打扰，填 `none`；若需要触发告警推送，按严重度填 `info` / `low` / `medium` / `high` / `critical`，并可在下一行补充 `<!-- faro:alert_title=... -->`。");
         }
         if memory_enabled {
-            footer_lines.push("<!-- faro:delta=changed -->");
-            footer_lines.push("<!-- faro:memory -->");
-            footer_lines.push(
+            footer.extend([
+                "<!-- faro:delta=changed -->",
+                "<!-- faro:memory -->",
                 "(不超过 600 字的滚动记忆摘要：当前已知事实、已汇报条目与待跟踪状态，供下次运行增量对比)",
-            );
-            footer_lines.push("<!-- /faro:memory -->");
-            notes.push(
-                "- 变化标记：若本次相比上次记忆没有任何新增发现或需关注的变动，把 `faro:delta` 改为 `<!-- faro:delta=unchanged -->`。",
-            );
+                "<!-- /faro:memory -->",
+            ]);
+            notes.push("- 变化标记：若本次相比上次记忆没有任何新增发现或需关注的变动，把 `faro:delta` 改为 `<!-- faro:delta=unchanged -->`。");
         }
         sections.push(format!(
-            "---\n\
-             请在完整 Markdown 回答的**最末尾**追加以下机器可读标记（用户界面和通知正文会自动隐藏这些注释）：\n\
-             ```markdown\n\
-             {}\n\
-             ```\n\
-             {}",
-            footer_lines.join("\n"),
-            notes.join("\n")
+            "---\n请在完整 Markdown 回答的**最末尾**追加以下机器可读标记（用户界面和通知正文会自动隐藏这些注释）：\n```markdown\n{}\n```\n{}",
+            footer.join("\n"), notes.join("\n")
         ));
     }
-
     sections.join("\n\n")
 }
 
-/// Parse optional `<!-- faro:delta=... -->`, `<!-- faro:alert=... -->`,
-/// `<!-- faro:alert_title=... -->`, and `<!-- faro:memory -->...<!-- /faro:memory -->`
-/// markers from raw Agent Markdown output.
-///
-/// Missing or malformed `delta` markers safely fall back to `"changed"` so alerts
-/// are never silently dropped.
+/// Parse optional `<!-- faro:* -->` markers from raw Agent Markdown (INV-MEM-01).
 pub fn parse_agent_memory_output(raw: &str) -> ParsedAgentMemory {
-    let mut delta = "changed".to_string();
-    let mut alert_severity: Option<Severity> = None;
-    let mut alert_title: Option<String> = None;
-    let mut cleaned = String::with_capacity(raw.len());
-    let mut memory_buf = String::new();
-    let mut in_memory_block = false;
-    let mut found_memory_block = false;
+    let (mut delta, mut alert_severity, mut alert_title) = ("changed".to_string(), None, None);
+    let (mut cleaned, mut memory_buf) = (String::with_capacity(raw.len()), String::new());
+    let (mut in_mem, mut found_mem) = (false, false);
 
     for line in raw.lines() {
         let trimmed = line.trim();
         let lower = trimmed.to_ascii_lowercase();
-        if let Some(d) = extract_delta_marker(&lower) {
-            delta = d.to_string();
-            continue;
-        }
-        if let Some(sev_opt) = extract_alert_marker(&lower) {
-            alert_severity = sev_opt;
-            continue;
-        }
+        if let Some(d) = extract_delta_marker(&lower) { delta = d.into(); continue; }
+        if let Some(sev) = extract_alert_marker(&lower) { alert_severity = sev; continue; }
         if let Some(title) = extract_alert_title_marker(trimmed) {
-            if !title.is_empty() {
-                alert_title = Some(title);
-            }
+            if !title.is_empty() { alert_title = Some(title); }
             continue;
         }
-        let open_pos = lower
-            .find("<!-- faro:memory -->")
-            .map(|p| (p, "<!-- faro:memory -->".len()))
-            .or_else(|| lower.find("<!--faro:memory-->").map(|p| (p, "<!--faro:memory-->".len())));
-        let close_pos = lower
-            .find("<!-- /faro:memory -->")
-            .or_else(|| lower.find("<!--/faro:memory-->"));
-        if let Some((op, olen)) = open_pos {
-            found_memory_block = true;
-            if let Some(cp) = close_pos.filter(|&cp| cp >= op + olen) {
-                // Single-line `<!-- faro:memory -->...<!-- /faro:memory -->` (fixes INV-MEM-01)
+        let open = ["<!-- faro:memory -->", "<!--faro:memory-->"].iter().find_map(|t| lower.find(t).map(|p| (p, t.len())));
+        let close = ["<!-- /faro:memory -->", "<!--/faro:memory-->"].iter().find_map(|t| lower.find(t));
+        if let Some((op, olen)) = open {
+            found_mem = true;
+            if let Some(cp) = close.filter(|&cp| cp >= op + olen) {
                 let inner = trimmed[op + olen..cp].trim();
                 if !inner.is_empty() {
-                    if !memory_buf.is_empty() {
-                        memory_buf.push('\n');
-                    }
+                    if !memory_buf.is_empty() { memory_buf.push('\n'); }
                     memory_buf.push_str(inner);
                 }
-                in_memory_block = false;
+                in_mem = false;
             } else {
-                in_memory_block = true;
+                in_mem = true;
             }
             continue;
         }
-        if close_pos.is_some() {
-            in_memory_block = false;
-            continue;
-        }
-        if in_memory_block {
-            if !memory_buf.is_empty() {
-                memory_buf.push('\n');
-            }
+        if close.is_some() { in_mem = false; continue; }
+        if in_mem {
+            if !memory_buf.is_empty() { memory_buf.push('\n'); }
             memory_buf.push_str(line);
         } else {
             cleaned.push_str(line);
@@ -244,51 +163,29 @@ pub fn parse_agent_memory_output(raw: &str) -> ParsedAgentMemory {
     }
 
     let clean_markdown = strip_trailing_empty_code_fence(cleaned.trim_end());
-    let next_memory = if found_memory_block && !memory_buf.trim().is_empty() {
+    let next_memory = if found_mem && !memory_buf.trim().is_empty() {
         truncate_chars(&memory_buf, MAX_MEMORY_CHARS)
     } else {
         truncate_chars(&clean_markdown, FALLBACK_MEMORY_CHARS)
     };
-
-    ParsedAgentMemory {
-        clean_markdown,
-        delta,
-        next_memory,
-        alert_severity,
-        alert_title,
-    }
+    ParsedAgentMemory { clean_markdown, delta, next_memory, alert_severity, alert_title }
 }
 
-fn extract_delta_marker(lower_trimmed_line: &str) -> Option<&'static str> {
-    if !lower_trimmed_line.starts_with("<!--") || !lower_trimmed_line.ends_with("-->") {
-        return None;
-    }
-    let inner = lower_trimmed_line
-        .trim_start_matches("<!--")
-        .trim_end_matches("-->")
-        .trim();
-    let val = inner.strip_prefix("faro:delta=")?.trim();
-    match val {
+fn html_comment_inner(trimmed: &str) -> Option<&str> {
+    trimmed.strip_prefix("<!--")?.strip_suffix("-->").map(str::trim)
+}
+
+fn extract_delta_marker(lower_trimmed: &str) -> Option<&'static str> {
+    match html_comment_inner(lower_trimmed)?.strip_prefix("faro:delta=")?.trim() {
         "unchanged" => Some("unchanged"),
         "changed" => Some("changed"),
         _ => None,
     }
 }
 
-/// Returns `Some(Some(sev))` for explicit alert severity, `Some(None)` for explicit
-/// `none`/`ok`/`normal`, or `None` if this line is not a `faro:alert` marker.
-fn extract_alert_marker(lower_trimmed_line: &str) -> Option<Option<Severity>> {
-    if !lower_trimmed_line.starts_with("<!--") || !lower_trimmed_line.ends_with("-->") {
-        return None;
-    }
-    let inner = lower_trimmed_line
-        .trim_start_matches("<!--")
-        .trim_end_matches("-->")
-        .trim();
-    let val = inner
-        .strip_prefix("faro:alert=")
-        .or_else(|| inner.strip_prefix("faro:severity="))?
-        .trim();
+fn extract_alert_marker(lower_trimmed: &str) -> Option<Option<Severity>> {
+    let inner = html_comment_inner(lower_trimmed)?;
+    let val = inner.strip_prefix("faro:alert=").or_else(|| inner.strip_prefix("faro:severity="))?.trim();
     match val {
         "none" | "ok" | "normal" | "false" | "off" | "0" => Some(None),
         "critical" | "crit" | "严重" => Some(Some(Severity::Critical)),
@@ -300,53 +197,39 @@ fn extract_alert_marker(lower_trimmed_line: &str) -> Option<Option<Severity>> {
     }
 }
 
-fn extract_alert_title_marker(trimmed_line: &str) -> Option<String> {
-    if !trimmed_line.starts_with("<!--") || !trimmed_line.ends_with("-->") {
-        return None;
-    }
-    let inner = trimmed_line
-        .trim_start_matches("<!--")
-        .trim_end_matches("-->")
-        .trim();
-    let lower = inner.to_ascii_lowercase();
-    if !lower.starts_with("faro:alert_title=") {
-        return None;
-    }
-    let prefix_len = "faro:alert_title=".len();
-    let title = inner[prefix_len..].trim();
-    Some(truncate_chars(title, 160))
+fn extract_alert_title_marker(trimmed: &str) -> Option<String> {
+    const PFX: &str = "faro:alert_title=";
+    let inner = html_comment_inner(trimmed)?;
+    inner.get(..PFX.len()).filter(|p| p.eq_ignore_ascii_case(PFX))?;
+    Some(truncate_chars(inner[PFX.len()..].trim(), 160))
 }
 
-/// If the Agent wrapped the footer markers inside a trailing ```markdown ... ``` block,
-/// remove the empty leftover fence after stripping the HTML comments.
 fn strip_trailing_empty_code_fence(s: &str) -> String {
     let lines: Vec<&str> = s.lines().collect();
-    if lines.len() >= 2 {
-        let last = lines[lines.len() - 1].trim();
-        let prev = lines[lines.len() - 2].trim();
-        if (last == "```") && prev.starts_with("```") {
-            return lines[..lines.len() - 2].join("\n").trim_end().to_string();
+    if let [rest @ .., prev, last] = lines.as_slice() {
+        if last.trim() == "```" && prev.trim().starts_with("```") {
+            return rest.join("\n").trim_end().to_string();
         }
     }
     s.to_string()
 }
 
+fn memory_file_path(data_dir: &Path, bot_id: &str) -> Option<PathBuf> {
+    crate::config::validate_safe_path_segment("Bot ID", bot_id)
+        .ok()
+        .map(|_| data_dir.join("runs").join(bot_id).join("memory.md"))
+}
+
 pub fn write_memory_file(data_dir: &Path, bot_id: &str, summary_md: &str) {
-    if crate::config::validate_safe_path_segment("Bot ID", bot_id).is_err() {
-        return;
-    }
-    let dir = data_dir.join("runs").join(bot_id);
-    if std::fs::create_dir_all(&dir).is_ok() {
-        let _ = std::fs::write(dir.join("memory.md"), summary_md);
+    if let Some(path) = memory_file_path(data_dir, bot_id) {
+        if path.parent().is_some_and(|d| std::fs::create_dir_all(d).is_ok()) {
+            let _ = std::fs::write(path, summary_md);
+        }
     }
 }
 
 pub fn remove_memory_file(data_dir: &Path, bot_id: &str) {
-    if crate::config::validate_safe_path_segment("Bot ID", bot_id).is_err() {
-        return;
-    }
-    let path = data_dir.join("runs").join(bot_id).join("memory.md");
-    let _ = std::fs::remove_file(path);
+    if let Some(path) = memory_file_path(data_dir, bot_id) { let _ = std::fs::remove_file(path); }
 }
 
 #[cfg(test)]

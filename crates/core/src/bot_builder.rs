@@ -1,6 +1,5 @@
-//! Built-in AI Bot Builder helpers: single-source Skill loading, strictly desensitized
-//! workspace context snapshots, temporary builder session directory setup, and read-only
-//! `bundle.json` inspection/validation.
+//! Built-in AI Bot Builder helpers: Skill loading, desensitized workspace context,
+//! temporary session setup, and read-only `bundle.json` inspection/validation.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -14,56 +13,31 @@ use crate::db::Database;
 use crate::portability::{preview_import_bots, BotExportBundle, ImportPreview};
 use crate::privacy::enforce_private_file;
 
-pub const DEFAULT_BOT_BUILDER_SKILL_MD: &str =
-    include_str!("../../../config/prompts/bot_builder_skill.md");
+pub const DEFAULT_BOT_BUILDER_SKILL_MD: &str = include_str!("../../../config/prompts/bot_builder_skill.md");
 pub const BUILDER_SKILL_FILENAME: &str = "SKILL.md";
 pub const BUILDER_CONTEXT_FILENAME: &str = "workspace_context.json";
 pub const BUILDER_BUNDLE_FILENAME: &str = "bundle.json";
 
-/// Load the Bot Builder Skill, preferring a non-empty disk override at
-/// `<prompts_dir>/bot_builder_skill.md` and falling back to the embedded copy.
 pub fn load_bot_builder_skill(prompts_dir: Option<&Path>) -> String {
     prompts_dir
-        .map(|d| d.join("bot_builder_skill.md"))
-        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|d| std::fs::read_to_string(d.join("bot_builder_skill.md")).ok())
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| DEFAULT_BOT_BUILDER_SKILL_MD.to_string())
 }
 
-/// Default directory where AI-generated helper scripts are stored so they survive
-/// temporary builder session cleanup.
-pub fn managed_scripts_dir(data_dir: &Path) -> PathBuf {
-    data_dir.join("scripts")
-}
+pub fn managed_scripts_dir(data_dir: &Path) -> PathBuf { data_dir.join("scripts") }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BuilderSelectedRuntime {
-    pub cli_id: String,
-    pub model: String,
-}
+pub struct BuilderSelectedRuntime { pub cli_id: String, pub model: String }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BuilderCliSummary {
-    pub cli_id: String,
-    pub name: String,
-    pub models: Vec<String>,
-}
+pub struct BuilderCliSummary { pub cli_id: String, pub name: String, pub models: Vec<String> }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BuilderSharedRuntimeSummary {
-    pub id: String,
-    pub name: String,
-    pub cli_id: String,
-    pub model: String,
-}
+pub struct BuilderSharedRuntimeSummary { pub id: String, pub name: String, pub cli_id: String, pub model: String }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BuilderDeliveryTargetSummary {
-    pub id: String,
-    pub name: String,
-    pub channel: String,
-    pub enabled: bool,
-}
+pub struct BuilderDeliveryTargetSummary { pub id: String, pub name: String, pub channel: String, pub enabled: bool }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BuilderBotSummary {
@@ -75,8 +49,7 @@ pub struct BuilderBotSummary {
     pub enabled: bool,
 }
 
-/// Read-only, strictly desensitized workspace snapshot exposed to the Builder Agent CLI.
-/// Contains NO webhook URLs, NO `app_secret`, NO proxy URLs, and NO environment variable values.
+/// Strictly desensitized workspace snapshot exposed to the Builder Agent CLI (no secrets/URLs/env).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BuilderWorkspaceContext {
     pub platform: String,
@@ -99,73 +72,33 @@ pub fn build_workspace_context(
 ) -> Result<BuilderWorkspaceContext> {
     let settings = db.get_settings()?;
     let bots = db.list_bots()?;
-    let scripts_dir = managed_scripts_dir(data_dir);
-
-    let clis = available_clis
-        .iter()
-        .filter(|c| c.runnable)
-        .map(|c| BuilderCliSummary {
+    Ok(BuilderWorkspaceContext {
+        platform: std::env::consts::OS.into(),
+        timezone: local_tz_label(),
+        managed_scripts_dir: managed_scripts_dir(data_dir).display().to_string(),
+        bundle_output_path: format!("./{BUILDER_BUNDLE_FILENAME}"),
+        selected_builder_runtime: BuilderSelectedRuntime {
+            cli_id: selected_cli_id.into(),
+            model: selected_model.into(),
+        },
+        available_clis: available_clis.iter().filter(|c| c.runnable).map(|c| BuilderCliSummary {
             cli_id: c.id.clone(),
             name: c.name.clone(),
             models: c.models.iter().map(|m| m.id.clone()).collect(),
-        })
-        .collect();
-
-    let shared_runtimes = settings
-        .agent_runtimes
-        .into_iter()
-        .map(|r| BuilderSharedRuntimeSummary {
-            id: r.id,
-            name: r.name,
-            cli_id: r.cli_id,
-            model: r.model,
-        })
-        .collect();
-
-    let delivery_targets = settings
-        .delivery_targets
-        .into_iter()
-        .map(|t| BuilderDeliveryTargetSummary {
-            id: t.id,
-            name: t.name,
-            channel: t.channel,
-            enabled: t.enabled,
-        })
-        .collect();
-
-    let existing_bots = bots
-        .into_iter()
-        .map(|b| {
-            let adapters = b.effective_spec().adapters();
-            BuilderBotSummary {
-                id: b.id,
-                name: b.name,
-                bot_type: b.bot_type,
-                adapters,
-                description: b.description,
-                enabled: b.enabled,
-            }
-        })
-        .collect();
-
-    Ok(BuilderWorkspaceContext {
-        platform: std::env::consts::OS.to_string(),
-        timezone: local_tz_label(),
-        managed_scripts_dir: scripts_dir.display().to_string(),
-        bundle_output_path: format!("./{BUILDER_BUNDLE_FILENAME}"),
-        selected_builder_runtime: BuilderSelectedRuntime {
-            cli_id: selected_cli_id.to_string(),
-            model: selected_model.to_string(),
-        },
-        available_clis: clis,
-        shared_runtimes,
-        delivery_targets,
-        existing_bots,
+        }).collect(),
+        shared_runtimes: settings.agent_runtimes.into_iter().map(|r| BuilderSharedRuntimeSummary {
+            id: r.id, name: r.name, cli_id: r.cli_id, model: r.model,
+        }).collect(),
+        delivery_targets: settings.delivery_targets.into_iter().map(|t| BuilderDeliveryTargetSummary {
+            id: t.id, name: t.name, channel: t.channel, enabled: t.enabled,
+        }).collect(),
+        existing_bots: bots.into_iter().map(|b| BuilderBotSummary {
+            adapters: b.effective_spec().adapters(),
+            id: b.id, name: b.name, bot_type: b.bot_type, description: b.description, enabled: b.enabled,
+        }).collect(),
     })
 }
 
-/// Prepare a temporary builder working directory with `SKILL.md` and `workspace_context.json`,
-/// and ensure the managed scripts directory exists with private (`0700`) permissions.
 pub fn prepare_builder_dir(
     builder_root: &Path,
     paths: &RuntimePaths,
@@ -181,28 +114,18 @@ pub fn prepare_builder_dir(
         .with_context(|| format!("无法创建脚本目录 {}", scripts_dir.display()))?;
     enforce_private_file(&scripts_dir);
 
-    let skill_md = load_bot_builder_skill(paths.prompts_dir.as_deref());
     let skill_path = builder_root.join(BUILDER_SKILL_FILENAME);
-    std::fs::write(&skill_path, skill_md)
+    std::fs::write(&skill_path, load_bot_builder_skill(paths.prompts_dir.as_deref()))
         .with_context(|| format!("无法写入 {}", skill_path.display()))?;
 
-    let ctx = build_workspace_context(
-        db,
-        &paths.data_dir,
-        available_clis,
-        selected_cli_id,
-        selected_model,
-    )?;
+    let ctx = build_workspace_context(db, &paths.data_dir, available_clis, selected_cli_id, selected_model)?;
     let ctx_path = builder_root.join(BUILDER_CONTEXT_FILENAME);
-    let ctx_json = serde_json::to_string_pretty(&ctx)?;
-    std::fs::write(&ctx_path, format!("{ctx_json}\n"))
+    std::fs::write(&ctx_path, format!("{}\n", serde_json::to_string_pretty(&ctx)?))
         .with_context(|| format!("无法写入 {}", ctx_path.display()))?;
     enforce_private_file(&ctx_path);
-
     Ok(builder_root.to_path_buf())
 }
 
-/// Concise system instruction injected into interactive Builder Agent CLIs.
 pub fn builder_system_prompt() -> String {
     format!(
         "你是 Faro 内置的 AI Bot 创建助手。请先阅读当前目录中的 `./{BUILDER_SKILL_FILENAME}`（完整规范与五维度评估标准）和 `./{BUILDER_CONTEXT_FILENAME}`（脱敏工作区快照）。\n\
@@ -212,14 +135,10 @@ pub fn builder_system_prompt() -> String {
     )
 }
 
-/// Default kickoff prompt used when the user starts the Builder terminal without typing
-/// an initial requirement.
 pub fn default_kickoff_prompt() -> &'static str {
     "请先阅读当前目录的 SKILL.md 和 workspace_context.json，简短说明你已了解当前环境，然后问我想创建什么 Faro Bot。"
 }
 
-/// Read and pre-validate `./bundle.json` without mutating SQLite.
-/// Returns `Ok(None)` if the file does not exist yet or is empty.
 pub fn inspect_builder_bundle(
     db: &Database,
     bundle_path: &Path,
@@ -228,23 +147,14 @@ pub fn inspect_builder_bundle(
     prior_bot_remaps: &HashMap<String, String>,
     prior_schedule_remaps: &HashMap<String, String>,
 ) -> Result<Option<(BotExportBundle, ImportPreview)>> {
-    if !bundle_path.is_file() {
-        return Ok(None);
-    }
+    if !bundle_path.is_file() { return Ok(None); }
     let raw = std::fs::read_to_string(bundle_path)
         .with_context(|| format!("读取 {} 失败", bundle_path.display()))?;
-    if raw.trim().is_empty() {
-        return Ok(None);
-    }
-    let bundle: BotExportBundle =
-        serde_json::from_str(&raw).map_err(|e| anyhow::anyhow!("bundle.json JSON 格式无效：{e}"))?;
+    if raw.trim().is_empty() { return Ok(None); }
+    let bundle: BotExportBundle = serde_json::from_str(&raw)
+        .map_err(|e| anyhow::anyhow!("bundle.json JSON 格式无效：{e}"))?;
     let preview = preview_import_bots(
-        db,
-        &bundle,
-        allowed_overwrite_bots,
-        allowed_overwrite_schedules,
-        prior_bot_remaps,
-        prior_schedule_remaps,
+        db, &bundle, allowed_overwrite_bots, allowed_overwrite_schedules, prior_bot_remaps, prior_schedule_remaps,
     )?;
     Ok(Some((bundle, preview)))
 }
@@ -262,8 +172,10 @@ mod tests {
     fn workspace_context_strictly_excludes_all_secrets() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let db = Database::open(dir.path().join("faro.db"))?;
-        let mut settings = AppSettings::default();
-        settings.egress_proxy_url = "http://alice:super-proxy-pass@proxy.local:8080".into();
+        let mut settings = AppSettings {
+            egress_proxy_url: "http://alice:super-proxy-pass@proxy.local:8080".into(),
+            ..AppSettings::default()
+        };
         settings.delivery_targets.push(DeliveryTarget {
             id: "feishu_ops".into(),
             name: "运维群".into(),

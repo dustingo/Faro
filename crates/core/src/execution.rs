@@ -1,13 +1,11 @@
-use crate::{
-    adapters::{Adapter, AdapterCtx},
-    models::{RawObservation, SourceSpec},
-};
-use anyhow::{ensure, Result};
+use crate::adapters::{Adapter, AdapterCtx};
+use crate::models::{Observation, RawObservation, SourceSpec};
+use anyhow::{anyhow, ensure, Result};
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::BTreeMap,
-    path::{Path, PathBuf},
-};
+use std::{collections::BTreeMap, path::{Path, PathBuf}};
+
+/// Upper bound for an explicit numeric timeout (24 hours).
+pub const MAX_EXECUTION_TIMEOUT_SECONDS: u64 = 86_400;
 
 #[derive(Debug, Clone, Default)]
 pub struct ResolvedEnvironment {
@@ -15,26 +13,33 @@ pub struct ResolvedEnvironment {
     pub secret_values: Vec<String>,
 }
 
+fn is_valid_env_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with(|c: char| c.is_ascii_digit())
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
 fn host_env_ref(raw: &str) -> Option<&str> {
-    let inner = raw.strip_prefix("${")?.strip_suffix('}')?;
-    if !inner.is_empty()
-        && !inner.starts_with(|c: char| c.is_ascii_digit())
-        && inner.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-    {
-        Some(inner)
-    } else {
-        None
-    }
+    raw.strip_prefix("${")?.strip_suffix('}').filter(|s| is_valid_env_name(s))
+}
+
+fn validate_environment_entry(key: &str, value: &str) -> Result<()> {
+    ensure!(is_valid_env_name(key) && !value.contains('\0'), "无效的环境变量名或内容");
+    let upper = key.to_ascii_uppercase();
+    ensure!(
+        !matches!(upper.as_str(), "PATH" | "HOME" | "NODE_OPTIONS" | "BASH_ENV" | "ENV" | "FARO_OUTPUT_DIR")
+            && !upper.starts_with("DYLD_") && !upper.starts_with("LD_"),
+        "不能覆盖保留变量 {key}"
+    );
+    Ok(())
 }
 
 async fn resolve_onepassword_ref(key: &str, reference: &str) -> Result<String> {
     let path = std::env::var("PATH").unwrap_or_default();
-    let home = std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .unwrap_or_default();
+    let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_default();
     let full_path = crate::agent_cli::augmented_path(&path, &home);
     let op_bin = crate::agent_cli::find_in_path("op", &full_path)
-        .ok_or_else(|| anyhow::anyhow!("环境变量 {key} 使用了 1Password 引用，但未找到 op CLI"))?;
+        .ok_or_else(|| anyhow!("环境变量 {key} 使用了 1Password 引用，但未找到 op CLI"))?;
     let mut cmd = tokio::process::Command::new(op_bin);
     cmd.args(["read", "--no-newline", reference])
         .env("PATH", full_path)
@@ -44,32 +49,19 @@ async fn resolve_onepassword_ref(key: &str, reference: &str) -> Result<String> {
         .kill_on_drop(true);
     let output = tokio::time::timeout(std::time::Duration::from_secs(10), cmd.output())
         .await
-        .map_err(|_| anyhow::anyhow!("1Password CLI 读取 {key} 超时（10s），请确认已解锁授权"))?
-        .map_err(|e| anyhow::anyhow!("无法启动 1Password CLI 读取 {key}: {e}"))?;
+        .map_err(|_| anyhow!("1Password CLI 读取 {key} 超时（10s），请确认已解锁授权"))?
+        .map_err(|e| anyhow!("无法启动 1Password CLI 读取 {key}: {e}"))?;
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        anyhow::bail!(
-            "1Password CLI 读取 {key} 失败：{}",
-            if stderr.is_empty() {
-                format!("exit {}", output.status)
-            } else {
-                crate::privacy::text(&stderr)
-            }
-        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = if stderr.trim().is_empty() { format!("exit {}", output.status) } else { crate::privacy::text(stderr.trim()) };
+        anyhow::bail!("1Password CLI 读取 {key} 失败：{detail}");
     }
-    let val = String::from_utf8(output.stdout)
-        .map_err(|_| anyhow::anyhow!("1Password CLI 返回了非 UTF-8 内容（{key}）"))?;
+    let val = String::from_utf8(output.stdout).map_err(|_| anyhow!("1Password CLI 返回了非 UTF-8 内容（{key}）"))?;
     ensure!(!val.contains('\0'), "1Password CLI 返回值含非法空字符（{key}）");
     Ok(val)
 }
 
-/// Upper bound for an explicit numeric timeout (24 hours).
-/// Set `Execution::no_timeout = true` for completely unbounded runs.
-pub const MAX_EXECUTION_TIMEOUT_SECONDS: u64 = 86_400;
-
-fn is_false(v: &bool) -> bool {
-    !*v
-}
+fn is_false(v: &bool) -> bool { !*v }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -86,137 +78,42 @@ pub struct Execution {
 impl Execution {
     pub fn validate(&self) -> Result<()> {
         ensure!(
-            self.retries <= 3
-                && (self.no_timeout || self.timeout <= MAX_EXECUTION_TIMEOUT_SECONDS),
+            self.retries <= 3 && (self.no_timeout || self.timeout <= MAX_EXECUTION_TIMEOUT_SECONDS),
             "最多重试 3 次，超时不超过 86400 秒（或开启不限制超时）"
         );
-        ensure!(
-            self.cwd.is_empty()
-                || (Path::new(&self.cwd).is_absolute() && Path::new(&self.cwd).is_dir()),
-            "工作目录必须是已有的绝对路径"
-        );
-        ensure!(
-            self.output_dir.is_empty() || Path::new(&self.output_dir).is_absolute(),
-            "输出目录需填写绝对路径"
-        );
-        for (k, v) in &self.env {
-            ensure!(
-                !k.is_empty()
-                    && !k.starts_with(|c: char| c.is_ascii_digit())
-                    && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-                    && !v.contains('\0'),
-                "无效的环境变量名或内容"
-            );
-            ensure!(
-                !matches!(
-                    k.to_ascii_uppercase().as_str(),
-                    "PATH" | "HOME" | "NODE_OPTIONS" | "BASH_ENV" | "ENV" | "FARO_OUTPUT_DIR"
-                ) && !k.to_ascii_uppercase().starts_with("DYLD_")
-                    && !k.to_ascii_uppercase().starts_with("LD_"),
-                "不能覆盖保留变量 {k}"
-            );
-        }
+        ensure!(self.cwd.is_empty() || (Path::new(&self.cwd).is_absolute() && Path::new(&self.cwd).is_dir()), "工作目录必须是已有的绝对路径");
+        ensure!(self.output_dir.is_empty() || Path::new(&self.output_dir).is_absolute(), "输出目录需填写绝对路径");
+        for (k, v) in &self.env { validate_environment_entry(k, v)?; }
         Ok(())
     }
+
     pub fn environment(&self) -> BTreeMap<String, String> {
         let mut map = self.env.clone();
-        if !self.output_dir.is_empty() {
-            map.insert("FARO_OUTPUT_DIR".into(), self.output_dir.clone());
-        }
+        if !self.output_dir.is_empty() { map.insert("FARO_OUTPUT_DIR".into(), self.output_dir.clone()); }
         map
     }
-    /// Resolves runtime environment variables in memory right before process spawn:
-    /// - `${HOST_VAR}` reads from the host environment without storing secrets in SQLite.
-    /// - `op://vault/item/field` resolves dynamically via the local 1Password CLI.
-    ///
-    /// Never writes `.env` files to disk; resolved secret values are tracked for output redaction.
+
     pub async fn resolve_environment(&self) -> Result<ResolvedEnvironment> {
         self.resolve_environment_with(&BTreeMap::new()).await
     }
 
-    /// Resolve shared runtime variables first, then Bot variables. Bot values win
-    /// when both layers define the same key.
-    pub async fn resolve_environment_with(
-        &self,
-        shared: &BTreeMap<String, String>,
-    ) -> Result<ResolvedEnvironment> {
+    pub async fn resolve_environment_with(&self, shared: &BTreeMap<String, String>) -> Result<ResolvedEnvironment> {
         self.validate()?;
         let mut merged = shared.clone();
         merged.extend(self.env.clone());
         let mut resolved = resolve_environment_map(&merged).await?;
-        if !self.output_dir.is_empty() {
-            resolved.values.insert("FARO_OUTPUT_DIR".into(), self.output_dir.clone());
-        }
+        if !self.output_dir.is_empty() { resolved.values.insert("FARO_OUTPUT_DIR".into(), self.output_dir.clone()); }
         Ok(resolved)
     }
-}
 
-/// Resolve an environment map without writing it to disk.
-pub async fn resolve_environment_map(
-    env: &BTreeMap<String, String>,
-) -> Result<ResolvedEnvironment> {
-    let mut values = BTreeMap::new();
-    let mut secret_values = Vec::new();
-    for (k, raw) in env {
-        validate_environment_entry(k, raw)?;
-            let trimmed = raw.trim();
-            let (resolved, is_dynamic_secret) = if let Some(var_name) = host_env_ref(trimmed) {
-                let val = std::env::var(var_name).map_err(|_| {
-                    anyhow::anyhow!("环境变量 {k} 引用的宿主机变量 {var_name} 未设置")
-                })?;
-                ensure!(!val.contains('\0'), "环境变量 {k} 解析结果含非法空字符");
-                (val, true)
-            } else if trimmed.starts_with("op://") {
-                (resolve_onepassword_ref(k, trimmed).await?, true)
-            } else {
-                (raw.clone(), false)
-            };
-            if (is_dynamic_secret || crate::privacy::sensitive(k)) && !resolved.is_empty() {
-                secret_values.push(resolved.clone());
-            }
-            values.insert(k.clone(), resolved);
-    }
-    Ok(ResolvedEnvironment { values, secret_values })
-}
-
-fn validate_environment_entry(key: &str, value: &str) -> Result<()> {
-    ensure!(
-        !key.is_empty()
-            && !key.starts_with(|c: char| c.is_ascii_digit())
-            && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-            && !value.contains('\0'),
-        "无效的环境变量名或内容"
-    );
-    ensure!(
-        !matches!(
-            key.to_ascii_uppercase().as_str(),
-            "PATH" | "HOME" | "NODE_OPTIONS" | "BASH_ENV" | "ENV" | "FARO_OUTPUT_DIR"
-        ) && !key.to_ascii_uppercase().starts_with("DYLD_")
-            && !key.to_ascii_uppercase().starts_with("LD_"),
-        "不能覆盖保留变量 {key}"
-    );
-    Ok(())
-}
-
-impl Execution {
     pub fn directory<'a>(&'a self, default: &'a Path) -> &'a Path {
-        if self.cwd.is_empty() {
-            default
-        } else {
-            Path::new(&self.cwd)
-        }
+        if self.cwd.is_empty() { default } else { Path::new(&self.cwd) }
     }
-    pub fn export(
-        &self,
-        observations: &[crate::models::Observation],
-        errors: &[(String, String)],
-    ) -> Result<PathBuf> {
+
+    pub fn export(&self, observations: &[Observation], errors: &[(String, String)]) -> Result<PathBuf> {
         std::fs::create_dir_all(&self.output_dir)?;
-        let mut file = tempfile::Builder::new()
-            .prefix("faro-")
-            .suffix(".json")
-            .tempfile_in(&self.output_dir)?;
-        let mut data = serde_json::json!({"observations":observations,"errors":errors});
+        let mut file = tempfile::Builder::new().prefix("faro-").suffix(".json").tempfile_in(&self.output_dir)?;
+        let mut data = serde_json::json!({"observations": observations, "errors": errors});
         crate::privacy::redact(&mut data);
         serde_json::to_writer_pretty(&mut file, &data)?;
         let saved = file.keep()?.1;
@@ -225,45 +122,46 @@ impl Execution {
     }
 }
 
-// Retry a single source only. Delivery, judgment and downstream Bots run once.
-pub(crate) async fn fetch(
-    adapter: &dyn Adapter,
-    ctx: &AdapterCtx<'_>,
-    source: &SourceSpec,
-    dry: bool,
-) -> Result<Vec<RawObservation>> {
-    if !(source.adapter == "agent"
-        || (source.adapter == "cli" && source.params["script_command"].is_string()))
-    {
-        return adapter.fetch(ctx, source).await;
+/// Resolve an environment map in memory (`${HOST_VAR}` and `op://...`) without writing to disk.
+pub async fn resolve_environment_map(env: &BTreeMap<String, String>) -> Result<ResolvedEnvironment> {
+    let mut values = BTreeMap::new();
+    let mut secret_values = Vec::new();
+    for (k, raw) in env {
+        validate_environment_entry(k, raw)?;
+        let trimmed = raw.trim();
+        let (resolved, dynamic) = if let Some(var) = host_env_ref(trimmed) {
+            let val = std::env::var(var).map_err(|_| anyhow!("环境变量 {k} 引用的宿主机变量 {var} 未设置"))?;
+            ensure!(!val.contains('\0'), "环境变量 {k} 解析结果含非法空字符");
+            (val, true)
+        } else if trimmed.starts_with("op://") {
+            (resolve_onepassword_ref(k, trimmed).await?, true)
+        } else {
+            (raw.clone(), false)
+        };
+        if (dynamic || crate::privacy::sensitive(k)) && !resolved.is_empty() { secret_values.push(resolved.clone()); }
+        values.insert(k.clone(), resolved);
     }
+    Ok(ResolvedEnvironment { values, secret_values })
+}
+
+// Retry a single source only. Delivery, judgment and downstream Bots run once.
+pub(crate) async fn fetch(adapter: &dyn Adapter, ctx: &AdapterCtx<'_>, source: &SourceSpec, dry: bool) -> Result<Vec<RawObservation>> {
+    let managed = source.adapter == "agent" || (source.adapter == "cli" && source.params["script_command"].is_string());
+    if !managed { return adapter.fetch(ctx, source).await; }
     let cfg = ctx.execution;
     cfg.validate()?;
-    if !cfg.output_dir.is_empty() && !dry {
-        std::fs::create_dir_all(&cfg.output_dir)?;
-    }
+    if !cfg.output_dir.is_empty() && !dry { std::fs::create_dir_all(&cfg.output_dir)?; }
     let mut attempt = 0;
     loop {
-        ensure!(
-            !ctx.cancel
-                .as_ref()
-                .is_some_and(|token| token.is_cancelled()),
-            "任务已手动停止"
-        );
+        ensure!(!ctx.cancel.as_ref().is_some_and(|t| t.is_cancelled()), "任务已手动停止");
         let mut result = adapter.fetch(ctx, source).await;
-        let failed = result.as_ref().map_or(true, |rows| {
-            rows.iter()
-                .any(|r| r.payload["failed"].as_f64() == Some(1.0))
-        });
+        let failed = result.as_ref().map_or(true, |rows| rows.iter().any(|r| r.payload["failed"].as_f64() == Some(1.0)));
         if dry || !failed || attempt >= cfg.retries {
             if let Ok(rows) = &mut result {
                 for row in rows {
                     for field in ["text", "next_memory", "error", "stdout", "stderr"] {
-                        if let Some(text) =
-                            row.payload.get(field).and_then(serde_json::Value::as_str)
-                        {
-                            row.payload[field] =
-                                serde_json::Value::String(crate::privacy::text(text));
+                        if let Some(t) = row.payload.get(field).and_then(serde_json::Value::as_str) {
+                            row.payload[field] = serde_json::Value::String(crate::privacy::text(t));
                         }
                     }
                     row.payload["attempts"] = serde_json::json!(attempt + 1);
@@ -272,18 +170,11 @@ pub(crate) async fn fetch(
             return result;
         }
         attempt += 1;
-        crate::pipeline::emit_progress(
-            &ctx.progress,
-            ctx.bot_id,
-            "retry",
-            format!("执行失败，准备重试 {attempt}/{}", cfg.retries),
-            None,
-        );
+        crate::pipeline::emit_progress(&ctx.progress, ctx.bot_id, "retry", format!("执行失败，准备重试 {attempt}/{}", cfg.retries), None);
         let delay = tokio::time::sleep(std::time::Duration::from_secs(1 << (attempt - 1)));
-        if let Some(token) = &ctx.cancel {
-            tokio::select! { _=delay=>{}, _=token.cancelled()=>anyhow::bail!("任务已手动停止") }
-        } else {
-            delay.await;
+        match &ctx.cancel {
+            Some(token) => tokio::select! { _ = delay => {}, _ = token.cancelled() => anyhow::bail!("任务已手动停止") },
+            None => delay.await,
         }
     }
 }

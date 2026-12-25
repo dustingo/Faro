@@ -4,11 +4,11 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::config::AppSettings;
+use crate::config::{format_local_sec, local_now, local_today_str, validate_date_str, validate_safe_path_segment, AppSettings, RuntimePaths};
 use crate::models::{
     BotConfig, BotMemoryRecord, BotRecord, BotRunOutput, BotRunRecord, BotSpec, DeliveryResult,
     DeliveryRow, Finding, Observation, Provenance, RawObservation, ScheduleRecord, Severity,
@@ -17,250 +17,65 @@ use crate::models::{
 use crate::privacy::{decode, encode};
 
 const SCHEMA_SQL: &str = r#"
-CREATE TABLE IF NOT EXISTS settings (
-  key        TEXT PRIMARY KEY,
-  value_json TEXT NOT NULL,
-  updated_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS deliveries (
-  id              INTEGER PRIMARY KEY AUTOINCREMENT,
-  digest_date     TEXT NOT NULL,
-  channel_id      TEXT NOT NULL,
-  status          TEXT NOT NULL,
-  content_hash    TEXT NOT NULL,
-  payload_preview TEXT NOT NULL DEFAULT '',
-  error           TEXT,
-  sent_at         TEXT NOT NULL,
-  UNIQUE (digest_date, channel_id)
-);
-
-CREATE TABLE IF NOT EXISTS bots (
-  id                   TEXT PRIMARY KEY,
-  name                 TEXT NOT NULL,
-  description          TEXT NOT NULL DEFAULT '',
-  bot_type             TEXT NOT NULL DEFAULT 'agent_task',
-  enabled              INTEGER NOT NULL DEFAULT 1,
-  config_json          TEXT NOT NULL DEFAULT '{}',
-  spec_json            TEXT,
-  created_at           TEXT NOT NULL,
-  updated_at           TEXT NOT NULL,
-  last_run_at          TEXT,
-  last_status          TEXT,
-  last_focus_count     INTEGER NOT NULL DEFAULT 0,
-  last_secondary_count INTEGER NOT NULL DEFAULT 0,
-  last_error           TEXT
-);
-
--- Raw snapshots, written BEFORE any judgment.
--- Judgment is a pure function over this table, which is what makes replay
--- ("would this rule have fired last week?") possible without re-fetching.
-CREATE TABLE IF NOT EXISTS observations (
-  id          INTEGER PRIMARY KEY AUTOINCREMENT,
-  bot_id      TEXT NOT NULL,
-  source_id   TEXT NOT NULL,
-  adapter     TEXT NOT NULL DEFAULT '',
-  subject     TEXT NOT NULL,
-  kind        TEXT NOT NULL DEFAULT '',
-  observed_at TEXT NOT NULL,
-  fingerprint TEXT NOT NULL DEFAULT '',
-  payload_json TEXT NOT NULL DEFAULT '{}'
-);
-CREATE INDEX IF NOT EXISTS obs_bot_time    ON observations(bot_id, observed_at DESC);
-CREATE INDEX IF NOT EXISTS obs_subject     ON observations(bot_id, subject, observed_at DESC);
-CREATE INDEX IF NOT EXISTS obs_expiry      ON observations(observed_at);
-
--- Judged results — the unit the user actually reads.
-CREATE TABLE IF NOT EXISTS findings (
-  id            TEXT PRIMARY KEY,
-  bot_id        TEXT NOT NULL,
-  kind          TEXT NOT NULL DEFAULT '',
-  subject       TEXT NOT NULL,
-  severity      TEXT NOT NULL,
-  title         TEXT NOT NULL DEFAULT '',
-  summary       TEXT NOT NULL DEFAULT '',
-  url           TEXT,
-  attributes_json TEXT NOT NULL DEFAULT '{}',
-  confidence    REAL NOT NULL DEFAULT 1.0,
-  provenance    TEXT NOT NULL DEFAULT 'rule',
-  state         TEXT NOT NULL DEFAULT 'new',
-  fingerprint   TEXT NOT NULL DEFAULT '',
-  first_seen_at TEXT NOT NULL,
-  last_seen_at  TEXT NOT NULL
-);
+CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value_json TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS deliveries (id INTEGER PRIMARY KEY AUTOINCREMENT, digest_date TEXT NOT NULL, channel_id TEXT NOT NULL, status TEXT NOT NULL, content_hash TEXT NOT NULL, payload_preview TEXT NOT NULL DEFAULT '', error TEXT, sent_at TEXT NOT NULL, UNIQUE (digest_date, channel_id));
+CREATE TABLE IF NOT EXISTS bots (id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', bot_type TEXT NOT NULL DEFAULT 'agent_task', enabled INTEGER NOT NULL DEFAULT 1, config_json TEXT NOT NULL DEFAULT '{}', spec_json TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, last_run_at TEXT, last_status TEXT, last_focus_count INTEGER NOT NULL DEFAULT 0, last_secondary_count INTEGER NOT NULL DEFAULT 0, last_error TEXT);
+CREATE TABLE IF NOT EXISTS observations (id INTEGER PRIMARY KEY AUTOINCREMENT, bot_id TEXT NOT NULL, source_id TEXT NOT NULL, adapter TEXT NOT NULL DEFAULT '', subject TEXT NOT NULL, kind TEXT NOT NULL DEFAULT '', observed_at TEXT NOT NULL, fingerprint TEXT NOT NULL DEFAULT '', payload_json TEXT NOT NULL DEFAULT '{}');
+CREATE INDEX IF NOT EXISTS obs_bot_time ON observations(bot_id, observed_at DESC);
+CREATE INDEX IF NOT EXISTS obs_subject ON observations(bot_id, subject, observed_at DESC);
+CREATE INDEX IF NOT EXISTS obs_expiry ON observations(observed_at);
+CREATE TABLE IF NOT EXISTS findings (id TEXT PRIMARY KEY, bot_id TEXT NOT NULL, kind TEXT NOT NULL DEFAULT '', subject TEXT NOT NULL, severity TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', summary TEXT NOT NULL DEFAULT '', url TEXT, attributes_json TEXT NOT NULL DEFAULT '{}', confidence REAL NOT NULL DEFAULT 1.0, provenance TEXT NOT NULL DEFAULT 'rule', state TEXT NOT NULL DEFAULT 'new', fingerprint TEXT NOT NULL DEFAULT '', first_seen_at TEXT NOT NULL, last_seen_at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS findings_bot_time ON findings(bot_id, last_seen_at DESC);
-CREATE INDEX IF NOT EXISTS findings_sev      ON findings(state, severity);
-CREATE INDEX IF NOT EXISTS findings_fp       ON findings(fingerprint);
-
--- Per-source backoff state, so one dead upstream does not get hammered.
-CREATE TABLE IF NOT EXISTS source_health (
-  bot_id            TEXT NOT NULL,
-  source_id         TEXT NOT NULL,
-  consecutive_fails INTEGER NOT NULL DEFAULT 0,
-  next_attempt_at   TEXT,
-  last_error        TEXT,
-  updated_at        TEXT NOT NULL,
-  PRIMARY KEY (bot_id, source_id)
-);
-
--- De-duplication ledger: one row per (rule-visible event) that has been sent.
-CREATE TABLE IF NOT EXISTS finding_deliveries (
-  finding_id  TEXT NOT NULL,
-  channel     TEXT NOT NULL,
-  fingerprint TEXT NOT NULL,
-  sent_at     TEXT NOT NULL,
-  PRIMARY KEY (finding_id, channel, fingerprint)
-);
-
-CREATE TABLE IF NOT EXISTS bot_runs (
-  id                 INTEGER PRIMARY KEY AUTOINCREMENT,
-  bot_id             TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
-  schedule_id        TEXT,
-  trigger_type       TEXT NOT NULL,
-  started_at         TEXT NOT NULL,
-  finished_at        TEXT NOT NULL,
-  status             TEXT NOT NULL,
-  digest_date        TEXT NOT NULL,
-  window_start       TEXT NOT NULL,
-  window_end         TEXT NOT NULL,
-  focus_count        INTEGER NOT NULL DEFAULT 0,
-  secondary_count    INTEGER NOT NULL DEFAULT 0,
-  all_sources_failed INTEGER NOT NULL DEFAULT 0,
-  digest_json        TEXT NOT NULL,
-  slim_json          TEXT NOT NULL DEFAULT '',
-  digest_search      TEXT NOT NULL DEFAULT '',
-  deliveries_json    TEXT NOT NULL DEFAULT '[]',
-  error              TEXT
-);
-
+CREATE INDEX IF NOT EXISTS findings_sev ON findings(state, severity);
+CREATE INDEX IF NOT EXISTS findings_fp ON findings(fingerprint);
+CREATE TABLE IF NOT EXISTS source_health (bot_id TEXT NOT NULL, source_id TEXT NOT NULL, consecutive_fails INTEGER NOT NULL DEFAULT 0, next_attempt_at TEXT, last_error TEXT, updated_at TEXT NOT NULL, PRIMARY KEY (bot_id, source_id));
+CREATE TABLE IF NOT EXISTS finding_deliveries (finding_id TEXT NOT NULL, channel TEXT NOT NULL, fingerprint TEXT NOT NULL, sent_at TEXT NOT NULL, PRIMARY KEY (finding_id, channel, fingerprint));
+CREATE TABLE IF NOT EXISTS bot_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE, schedule_id TEXT, trigger_type TEXT NOT NULL, started_at TEXT NOT NULL, finished_at TEXT NOT NULL, status TEXT NOT NULL, digest_date TEXT NOT NULL, window_start TEXT NOT NULL, window_end TEXT NOT NULL, focus_count INTEGER NOT NULL DEFAULT 0, secondary_count INTEGER NOT NULL DEFAULT 0, all_sources_failed INTEGER NOT NULL DEFAULT 0, digest_json TEXT NOT NULL, slim_json TEXT NOT NULL DEFAULT '', digest_search TEXT NOT NULL DEFAULT '', deliveries_json TEXT NOT NULL DEFAULT '[]', error TEXT);
 CREATE INDEX IF NOT EXISTS bot_runs_bot_idx ON bot_runs(bot_id, id DESC);
-
-CREATE TABLE IF NOT EXISTS schedules (
-  id            TEXT PRIMARY KEY,
-  name          TEXT NOT NULL,
-  enabled       INTEGER NOT NULL DEFAULT 1,
-  hour          INTEGER NOT NULL DEFAULT 9,
-  minute        INTEGER NOT NULL DEFAULT 0,
-  weekdays_json TEXT NOT NULL DEFAULT '[1,2,3,4,5,6,7]',
-  bot_ids_json  TEXT NOT NULL DEFAULT '[]',
-  last_run_date TEXT,
-  last_run_at   TEXT,
-  last_status   TEXT,
-  created_at    TEXT NOT NULL,
-  updated_at    TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS scheduled_bot_attempts (
-  schedule_id     TEXT NOT NULL REFERENCES schedules(id) ON DELETE CASCADE,
-  run_date        TEXT NOT NULL,
-  bot_id          TEXT NOT NULL,
-  status          TEXT NOT NULL,
-  PRIMARY KEY (schedule_id, run_date, bot_id)
-);
-
-CREATE TABLE IF NOT EXISTS bot_memory (
-  bot_id         TEXT PRIMARY KEY REFERENCES bots(id) ON DELETE CASCADE,
-  summary_md     TEXT NOT NULL DEFAULT '',
-  incidents_json TEXT NOT NULL DEFAULT '{}',
-  last_delta     TEXT NOT NULL DEFAULT '',
-  last_run_id    INTEGER,
-  updated_at     TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS bot_run_daily_stats (
-  bot_id        TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
-  day           TEXT NOT NULL,
-  ok_count      INTEGER NOT NULL DEFAULT 0,
-  partial_count INTEGER NOT NULL DEFAULT 0,
-  failed_count  INTEGER NOT NULL DEFAULT 0,
-  other_count   INTEGER NOT NULL DEFAULT 0,
-  PRIMARY KEY (bot_id, day)
-);
+CREATE TABLE IF NOT EXISTS schedules (id TEXT PRIMARY KEY, name TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1, hour INTEGER NOT NULL DEFAULT 9, minute INTEGER NOT NULL DEFAULT 0, weekdays_json TEXT NOT NULL DEFAULT '[1,2,3,4,5,6,7]', bot_ids_json TEXT NOT NULL DEFAULT '[]', last_run_date TEXT, last_run_at TEXT, last_status TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS scheduled_bot_attempts (schedule_id TEXT NOT NULL REFERENCES schedules(id) ON DELETE CASCADE, run_date TEXT NOT NULL, bot_id TEXT NOT NULL, status TEXT NOT NULL, PRIMARY KEY (schedule_id, run_date, bot_id));
+CREATE TABLE IF NOT EXISTS bot_memory (bot_id TEXT PRIMARY KEY REFERENCES bots(id) ON DELETE CASCADE, summary_md TEXT NOT NULL DEFAULT '', incidents_json TEXT NOT NULL DEFAULT '{}', last_delta TEXT NOT NULL DEFAULT '', last_run_id INTEGER, updated_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS bot_run_daily_stats (bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE, day TEXT NOT NULL, ok_count INTEGER NOT NULL DEFAULT 0, partial_count INTEGER NOT NULL DEFAULT 0, failed_count INTEGER NOT NULL DEFAULT 0, other_count INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (bot_id, day));
 CREATE INDEX IF NOT EXISTS bot_run_daily_stats_day_idx ON bot_run_daily_stats(day);
-
-CREATE TABLE IF NOT EXISTS bot_runs_cjk_idx (
-  token  TEXT NOT NULL,
-  run_id INTEGER NOT NULL REFERENCES bot_runs(id) ON DELETE CASCADE,
-  PRIMARY KEY (token, run_id)
-) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS bot_runs_cjk_idx (token TEXT NOT NULL, run_id INTEGER NOT NULL REFERENCES bot_runs(id) ON DELETE CASCADE, PRIMARY KEY (token, run_id)) WITHOUT ROWID;
 "#;
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct DbFileIdentity {
-    path: PathBuf,
-    #[cfg(unix)]
-    dev: u64,
-    #[cfg(unix)]
-    ino: u64,
-}
+const COLUMN_MIGRATIONS: &[(&str, &str, &str)] = &[
+    ("bots", "spec_json", "TEXT"),
+    ("bot_runs", "is_read", "INTEGER NOT NULL DEFAULT 0"),
+    ("schedules", "recurrence", "TEXT NOT NULL DEFAULT ''"),
+    ("bot_runs", "starred", "INTEGER NOT NULL DEFAULT 0"),
+    ("bot_runs", "excerpt", "TEXT NOT NULL DEFAULT ''"),
+    ("bot_runs", "parent_run_id", "INTEGER"),
+    ("bot_runs", "parent_bot_id", "TEXT"),
+    ("bot_runs", "root_run_id", "INTEGER"),
+    ("bot_runs", "chain_depth", "INTEGER NOT NULL DEFAULT 0"),
+    ("bot_runs", "slim_json", "TEXT NOT NULL DEFAULT ''"),
+    ("bot_runs", "digest_search", "TEXT NOT NULL DEFAULT ''"),
+    ("bot_runs", "pi_session_path", "TEXT"),
+];
 
-static CONNECTION_CACHE: OnceLock<Mutex<HashMap<DbFileIdentity, Arc<Mutex<Connection>>>>> =
-    OnceLock::new();
-
-fn db_file_identity(path: &Path) -> Option<DbFileIdentity> {
-    let canonical = std::fs::canonicalize(path).ok()?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let meta = std::fs::metadata(&canonical).ok()?;
-        Some(DbFileIdentity {
-            path: canonical,
-            dev: meta.dev(),
-            ino: meta.ino(),
-        })
-    }
-    #[cfg(not(unix))]
-    {
-        // INV-DB-05: Stable path identity on Windows (never key on mutable file length).
-        Some(DbFileIdentity { path: canonical })
-    }
-}
-
-/// Extract deduplicated 1- and 2-char non-ASCII (CJK) tokens from short run text
-/// so 1-2 char CJK searches hit `bot_runs_cjk_idx` in O(log N) instead of scanning blobs.
-fn extract_cjk_short_tokens(excerpt: &str, error: Option<&str>) -> Vec<String> {
-    let mut set: HashSet<String> = HashSet::new();
-    for src in [Some(excerpt), error].into_iter().flatten() {
-        let chars: Vec<char> = src.chars().take(512).collect();
-        for i in 0..chars.len() {
-            let c1 = chars[i];
-            if !c1.is_ascii() && !c1.is_whitespace() {
-                set.insert(c1.to_lowercase().to_string());
-                if i + 1 < chars.len() {
-                    let c2 = chars[i + 1];
-                    if !c2.is_ascii() && !c2.is_whitespace() {
-                        let mut bi = String::with_capacity(8);
-                        for ch in c1.to_lowercase() {
-                            bi.push(ch);
-                        }
-                        for ch in c2.to_lowercase() {
-                            bi.push(ch);
-                        }
-                        set.insert(bi);
-                    }
-                }
-            }
-        }
-    }
-    set.into_iter().collect()
-}
+const POST_MIGRATION_INDEXES_SQL: &str = r#"
+CREATE INDEX IF NOT EXISTS bot_runs_index_cov ON bot_runs(id DESC, bot_id, status, trigger_type, finished_at, is_read, starred, focus_count, excerpt);
+CREATE INDEX IF NOT EXISTS bot_runs_bot_pulse_cov ON bot_runs(bot_id, id DESC, status, finished_at, focus_count);
+CREATE INDEX IF NOT EXISTS bot_runs_unread_idx ON bot_runs(bot_id, id DESC) WHERE is_read = 0;
+CREATE INDEX IF NOT EXISTS bot_runs_pi_session_idx ON bot_runs(pi_session_path) WHERE pi_session_path IS NOT NULL;
+CREATE INDEX IF NOT EXISTS bot_runs_starred_finished_idx ON bot_runs(starred, finished_at);
+CREATE INDEX IF NOT EXISTS finding_deliveries_lookup_idx ON finding_deliveries(finding_id, channel, sent_at DESC);
+CREATE INDEX IF NOT EXISTS deliveries_sent_idx ON deliveries(sent_at);
+CREATE INDEX IF NOT EXISTS findings_last_seen_idx ON findings(last_seen_at);
+"#;
 
 const FTS_TRIGGERS_SQL: &str = r#"
 CREATE TRIGGER IF NOT EXISTS bot_runs_ai AFTER INSERT ON bot_runs BEGIN
-  INSERT INTO bot_runs_fts(rowid, excerpt, error, finished_at, digest_search)
-  VALUES (new.id, new.excerpt, new.error, new.finished_at, new.digest_search);
+  INSERT INTO bot_runs_fts(rowid, excerpt, error, finished_at, digest_search) VALUES (new.id, new.excerpt, new.error, new.finished_at, new.digest_search);
 END;
-
 CREATE TRIGGER IF NOT EXISTS bot_runs_ad AFTER DELETE ON bot_runs BEGIN
-  INSERT INTO bot_runs_fts(bot_runs_fts, rowid, excerpt, error, finished_at, digest_search)
-  VALUES ('delete', old.id, old.excerpt, old.error, old.finished_at, old.digest_search);
+  INSERT INTO bot_runs_fts(bot_runs_fts, rowid, excerpt, error, finished_at, digest_search) VALUES ('delete', old.id, old.excerpt, old.error, old.finished_at, old.digest_search);
 END;
-
 CREATE TRIGGER IF NOT EXISTS bot_runs_au AFTER UPDATE OF excerpt, error, finished_at, digest_search ON bot_runs BEGIN
-  INSERT INTO bot_runs_fts(bot_runs_fts, rowid, excerpt, error, finished_at, digest_search)
-  VALUES ('delete', old.id, old.excerpt, old.error, old.finished_at, old.digest_search);
-  INSERT INTO bot_runs_fts(rowid, excerpt, error, finished_at, digest_search)
-  VALUES (new.id, new.excerpt, new.error, new.finished_at, new.digest_search);
+  INSERT INTO bot_runs_fts(bot_runs_fts, rowid, excerpt, error, finished_at, digest_search) VALUES ('delete', old.id, old.excerpt, old.error, old.finished_at, old.digest_search);
+  INSERT INTO bot_runs_fts(rowid, excerpt, error, finished_at, digest_search) VALUES (new.id, new.excerpt, new.error, new.finished_at, new.digest_search);
 END;
 "#;
 
@@ -279,10 +94,8 @@ BEGIN
     CASE WHEN new.status NOT IN ('ok', 'partial', 'failed') THEN 1 ELSE 0 END
   )
   ON CONFLICT(bot_id, day) DO UPDATE SET
-    ok_count = ok_count + excluded.ok_count,
-    partial_count = partial_count + excluded.partial_count,
-    failed_count = failed_count + excluded.failed_count,
-    other_count = other_count + excluded.other_count;
+    ok_count = ok_count + excluded.ok_count, partial_count = partial_count + excluded.partial_count,
+    failed_count = failed_count + excluded.failed_count, other_count = other_count + excluded.other_count;
 END;
 "#;
 
@@ -292,655 +105,332 @@ pub const OVERVIEW_BOT_PULSE_RUNS: usize = 12;
 pub const MAX_DIGEST_SEARCH_BYTES: usize = 64 * 1024;
 const FALLBACK_OBSERVATION_RETENTION_DAYS: u32 = 30;
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct StorageStats {
-    pub db_bytes: u64,
-    pub freelist_bytes: u64,
-    pub runs_total: usize,
-    pub observations_total: usize,
-    pub findings_total: usize,
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct DbFileIdentity { path: PathBuf, #[cfg(unix)] dev: u64, #[cfg(unix)] ino: u64 }
+
+static CONNECTION_CACHE: OnceLock<Mutex<HashMap<DbFileIdentity, Arc<Mutex<Connection>>>>> = OnceLock::new();
+
+fn db_file_identity(path: &Path) -> Option<DbFileIdentity> {
+    let canonical = std::fs::canonicalize(path).ok()?;
+    #[cfg(unix)]
+    { use std::os::unix::fs::MetadataExt; let m = std::fs::metadata(&canonical).ok()?; Some(DbFileIdentity { path: canonical, dev: m.dev(), ino: m.ino() }) }
+    #[cfg(not(unix))]
+    { Some(DbFileIdentity { path: canonical }) } // INV-DB-05: stable path identity on Windows
 }
+
+fn extract_cjk_short_tokens(excerpt: &str, error: Option<&str>) -> Vec<String> {
+    let mut set = HashSet::new();
+    for src in [Some(excerpt), error].into_iter().flatten() {
+        let chars: Vec<char> = src.chars().take(512).collect();
+        for i in 0..chars.len() {
+            let c1 = chars[i];
+            if !c1.is_ascii() && !c1.is_whitespace() {
+                set.insert(c1.to_lowercase().to_string());
+                if let Some(&c2) = chars.get(i + 1).filter(|c| !c.is_ascii() && !c.is_whitespace()) {
+                    let mut bi = String::with_capacity(8);
+                    bi.extend(c1.to_lowercase()); bi.extend(c2.to_lowercase());
+                    set.insert(bi);
+                }
+            }
+        }
+    }
+    set.into_iter().collect()
+}
+
+fn sidecar_path(base: &Path, suffix: &str) -> PathBuf {
+    let mut s = base.as_os_str().to_os_string();
+    s.push(suffix);
+    PathBuf::from(s)
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StorageStats { pub db_bytes: u64, pub freelist_bytes: u64, pub runs_total: usize, pub observations_total: usize, pub findings_total: usize }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MaintenanceReport {
-    pub pruned_runs: usize,
-    pub pruned_observations: usize,
-    pub pruned_findings: usize,
-    pub pruned_deliveries: usize,
-    pub pruned_files: usize,
-    pub before: StorageStats,
-    pub after: StorageStats,
+    pub pruned_runs: usize, pub pruned_observations: usize, pub pruned_findings: usize,
+    pub pruned_deliveries: usize, pub pruned_files: usize, pub before: StorageStats, pub after: StorageStats,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct StatusCounts {
-    pub ok: usize,
-    pub partial: usize,
-    pub failed: usize,
-    pub other: usize,
-}
+pub struct StatusCounts { pub ok: usize, pub partial: usize, pub failed: usize, pub other: usize }
 
 impl StatusCounts {
-    pub fn total(&self) -> usize {
-        self.ok + self.partial + self.failed + self.other
-    }
-
+    pub fn total(&self) -> usize { self.ok + self.partial + self.failed + self.other }
     pub fn add_status(&mut self, status: &str, count: usize) {
-        match status {
-            "ok" => self.ok += count,
-            "partial" => self.partial += count,
-            "failed" => self.failed += count,
-            _ => self.other += count,
-        }
+        match status { "ok" => self.ok += count, "partial" => self.partial += count, "failed" => self.failed += count, _ => self.other += count }
     }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BotOverviewStats {
-    pub total_runs: usize,
-    pub ok_runs: usize,
-    #[serde(default)]
-    pub partial_runs: usize,
-    #[serde(default)]
-    pub failed_runs: usize,
-    pub recent_statuses: Vec<String>,
-    pub latest_id: Option<i64>,
-    pub latest_finished_at: Option<String>,
-    pub latest_status: Option<String>,
-    pub latest_focus_count: i64,
+    pub total_runs: usize, pub ok_runs: usize, #[serde(default)] pub partial_runs: usize,
+    #[serde(default)] pub failed_runs: usize, pub recent_statuses: Vec<String>,
+    pub latest_id: Option<i64>, pub latest_finished_at: Option<String>,
+    pub latest_status: Option<String>, pub latest_focus_count: i64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct OverviewStats {
-    pub today: String,
-    pub totals: StatusCounts,
-    pub unread: usize,
-    pub daily: Vec<(String, StatusCounts)>,
-    pub by_bot: HashMap<String, BotOverviewStats>,
+    pub today: String, pub totals: StatusCounts, pub unread: usize,
+    pub daily: Vec<(String, StatusCounts)>, pub by_bot: HashMap<String, BotOverviewStats>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RunIndexRecord {
-    pub id: i64,
-    pub bot_id: String,
-    pub status: String,
-    pub trigger_type: String,
-    pub finished_at: String,
-    #[serde(rename = "read")]
-    pub read: bool,
-    pub starred: bool,
-    pub summary: String,
-    pub focus_count: i64,
+    pub id: i64, pub bot_id: String, pub status: String, pub trigger_type: String,
+    pub finished_at: String, #[serde(rename = "read")] pub read: bool,
+    pub starred: bool, pub summary: String, pub focus_count: i64,
+}
+
+fn query_all<T>(conn: &Connection, sql: &str, p: impl rusqlite::Params, f: impl FnMut(&Row<'_>) -> rusqlite::Result<T>) -> Result<Vec<T>> {
+    let mut stmt = conn.prepare_cached(sql)?;
+    let rows = stmt.query_map(p, f)?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+fn query_opt<T>(conn: &Connection, sql: &str, p: impl rusqlite::Params, f: impl FnOnce(&Row<'_>) -> rusqlite::Result<T>) -> Result<Option<T>> {
+    Ok(conn.prepare_cached(sql)?.query_row(p, f).optional()?)
+}
+
+fn migration_done(tx: &Connection, key: &str) -> Result<bool> {
+    Ok(tx.query_row("SELECT EXISTS (SELECT 1 FROM settings WHERE key = ?1)", params![key], |r| r.get(0))?)
+}
+
+fn mark_migration_done(tx: &Connection, key: &str) -> Result<()> {
+    tx.execute("INSERT OR REPLACE INTO settings (key, value_json, updated_at) VALUES (?1, 'true', datetime('now'))", params![key])?;
+    Ok(())
 }
 
 #[derive(Clone)]
-pub struct Database {
-    db_path: PathBuf,
-    conn: Arc<Mutex<Connection>>,
-}
+pub struct Database { db_path: PathBuf, conn: Arc<Mutex<Connection>> }
 
 impl Database {
-    fn open_connection(db_path: &Path) -> Result<Connection> {
-        let conn = Connection::open(db_path)
-            .with_context(|| format!("failed to open sqlite db {}", db_path.display()))?;
-        conn.busy_timeout(Duration::from_secs(5))?;
-        conn.execute_batch(
-            "PRAGMA foreign_keys=ON; PRAGMA secure_delete=OFF; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA mmap_size=268435456; PRAGMA cache_size=-16000;",
-        )?;
-        Ok(conn)
-    }
-
-    fn with_conn(db_path: PathBuf) -> Result<Self> {
-        let conn = Self::open_connection(&db_path)?;
-        Ok(Self {
-            db_path,
-            conn: Arc::new(Mutex::new(conn)),
-        })
-    }
-
     pub fn open(db_path: impl AsRef<Path>) -> Result<Self> {
         let path = db_path.as_ref().to_path_buf();
         if let Some(ident) = db_file_identity(&path) {
-            if let Ok(guard) = CONNECTION_CACHE.get_or_init(Default::default).lock() {
-                if let Some(conn) = guard.get(&ident) {
-                    return Ok(Self {
-                        db_path: path,
-                        conn: Arc::clone(conn),
-                    });
-                }
+            if let Ok(g) = CONNECTION_CACHE.get_or_init(Default::default).lock() {
+                if let Some(c) = g.get(&ident) { return Ok(Self { db_path: path, conn: Arc::clone(c) }); }
             }
         }
         if let Some(parent) = path.parent() {
             let existed = parent.exists();
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("failed to create db dir {}", parent.display()))?;
-            if !existed {
-                crate::privacy::enforce_private_file(parent);
-            }
+            std::fs::create_dir_all(parent).with_context(|| format!("failed to create db dir {}", parent.display()))?;
+            if !existed { crate::privacy::enforce_private_file(parent); }
         }
-        let db = Self::with_conn(path)?;
+        let conn = Connection::open(&path).with_context(|| format!("failed to open sqlite db {}", path.display()))?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA secure_delete=OFF; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA mmap_size=268435456; PRAGMA cache_size=-16000;")?;
+        let db = Self { db_path: path, conn: Arc::new(Mutex::new(conn)) };
         db.init_schema()?;
         crate::privacy::enforce_private_file(&db.db_path);
-        for suffix in ["-wal", "-shm"] {
-            let mut sidecar = db.db_path.as_os_str().to_os_string();
-            sidecar.push(suffix);
-            let sidecar_path = PathBuf::from(sidecar);
-            if sidecar_path.exists() {
-                crate::privacy::enforce_private_file(&sidecar_path);
-            }
+        for suf in ["-wal", "-shm"] {
+            let sp = sidecar_path(&db.db_path, suf);
+            if sp.exists() { crate::privacy::enforce_private_file(&sp); }
         }
         if let Some(ident) = db_file_identity(&db.db_path) {
-            if let Ok(mut guard) = CONNECTION_CACHE.get_or_init(Default::default).lock() {
-                guard.retain(|k, _| k.path != ident.path || k == &ident);
-                if guard.len() > 8 {
-                    guard.retain(|k, _| db_file_identity(&k.path).as_ref() == Some(k));
-                }
-                guard.insert(ident, Arc::clone(&db.conn));
+            if let Ok(mut g) = CONNECTION_CACHE.get_or_init(Default::default).lock() {
+                g.retain(|k, _| k.path != ident.path || k == &ident);
+                if g.len() > 8 { g.retain(|k, _| db_file_identity(&k.path).as_ref() == Some(k)); }
+                g.insert(ident, Arc::clone(&db.conn));
             }
         }
         Ok(db)
     }
 
-    pub fn path(&self) -> &Path {
-        &self.db_path
+    pub fn path(&self) -> &Path { &self.db_path }
+    fn connect(&self) -> Result<MutexGuard<'_, Connection>> { self.conn.lock().map_err(|_| anyhow::anyhow!("sqlite connection lock poisoned")) }
+
+    /// Execute `f` inside an atomic SQLite IMMEDIATE transaction (used by `portability.rs` `INV-PORT-01`).
+    pub fn with_transaction<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let out = f(&tx)?;
+        tx.commit()?;
+        Ok(out)
     }
 
     pub(crate) fn try_run_lock(&self, kind: &str, id: &str) -> Result<Option<std::fs::File>> {
-        let db_path = self.db_path.canonicalize()?;
-        let mut lock_dir = db_path.into_os_string();
-        lock_dir.push(".locks");
-        let lock_dir = PathBuf::from(lock_dir);
+        let lock_dir = sidecar_path(&self.db_path.canonicalize()?, ".locks");
         std::fs::create_dir_all(&lock_dir)?;
-        let id_hash = crate::bots::sha256_hex(id);
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(lock_dir.join(format!("{kind}-{id_hash}")))?;
+        let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
+            .open(lock_dir.join(format!("{kind}-{}", crate::bots::sha256_hex(id))))?;
         match fs2::FileExt::try_lock_exclusive(&file) {
             Ok(()) => Ok(Some(file)),
-            Err(err) if err.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
-                Ok(None)
-            }
-            Err(err) => Err(err.into()),
+            Err(e) if e.raw_os_error() == fs2::lock_contended_error().raw_os_error() => Ok(None),
+            Err(e) => Err(e.into()),
         }
     }
 
-    fn connect(&self) -> Result<MutexGuard<'_, Connection>> {
-        self.conn
-            .lock()
-            .map_err(|_| anyhow::anyhow!("sqlite connection lock poisoned"))
-    }
-
     pub fn maintenance_checkpoint(&self) -> Result<()> {
-        let conn = self.connect()?;
-        conn.execute_batch(
-            "PRAGMA incremental_vacuum(200); PRAGMA wal_checkpoint(TRUNCATE); PRAGMA optimize;",
-        )?;
+        self.connect()?.execute_batch("PRAGMA incremental_vacuum(200); PRAGMA wal_checkpoint(TRUNCATE); PRAGMA optimize;")?;
         Ok(())
     }
 
     pub fn storage_stats(&self) -> Result<StorageStats> {
-        let mut db_bytes = std::fs::metadata(&self.db_path)
-            .map(|m| m.len())
-            .unwrap_or(0);
-        for suffix in ["-wal", "-shm"] {
-            let mut sidecar = self.db_path.as_os_str().to_os_string();
-            sidecar.push(suffix);
-            db_bytes += std::fs::metadata(PathBuf::from(sidecar))
-                .map(|m| m.len())
-                .unwrap_or(0);
-        }
+        let mut db_bytes = std::fs::metadata(&self.db_path).map_or(0, |m| m.len());
+        for suf in ["-wal", "-shm"] { db_bytes += std::fs::metadata(sidecar_path(&self.db_path, suf)).map_or(0, |m| m.len()); }
         let conn = self.connect()?;
-        let page_size: u64 = conn
-            .query_row("PRAGMA page_size;", [], |r| r.get::<_, i64>(0))?
-            .max(0) as u64;
-        let freelist_count: u64 = conn
-            .query_row("PRAGMA freelist_count;", [], |r| r.get::<_, i64>(0))?
-            .max(0) as u64;
-        let runs_total: usize = conn
-            .query_row("SELECT COUNT(*) FROM bot_runs", [], |r| r.get::<_, i64>(0))?
-            .max(0) as usize;
-        let observations_total: usize = conn
-            .query_row("SELECT COUNT(*) FROM observations", [], |r| {
-                r.get::<_, i64>(0)
-            })?
-            .max(0) as usize;
-        let findings_total: usize = conn
-            .query_row("SELECT COUNT(*) FROM findings", [], |r| r.get::<_, i64>(0))?
-            .max(0) as usize;
+        let q = |sql: &str| -> Result<u64> { Ok(conn.query_row(sql, [], |r| r.get::<_, i64>(0))?.max(0) as u64) };
+        let (page_size, freelist_count) = (q("PRAGMA page_size;")?, q("PRAGMA freelist_count;")?);
         Ok(StorageStats {
-            db_bytes,
-            freelist_bytes: page_size.saturating_mul(freelist_count),
-            runs_total,
-            observations_total,
-            findings_total,
+            db_bytes, freelist_bytes: page_size.saturating_mul(freelist_count),
+            runs_total: q("SELECT COUNT(*) FROM bot_runs")? as usize,
+            observations_total: q("SELECT COUNT(*) FROM observations")? as usize,
+            findings_total: q("SELECT COUNT(*) FROM findings")? as usize,
         })
     }
 
-    /// Reclaim all unused SQLite pages and truncate the WAL file.
     pub fn compact_storage(&self) -> Result<StorageStats> {
-        {
-            let conn = self.connect()?;
-            conn.execute_batch(
-                "PRAGMA wal_checkpoint(TRUNCATE); VACUUM; PRAGMA wal_checkpoint(TRUNCATE); PRAGMA optimize;",
-            )?;
-        }
+        self.connect()?.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM; PRAGMA wal_checkpoint(TRUNCATE); PRAGMA optimize;")?;
         self.storage_stats()
     }
 
     fn init_schema(&self) -> Result<()> {
         let mut conn = self.connect()?;
         conn.execute_batch("PRAGMA journal_mode=WAL;")?;
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(SCHEMA_SQL)?;
-        // Additive migrations for databases created before a column existed.
-        // `CREATE TABLE IF NOT EXISTS` will not add columns to an existing table.
-        let mut added_slim = false;
-        let mut added_search = false;
-        let mut added_pi_session = false;
-        for (table, column, decl) in [
-            ("bots", "spec_json", "TEXT"),
-            ("bot_runs", "is_read", "INTEGER NOT NULL DEFAULT 0"),
-            ("schedules", "recurrence", "TEXT NOT NULL DEFAULT ''"),
-            ("bot_runs", "starred", "INTEGER NOT NULL DEFAULT 0"),
-            ("bot_runs", "excerpt", "TEXT NOT NULL DEFAULT ''"),
-            ("bot_runs", "parent_run_id", "INTEGER"),
-            ("bot_runs", "parent_bot_id", "TEXT"),
-            ("bot_runs", "root_run_id", "INTEGER"),
-            ("bot_runs", "chain_depth", "INTEGER NOT NULL DEFAULT 0"),
-            ("bot_runs", "slim_json", "TEXT NOT NULL DEFAULT ''"),
-            ("bot_runs", "digest_search", "TEXT NOT NULL DEFAULT ''"),
-            ("bot_runs", "pi_session_path", "TEXT"),
-        ] {
-            let has: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?",
-                params![table, column],
-                |r| r.get(0),
-            )?;
+        let (mut added_slim, mut added_search, mut added_pi) = (false, false, false);
+        for &(table, col, decl) in COLUMN_MIGRATIONS {
+            let has: i64 = tx.query_row("SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2", params![table, col], |r| r.get(0))?;
             if has == 0 {
-                tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl};"))?;
-                if column == "excerpt" {
+                tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {col} {decl};"))?;
+                if col == "excerpt" {
                     tx.execute("UPDATE bot_runs SET excerpt=substr(coalesce(error,json_extract(digest_json,'$.summary'),''),1,180) WHERE json_valid(digest_json)", [])?;
                 }
-                if table == "bot_runs" && column == "slim_json" {
-                    added_slim = true;
-                }
-                if table == "bot_runs" && column == "digest_search" {
-                    added_search = true;
-                }
-                if table == "bot_runs" && column == "pi_session_path" {
-                    added_pi_session = true;
-                }
+                if table == "bot_runs" { added_slim |= col == "slim_json"; added_search |= col == "digest_search"; added_pi |= col == "pi_session_path"; }
             }
         }
-        // Covering & partial indexes created AFTER additive columns exist (fixes INV-DB-07).
-        tx.execute_batch(
-            "CREATE INDEX IF NOT EXISTS bot_runs_index_cov ON bot_runs(id DESC, bot_id, status, trigger_type, finished_at, is_read, starred, focus_count, excerpt);
-             CREATE INDEX IF NOT EXISTS bot_runs_bot_pulse_cov ON bot_runs(bot_id, id DESC, status, finished_at, focus_count);
-             CREATE INDEX IF NOT EXISTS bot_runs_unread_idx ON bot_runs(bot_id, id DESC) WHERE is_read = 0;
-             CREATE INDEX IF NOT EXISTS bot_runs_pi_session_idx ON bot_runs(pi_session_path) WHERE pi_session_path IS NOT NULL;
-             CREATE INDEX IF NOT EXISTS bot_runs_starred_finished_idx ON bot_runs(starred, finished_at);
-             CREATE INDEX IF NOT EXISTS finding_deliveries_lookup_idx ON finding_deliveries(finding_id, channel, sent_at DESC);
-             CREATE INDEX IF NOT EXISTS deliveries_sent_idx ON deliveries(sent_at);
-             CREATE INDEX IF NOT EXISTS findings_last_seen_idx ON findings(last_seen_at);",
-        )?;
+        // INV-DB-07: covering/partial indexes created strictly AFTER additive columns exist.
+        tx.execute_batch(POST_MIGRATION_INDEXES_SQL)?;
         if added_slim || added_search {
-            let rows: Vec<(i64, String)> = {
-                let mut stmt = tx.prepare_cached("SELECT id, digest_json FROM bot_runs")?;
-                let mapped = stmt.query_map([], |r| {
-                    Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-                })?;
-                mapped.collect::<rusqlite::Result<Vec<_>>>()?
-            };
-            for (id, digest_json) in rows {
-                let slim = slim_digest_json(&digest_json);
-                let search = digest_search_text(&digest_json);
-                tx.execute(
-                    "UPDATE bot_runs SET slim_json = ?, digest_search = ? WHERE id = ?",
-                    params![slim, search, id],
-                )?;
+            for (id, dj) in query_all(&tx, "SELECT id, digest_json FROM bot_runs", [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))? {
+                tx.execute("UPDATE bot_runs SET slim_json = ?1, digest_search = ?2 WHERE id = ?3", params![slim_digest_json(&dj), digest_search_text(&dj), id])?;
             }
         }
-        if added_pi_session {
-            let rows: Vec<(i64, String)> = {
-                let mut stmt = tx.prepare_cached(
-                    "SELECT id, digest_json FROM bot_runs WHERE instr(digest_json, 'pi-session-') > 0",
-                )?;
-                let mapped = stmt.query_map([], |r| {
-                    Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-                })?;
-                mapped.collect::<rusqlite::Result<Vec<_>>>()?
-            };
-            for (id, digest_json) in rows {
-                let paths = crate::agent_cli::extract_pi_session_paths_from_digest_json(&digest_json);
-                if !paths.is_empty() {
-                    tx.execute(
-                        "UPDATE bot_runs SET pi_session_path = ?1 WHERE id = ?2",
-                        params![paths.join("\n"), id],
-                    )?;
-                }
+        if added_pi {
+            for (id, dj) in query_all(&tx, "SELECT id, digest_json FROM bot_runs WHERE instr(digest_json, 'pi-session-') > 0", [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))? {
+                let paths = crate::agent_cli::extract_pi_session_paths_from_digest_json(&dj);
+                if !paths.is_empty() { tx.execute("UPDATE bot_runs SET pi_session_path = ?1 WHERE id = ?2", params![paths.join("\n"), id])?; }
             }
         }
         let mut rebuild_fts = added_search;
-        let fts_sql: Option<String> = tx
-            .query_row(
-                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'bot_runs_fts'",
-                [],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let needs_fts_create = fts_sql.is_none()
-            || fts_sql
-                .as_deref()
-                .is_some_and(|sql| !sql.to_ascii_lowercase().contains("content='bot_runs'"));
-        if needs_fts_create {
-            tx.execute_batch(
-                "DROP TRIGGER IF EXISTS bot_runs_ai;
-                 DROP TRIGGER IF EXISTS bot_runs_ad;
-                 DROP TRIGGER IF EXISTS bot_runs_au;
-                 DROP TABLE IF EXISTS bot_runs_fts;
-                 CREATE VIRTUAL TABLE bot_runs_fts USING fts5(
-                   excerpt,
-                   error,
-                   finished_at,
-                   digest_search,
-                   content='bot_runs',
-                   content_rowid='id',
-                   tokenize='trigram'
-                 );",
-            )?;
+        let fts_sql: Option<String> = query_opt(&tx, "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'bot_runs_fts'", [], |r| r.get(0))?;
+        if fts_sql.is_none_or(|sql| !sql.to_ascii_lowercase().contains("content='bot_runs'")) {
+            tx.execute_batch("DROP TRIGGER IF EXISTS bot_runs_ai; DROP TRIGGER IF EXISTS bot_runs_ad; DROP TRIGGER IF EXISTS bot_runs_au; DROP TABLE IF EXISTS bot_runs_fts; CREATE VIRTUAL TABLE bot_runs_fts USING fts5(excerpt, error, finished_at, digest_search, content='bot_runs', content_rowid='id', tokenize='trigram');")?;
             rebuild_fts = true;
         }
-        if rebuild_fts {
-            tx.execute("INSERT INTO bot_runs_fts(bot_runs_fts) VALUES('rebuild')", [])?;
-        }
-        // One-time backfill for CJK short-token inverted index on existing databases.
-        let cjk_ready: bool = tx.query_row(
-            "SELECT EXISTS (SELECT 1 FROM settings WHERE key = 'migrate_cjk_idx_v1')",
-            [],
-            |r| r.get(0),
-        )?;
-        if !cjk_ready {
-            let rows: Vec<(i64, String, Option<String>)> = {
-                let mut stmt = tx.prepare_cached("SELECT id, excerpt, error FROM bot_runs")?;
-                let mapped = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-                mapped.collect::<rusqlite::Result<Vec<_>>>()?
-            };
+        if rebuild_fts { tx.execute("INSERT INTO bot_runs_fts(bot_runs_fts) VALUES('rebuild')", [])?; }
+        if !migration_done(&tx, "migrate_cjk_idx_v1")? {
+            let rows = query_all(&tx, "SELECT id, excerpt, error FROM bot_runs", [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?)))?;
             if !rows.is_empty() {
-                let mut ins = tx.prepare_cached(
-                    "INSERT OR IGNORE INTO bot_runs_cjk_idx (token, run_id) VALUES (?1, ?2)",
-                )?;
-                for (id, excerpt, error) in rows {
-                    for tok in extract_cjk_short_tokens(&excerpt, error.as_deref()) {
-                        ins.execute(params![tok, id])?;
-                    }
-                }
+                let mut ins = tx.prepare_cached("INSERT OR IGNORE INTO bot_runs_cjk_idx (token, run_id) VALUES (?1, ?2)")?;
+                for (id, ex, err) in rows { for tok in extract_cjk_short_tokens(&ex, err.as_deref()) { ins.execute(params![tok, id])?; } }
             }
-            tx.execute(
-                "INSERT OR REPLACE INTO settings (key, value_json, updated_at) VALUES ('migrate_cjk_idx_v1', 'true', datetime('now'))",
-                [],
-            )?;
+            mark_migration_done(&tx, "migrate_cjk_idx_v1")?;
         }
         tx.execute_batch(FTS_TRIGGERS_SQL)?;
         tx.execute_batch(STATS_TRIGGER_SQL)?;
         crate::privacy::migrate(&tx)?;
         Self::migrate_cleanup_legacy_v3(&tx)?;
         Self::migrate_avatar_ids_v4(&tx)?;
-        Self::migrate_bot_run_daily_stats_v1(&tx)?;
+        if !migration_done(&tx, "migrate_bot_run_daily_stats_v1")? {
+            tx.execute_batch(
+                "DELETE FROM bot_run_daily_stats;
+                 INSERT INTO bot_run_daily_stats (bot_id, day, ok_count, partial_count, failed_count, other_count)
+                 SELECT br.bot_id, CASE WHEN length(br.finished_at) >= 10 THEN substr(br.finished_at, 1, 10) ELSE br.digest_date END AS day,
+                   COALESCE(SUM(CASE WHEN br.status = 'ok' THEN 1 ELSE 0 END), 0), COALESCE(SUM(CASE WHEN br.status = 'partial' THEN 1 ELSE 0 END), 0),
+                   COALESCE(SUM(CASE WHEN br.status = 'failed' THEN 1 ELSE 0 END), 0), COALESCE(SUM(CASE WHEN br.status NOT IN ('ok','partial','failed') THEN 1 ELSE 0 END), 0)
+                 FROM bot_runs br INNER JOIN bots b ON b.id = br.bot_id
+                 WHERE length(CASE WHEN length(br.finished_at) >= 10 THEN substr(br.finished_at, 1, 10) ELSE br.digest_date END) = 10
+                 GROUP BY br.bot_id, day;",
+            )?;
+            mark_migration_done(&tx, "migrate_bot_run_daily_stats_v1")?;
+        }
         tx.commit()?;
-        // Switch existing databases to incremental auto_vacuum outside any transaction.
-        let mode: i64 = conn.query_row("PRAGMA auto_vacuum;", [], |r| r.get(0))?;
-        if mode != 2 {
+        if conn.query_row("PRAGMA auto_vacuum;", [], |r| r.get::<_, i64>(0))? != 2 {
             conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;")?;
         }
         Ok(())
     }
 
-    /// One-shot backfill migration for persistent per-Bot daily run counters.
-    fn migrate_bot_run_daily_stats_v1(tx: &Connection) -> Result<()> {
-        let done: bool = tx.query_row(
-            "SELECT EXISTS (SELECT 1 FROM settings WHERE key = 'migrate_bot_run_daily_stats_v1')",
-            [],
-            |r| r.get(0),
-        )?;
-        if done {
-            return Ok(());
-        }
-        tx.execute_batch(
-            "DELETE FROM bot_run_daily_stats;
-             INSERT INTO bot_run_daily_stats (bot_id, day, ok_count, partial_count, failed_count, other_count)
-             SELECT
-               br.bot_id,
-               CASE WHEN length(br.finished_at) >= 10 THEN substr(br.finished_at, 1, 10) ELSE br.digest_date END AS day,
-               COALESCE(SUM(CASE WHEN br.status = 'ok' THEN 1 ELSE 0 END), 0),
-               COALESCE(SUM(CASE WHEN br.status = 'partial' THEN 1 ELSE 0 END), 0),
-               COALESCE(SUM(CASE WHEN br.status = 'failed' THEN 1 ELSE 0 END), 0),
-               COALESCE(SUM(CASE WHEN br.status NOT IN ('ok', 'partial', 'failed') THEN 1 ELSE 0 END), 0)
-             FROM bot_runs br
-             INNER JOIN bots b ON b.id = br.bot_id
-             WHERE length(CASE WHEN length(br.finished_at) >= 10 THEN substr(br.finished_at, 1, 10) ELSE br.digest_date END) = 10
-             GROUP BY br.bot_id, day;
-             INSERT OR REPLACE INTO settings (key, value_json, updated_at)
-             VALUES ('migrate_bot_run_daily_stats_v1', 'true', datetime('now'));",
-        )?;
-        Ok(())
-    }
-
     fn normalize_legacy_avatar_id(raw: &str) -> Option<&'static str> {
-        match raw.trim() {
-            "owl" => Some("ink-blue"),
-            "fox" => Some("warm-terracotta"),
-            "bot" => Some("silver-lilac"),
-            "cat" => Some("teal-night"),
-            "shiba" => Some("rose-noon"),
-            "bunny" => Some("golden-hour"),
-            "bear" => Some("soft-sage"),
-            "panda" => Some("plum-dusk"),
-            _ => None,
-        }
+        Some(match raw.trim() {
+            "owl" => "ink-blue", "fox" => "warm-terracotta", "bot" => "silver-lilac", "cat" => "teal-night",
+            "shiba" => "rose-noon", "bunny" => "golden-hour", "bear" => "soft-sage", "panda" => "plum-dusk",
+            _ => return None,
+        })
     }
 
-    /// One-shot migration: rewrite legacy animal avatar IDs (`owl`, `fox`, ...) to canonical crew IDs.
     fn migrate_avatar_ids_v4(tx: &Connection) -> Result<()> {
-        let done: bool = tx.query_row(
-            "SELECT EXISTS (SELECT 1 FROM settings WHERE key = 'migrate_avatar_ids_v4')",
-            [],
-            |r| r.get(0),
-        )?;
-        if done {
-            return Ok(());
-        }
-        let bot_rows: Vec<(String, String)> = {
-            let mut stmt = tx.prepare("SELECT id, config_json FROM bots")?;
-            let mapped = stmt.query_map([], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })?;
-            mapped.collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        for (bot_id, raw_cfg) in bot_rows {
-            let decoded = decode(&format!("bots.config_json:{bot_id}"), raw_cfg)?;
+        if migration_done(tx, "migrate_avatar_ids_v4")? { return Ok(()); }
+        for (id, raw) in query_all(tx, "SELECT id, config_json FROM bots", [], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+            let decoded = decode(&format!("bots.config_json:{id}"), raw)?;
             if let Ok(mut cfg) = serde_json::from_str::<BotConfig>(&decoded) {
-                if let Some(canonical) = Self::normalize_legacy_avatar_id(&cfg.avatar) {
-                    cfg.avatar = canonical.to_string();
-                    let clean = encode(
-                        tx,
-                        &format!("bots.config_json:{bot_id}"),
-                        serde_json::to_string(&cfg)?,
-                    )?;
-                    tx.execute(
-                        "UPDATE bots SET config_json = ? WHERE id = ?",
-                        params![clean, bot_id],
-                    )?;
+                if let Some(canon) = Self::normalize_legacy_avatar_id(&cfg.avatar) {
+                    cfg.avatar = canon.into();
+                    let clean = encode(tx, &format!("bots.config_json:{id}"), serde_json::to_string(&cfg)?)?;
+                    tx.execute("UPDATE bots SET config_json = ?1 WHERE id = ?2", params![clean, id])?;
                 }
             }
         }
-        tx.execute(
-            "INSERT OR REPLACE INTO settings (key, value_json, updated_at) VALUES ('migrate_avatar_ids_v4', 'true', datetime('now'))",
-            [],
-        )?;
-        Ok(())
+        mark_migration_done(tx, "migrate_avatar_ids_v4")
     }
 
-    /// One-shot cleanup migration: drops the retired `tools` table and rewrites
-    /// `bots.config_json` and `settings.value_json` to strip legacy fields
-    /// (`tool_ids`, `llm_*`, `model_connections`, legacy `webhook_*`, etc.).
     fn migrate_cleanup_legacy_v3(tx: &Connection) -> Result<()> {
-        let done: bool = tx.query_row(
-            "SELECT EXISTS (SELECT 1 FROM settings WHERE key = 'cleanup_legacy_v3')",
-            [],
-            |r| r.get(0),
-        )?;
-        if done {
-            return Ok(());
-        }
+        if migration_done(tx, "cleanup_legacy_v3")? { return Ok(()); }
         tx.execute_batch("DROP TABLE IF EXISTS tools;")?;
-
-        // Rewrite bots.config_json through current BotConfig to drop retired keys.
-        let bot_rows: Vec<(String, String)> = {
-            let mut stmt = tx.prepare("SELECT id, config_json FROM bots")?;
-            let mapped = stmt.query_map([], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })?;
-            mapped.collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        for (bot_id, raw_cfg) in bot_rows {
-            let decoded = decode(&format!("bots.config_json:{bot_id}"), raw_cfg)?;
-            if let Ok(cfg) = serde_json::from_str::<BotConfig>(&decoded) {
-                let clean = encode(
-                    tx,
-                    &format!("bots.config_json:{bot_id}"),
-                    serde_json::to_string(&cfg)?,
-                )?;
-                tx.execute(
-                    "UPDATE bots SET config_json = ? WHERE id = ?",
-                    params![clean, bot_id],
-                )?;
+        for (id, raw) in query_all(tx, "SELECT id, config_json FROM bots", [], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+            if let Ok(cfg) = serde_json::from_str::<BotConfig>(&decode(&format!("bots.config_json:{id}"), raw)?) {
+                let clean = encode(tx, &format!("bots.config_json:{id}"), serde_json::to_string(&cfg)?)?;
+                tx.execute("UPDATE bots SET config_json = ?1 WHERE id = ?2", params![clean, id])?;
             }
         }
-
-        // Rewrite settings.value_json through current AppSettings to drop retired keys.
-        if let Some(raw_settings) = tx
-            .query_row(
-                "SELECT value_json FROM settings WHERE key = 'app_settings'",
-                [],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()?
-        {
-            let decoded = decode("settings.value_json:app_settings", raw_settings)?;
-            if let Ok(settings) = serde_json::from_str::<AppSettings>(&decoded) {
-                let clean = encode(
-                    tx,
-                    "settings.value_json:app_settings",
-                    serde_json::to_string(&settings)?,
-                )?;
-                tx.execute(
-                    "UPDATE settings SET value_json = ? WHERE key = 'app_settings'",
-                    params![clean],
-                )?;
+        if let Some(raw) = query_opt(tx, "SELECT value_json FROM settings WHERE key = 'app_settings'", [], |r| r.get::<_, String>(0))? {
+            if let Ok(s) = serde_json::from_str::<AppSettings>(&decode("settings.value_json:app_settings", raw)?) {
+                let clean = encode(tx, "settings.value_json:app_settings", serde_json::to_string(&s)?)?;
+                tx.execute("UPDATE settings SET value_json = ?1 WHERE key = 'app_settings'", params![clean])?;
             }
         }
-
-        tx.execute(
-            "INSERT OR REPLACE INTO settings (key, value_json, updated_at) VALUES ('cleanup_legacy_v3', 'true', datetime('now'))",
-            [],
-        )?;
-        Ok(())
+        mark_migration_done(tx, "cleanup_legacy_v3")
     }
 
-    /// Read raw persisted settings without applying transient process env overrides (INV-CLI-01).
+    /// Read raw persisted settings without transient process env overrides (INV-CLI-01).
     pub fn get_raw_settings(&self) -> Result<AppSettings> {
-        let conn = self.connect()?;
-        let raw: Option<String> = conn
-            .query_row(
-                "SELECT value_json FROM settings WHERE key = 'app_settings'",
-                [],
-                |r| r.get(0),
-            )
-            .optional()?;
-        match raw {
-            Some(s) => Ok(serde_json::from_str::<AppSettings>(&decode(
-                "settings.value_json:app_settings",
-                s,
-            )?)?),
-            None => Ok(AppSettings::default()),
-        }
+        let raw: Option<String> = query_opt(&*self.connect()?, "SELECT value_json FROM settings WHERE key = 'app_settings'", [], |r| r.get(0))?;
+        Ok(match raw { Some(s) => serde_json::from_str(&decode("settings.value_json:app_settings", s)?)?, None => AppSettings::default() })
     }
 
-    pub fn get_settings(&self) -> Result<AppSettings> {
-        let mut settings = self.get_raw_settings()?;
-        settings.apply_env_overrides();
-        Ok(settings)
-    }
+    pub fn get_settings(&self) -> Result<AppSettings> { let mut s = self.get_raw_settings()?; s.apply_env_overrides(); Ok(s) }
 
     pub fn save_settings(&self, settings: &AppSettings, now_iso: &str) -> Result<()> {
         let conn = self.connect()?;
-        let json = encode(
-            &conn,
-            "settings.value_json:app_settings",
-            serde_json::to_string(settings)?,
-        )?;
-        conn.execute(
-            "INSERT INTO settings (key, value_json, updated_at) VALUES ('app_settings', ?, ?)
-             ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
-            params![json, now_iso],
-        )?;
+        let json = encode(&conn, "settings.value_json:app_settings", serde_json::to_string(settings)?)?;
+        conn.execute("INSERT INTO settings (key, value_json, updated_at) VALUES ('app_settings', ?1, ?2) ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at", params![json, now_iso])?;
         Ok(())
     }
 
     pub fn get_last_scheduled_run_date(&self) -> Result<Option<String>> {
-        let conn = self.connect()?;
-        let raw: Option<String> = conn
-            .query_row(
-                "SELECT value_json FROM settings WHERE key = 'scheduler_last_run_date'",
-                [],
-                |r| r.get(0),
-            )
-            .optional()?;
-        Ok(raw.and_then(|s| serde_json::from_str::<String>(&s).ok()))
+        let raw: Option<String> = query_opt(&*self.connect()?, "SELECT value_json FROM settings WHERE key = 'scheduler_last_run_date'", [], |r| r.get(0))?;
+        Ok(raw.and_then(|s| serde_json::from_str(&s).ok()))
     }
 
     pub fn set_last_scheduled_run_date(&self, date_str: &str, now_iso: &str) -> Result<()> {
-        let conn = self.connect()?;
-        let val = serde_json::to_string(date_str)?;
-        conn.execute(
-            "INSERT INTO settings (key, value_json, updated_at) VALUES ('scheduler_last_run_date', ?, ?)
-             ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
-            params![val, now_iso],
-        )?;
+        self.connect()?.execute("INSERT INTO settings (key, value_json, updated_at) VALUES ('scheduler_last_run_date', ?1, ?2) ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at", params![serde_json::to_string(date_str)?, now_iso])?;
         Ok(())
     }
 
     pub fn has_sent_delivery(&self, digest_date: &str, channel_id: &str) -> Result<bool> {
-        let conn = self.connect()?;
-        let found: Option<i32> = conn
-            .query_row(
-                "SELECT 1 FROM deliveries WHERE digest_date = ? AND channel_id = ? AND status = 'sent'",
-                params![digest_date, channel_id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        Ok(found.is_some())
+        Ok(query_opt(&*self.connect()?, "SELECT 1 FROM deliveries WHERE digest_date = ?1 AND channel_id = ?2 AND status = 'sent'", params![digest_date, channel_id], |r| r.get::<_, i32>(0))?.is_some())
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn record_delivery(
-        &self,
-        digest_date: &str,
-        channel_id: &str,
-        status: &str,
-        content_hash: &str,
-        payload_preview: &str,
-        error: Option<&str>,
-        sent_at: &str,
-    ) -> Result<()> {
-        let conn = self.connect()?;
+    pub fn record_delivery(&self, digest_date: &str, channel_id: &str, status: &str, content_hash: &str, payload_preview: &str, error: Option<&str>, sent_at: &str) -> Result<()> {
         let preview: String = payload_preview.chars().take(500).collect();
-        conn.execute(
-            "INSERT INTO deliveries (digest_date, channel_id, status, content_hash, payload_preview, error, sent_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?)
+        // INV-RUN-05: never downgrade an existing same-day 'sent' delivery.
+        self.connect()?.execute(
+            "INSERT INTO deliveries (digest_date, channel_id, status, content_hash, payload_preview, error, sent_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(digest_date, channel_id) DO UPDATE SET
                status = CASE WHEN deliveries.status = 'sent' THEN 'sent' ELSE excluded.status END,
                content_hash = CASE WHEN deliveries.status = 'sent' AND excluded.status != 'sent' THEN deliveries.content_hash ELSE excluded.content_hash END,
@@ -956,2252 +446,702 @@ impl Database {
         let last_scheduled_run_date = self.get_last_scheduled_run_date()?;
         let conn = self.connect()?;
         let bots_total: i64 = conn.query_row("SELECT COUNT(*) FROM bots", [], |r| r.get(0))?;
-        let runs_total: i64 =
-            conn.query_row("SELECT COUNT(*) FROM bot_runs", [], |r| r.get(0))?;
-        let mut stmt = conn.prepare_cached(
-            "SELECT digest_date, channel_id, status, sent_at, error FROM deliveries ORDER BY id DESC LIMIT 10",
-        )?;
-        let d_rows = stmt.query_map([], |r| {
-            Ok(DeliveryRow {
-                digest_date: r.get("digest_date")?,
-                channel_id: r.get("channel_id")?,
-                status: r.get("status")?,
-                sent_at: r.get("sent_at")?,
-                error: r.get("error")?,
-            })
+        let runs_total: i64 = conn.query_row("SELECT COUNT(*) FROM bot_runs", [], |r| r.get(0))?;
+        let recent_deliveries = query_all(&conn, "SELECT digest_date, channel_id, status, sent_at, error FROM deliveries ORDER BY id DESC LIMIT 10", [], |r| {
+            Ok(DeliveryRow { digest_date: r.get(0)?, channel_id: r.get(1)?, status: r.get(2)?, sent_at: r.get(3)?, error: r.get(4)? })
         })?;
-        let mut recent_deliveries = Vec::new();
-        for d in d_rows {
-            recent_deliveries.push(d?);
-        }
-        Ok(StatusSummary {
-            db_path: self.db_path.display().to_string(),
-            bots_total,
-            runs_total,
-            last_scheduled_run_date,
-            recent_deliveries,
-        })
+        Ok(StatusSummary { db_path: self.db_path.display().to_string(), bots_total, runs_total, last_scheduled_run_date, recent_deliveries })
     }
 
-    pub fn list_bots(&self) -> Result<Vec<BotRecord>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare_cached("SELECT * FROM bots ORDER BY created_at ASC, id ASC")?;
-        let rows = stmt.query_map([], row_to_bot_record)?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
-        }
-        Ok(out)
-    }
-
-    pub fn get_bot(&self, bot_id: &str) -> Result<Option<BotRecord>> {
-        let conn = self.connect()?;
-        conn.query_row(
-            "SELECT * FROM bots WHERE id = ?",
-            params![bot_id],
-            row_to_bot_record,
-        )
-        .optional()
-        .map_err(Into::into)
-    }
-
-    // ------------------------------------------------------------------
-    // Tool registry
-    // ------------------------------------------------------------------
+    pub fn list_bots(&self) -> Result<Vec<BotRecord>> { query_all(&*self.connect()?, "SELECT * FROM bots ORDER BY created_at ASC, id ASC", [], row_to_bot_record) }
+    pub fn get_bot(&self, bot_id: &str) -> Result<Option<BotRecord>> { query_opt(&*self.connect()?, "SELECT * FROM bots WHERE id = ?1", params![bot_id], row_to_bot_record) }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn upsert_bot(
-        &self,
-        id: &str,
-        name: &str,
-        description: &str,
-        bot_type: &str,
-        enabled: bool,
-        config: &BotConfig,
-        now_iso: &str,
-    ) -> Result<BotRecord> {
-        self.upsert_bot_with_spec(
-            id,
-            name,
-            description,
-            bot_type,
-            enabled,
-            config,
-            None,
-            now_iso,
-        )
+    pub fn upsert_bot(&self, id: &str, name: &str, description: &str, bot_type: &str, enabled: bool, config: &BotConfig, now_iso: &str) -> Result<BotRecord> {
+        self.upsert_bot_with_spec(id, name, description, bot_type, enabled, config, None, now_iso)
     }
 
-    /// Create or update a Bot together with its unified spec.
     #[allow(clippy::too_many_arguments)]
-    pub fn upsert_bot_with_spec(
-        &self,
-        id: &str,
-        name: &str,
-        description: &str,
-        bot_type: &str,
-        enabled: bool,
-        config: &BotConfig,
-        spec: Option<&BotSpec>,
-        now_iso: &str,
-    ) -> Result<BotRecord> {
-        crate::config::validate_safe_path_segment("Bot ID", id)?;
+    pub(crate) fn upsert_bot_with_spec_on(conn: &Connection, id: &str, name: &str, description: &str, bot_type: &str, enabled: bool, config: &BotConfig, spec: Option<&BotSpec>, now_iso: &str) -> Result<()> {
+        validate_safe_path_segment("Bot ID", id)?;
         config.execution.validate()?;
-        let conn = self.connect()?;
-        let cfg_json = encode(
-            &conn,
-            &format!("bots.config_json:{id}"),
-            serde_json::to_string(config)?,
-        )?;
-        let spec_json = match spec {
-            Some(s) => Some(encode(
-                &conn,
-                &format!("bots.spec_json:{id}"),
-                serde_json::to_string(s)?,
-            )?),
-            None => None,
-        };
+        let cfg_json = encode(conn, &format!("bots.config_json:{id}"), serde_json::to_string(config)?)?;
+        let spec_json = spec.map(|s| serde_json::to_string(s).map_err(anyhow::Error::from).and_then(|j| encode(conn, &format!("bots.spec_json:{id}"), j))).transpose()?;
         conn.execute(
-            "INSERT INTO bots (id, name, description, bot_type, enabled, config_json, spec_json, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT(id) DO UPDATE SET
-               name = excluded.name,
-               description = excluded.description,
-               bot_type = excluded.bot_type,
-               enabled = excluded.enabled,
-               config_json = excluded.config_json,
-               spec_json = COALESCE(excluded.spec_json, bots.spec_json),
-               updated_at = excluded.updated_at",
+            "INSERT INTO bots (id, name, description, bot_type, enabled, config_json, spec_json, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(id) DO UPDATE SET name = excluded.name, description = excluded.description, bot_type = excluded.bot_type,
+               enabled = excluded.enabled, config_json = excluded.config_json, spec_json = COALESCE(excluded.spec_json, bots.spec_json), updated_at = excluded.updated_at",
             params![id, name, description, bot_type, i32::from(enabled), cfg_json, spec_json, now_iso, now_iso],
         )?;
-        drop(conn);
-        self.get_bot(id)?
-            .ok_or_else(|| anyhow::anyhow!("bot '{id}' not found after upsert"))
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_bot_with_spec(&self, id: &str, name: &str, description: &str, bot_type: &str, enabled: bool, config: &BotConfig, spec: Option<&BotSpec>, now_iso: &str) -> Result<BotRecord> {
+        { Self::upsert_bot_with_spec_on(&*self.connect()?, id, name, description, bot_type, enabled, config, spec, now_iso)?; }
+        self.get_bot(id)?.ok_or_else(|| anyhow::anyhow!("bot '{id}' not found after upsert"))
     }
 
     pub fn delete_bot(&self, bot_id: &str, now_iso: &str) -> Result<bool> {
         let mut conn = self.connect()?;
         let tx = conn.transaction()?;
-        let session_paths = collect_pi_paths_from_column(
-            &tx,
-            "SELECT pi_session_path FROM bot_runs WHERE bot_id = ?1 AND pi_session_path IS NOT NULL",
-            params![bot_id],
-        )?;
-        tx.execute(
-            "DELETE FROM finding_deliveries WHERE finding_id IN (SELECT id FROM findings WHERE bot_id = ?)",
-            params![bot_id],
-        )?;
-        tx.execute("DELETE FROM findings WHERE bot_id = ?", params![bot_id])?;
-        tx.execute("DELETE FROM observations WHERE bot_id = ?", params![bot_id])?;
-        tx.execute("DELETE FROM source_health WHERE bot_id = ?", params![bot_id])?;
-        tx.execute("DELETE FROM scheduled_bot_attempts WHERE bot_id = ?", params![bot_id])?;
-        tx.execute("DELETE FROM bot_run_daily_stats WHERE bot_id = ?", params![bot_id])?;
-        tx.execute("DELETE FROM bot_runs WHERE bot_id = ?", params![bot_id])?;
-        let changed = tx.execute("DELETE FROM bots WHERE id = ?", params![bot_id])?;
+        let session_paths = collect_pi_paths(&tx, "SELECT pi_session_path FROM bot_runs WHERE bot_id = ?1 AND pi_session_path IS NOT NULL", params![bot_id])?;
+        tx.execute("DELETE FROM finding_deliveries WHERE finding_id IN (SELECT id FROM findings WHERE bot_id = ?1)", params![bot_id])?;
+        for tbl in ["findings", "observations", "source_health", "scheduled_bot_attempts", "bot_run_daily_stats", "bot_runs"] {
+            tx.execute(&format!("DELETE FROM {tbl} WHERE bot_id = ?1"), params![bot_id])?;
+        }
+        let changed = tx.execute("DELETE FROM bots WHERE id = ?1", params![bot_id])?;
         if changed > 0 {
-            let mut stmt = tx.prepare_cached("SELECT id, bot_ids_json FROM schedules")?;
-            let rows: Vec<(String, String)> = stmt
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            drop(stmt);
-            for (sid, raw_ids) in rows {
+            for (sid, raw_ids) in query_all(&tx, "SELECT id, bot_ids_json FROM schedules", [], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
                 let mut list: Vec<String> = serde_json::from_str(&raw_ids).unwrap_or_default();
                 let before = list.len();
                 list.retain(|b| b != bot_id);
                 if list.len() != before {
-                    let next_json = serde_json::to_string(&list)?;
-                    tx.execute(
-                        "UPDATE schedules SET bot_ids_json = ?, updated_at = ? WHERE id = ?",
-                        params![next_json, now_iso, sid],
-                    )?;
+                    tx.execute("UPDATE schedules SET bot_ids_json = ?1, updated_at = ?2 WHERE id = ?3", params![serde_json::to_string(&list)?, now_iso, sid])?;
                 }
             }
-            // INV-DB-03: Clear dangling downstream `chain_trigger` references pointing to deleted bot.
-            let mut bstmt = tx.prepare_cached("SELECT id, config_json FROM bots")?;
-            let bot_rows: Vec<(String, String)> = bstmt
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            drop(bstmt);
-            for (other_id, raw_cfg) in bot_rows {
-                if let Ok(decoded) = decode(&format!("bots.config_json:{other_id}"), raw_cfg) {
-                    if let Ok(mut cfg) = serde_json::from_str::<BotConfig>(&decoded) {
-                        if cfg
-                            .chain_trigger
-                            .as_ref()
-                            .is_some_and(|t| t.upstream_bot_id.trim() == bot_id)
-                        {
-                            cfg.chain_trigger = None;
-                            let next_cfg = serde_json::to_string(&cfg)?;
-                            tx.execute(
-                                "UPDATE bots SET config_json = ?, updated_at = ? WHERE id = ?",
-                                params![next_cfg, now_iso, other_id],
-                            )?;
-                        }
+            // INV-DB-03: clear dangling downstream chain_trigger references pointing to deleted bot.
+            for (oid, raw_cfg) in query_all(&tx, "SELECT id, config_json FROM bots", [], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+                if let Some(mut cfg) = decode(&format!("bots.config_json:{oid}"), raw_cfg).ok().and_then(|d| serde_json::from_str::<BotConfig>(&d).ok()) {
+                    if cfg.chain_trigger.as_ref().is_some_and(|t| t.upstream_bot_id.trim() == bot_id) {
+                        cfg.chain_trigger = None;
+                        tx.execute("UPDATE bots SET config_json = ?1, updated_at = ?2 WHERE id = ?3", params![serde_json::to_string(&cfg)?, now_iso, oid])?;
                     }
                 }
             }
         }
         tx.commit()?;
-        if changed > 0 {
-            remove_pi_session_files(session_paths);
-        }
+        if changed > 0 { remove_pi_session_files(session_paths); }
         Ok(changed > 0)
     }
 
-    pub fn update_bot_last_run(
-        &self,
-        bot_id: &str,
-        finished_at: &str,
-        status: &str,
-        focus_count: usize,
-        secondary_count: usize,
-        error: Option<&str>,
-    ) -> Result<()> {
-        let conn = self.connect()?;
-        conn.execute(
-            "UPDATE bots SET
-               last_run_at = ?,
-               last_status = ?,
-               last_focus_count = ?,
-               last_secondary_count = ?,
-               last_error = ?,
-               updated_at = ?
-             WHERE id = ?",
-            params![
-                finished_at,
-                status,
-                focus_count as i64,
-                secondary_count as i64,
-                error,
-                finished_at,
-                bot_id
-            ],
+    pub fn update_bot_last_run(&self, bot_id: &str, finished_at: &str, status: &str, focus_count: usize, secondary_count: usize, error: Option<&str>) -> Result<()> {
+        self.connect()?.execute(
+            "UPDATE bots SET last_run_at = ?1, last_status = ?2, last_focus_count = ?3, last_secondary_count = ?4, last_error = ?5, updated_at = ?1 WHERE id = ?6",
+            params![finished_at, status, focus_count as i64, secondary_count as i64, error, bot_id],
         )?;
         Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn save_bot_run(
-        &self,
-        bot_id: &str,
-        schedule_id: Option<&str>,
-        trigger_type: &str,
-        started_at: &str,
-        finished_at: &str,
-        status: &str,
-        digest_date: &str,
-        window_start: &str,
-        window_end: &str,
-        focus_count: usize,
-        secondary_count: usize,
-        all_sources_failed: bool,
-        output: &BotRunOutput,
-        deliveries: &[DeliveryResult],
-        error: Option<&str>,
+        &self, bot_id: &str, schedule_id: Option<&str>, trigger_type: &str, started_at: &str, finished_at: &str,
+        status: &str, digest_date: &str, window_start: &str, window_end: &str, focus_count: usize,
+        secondary_count: usize, all_sources_failed: bool, output: &BotRunOutput, deliveries: &[DeliveryResult], error: Option<&str>,
     ) -> Result<i64> {
-        let conn = self.connect()?;
         let output_json = serde_json::to_string(output)?;
         let slim_json = serde_json::to_string(&slim_output(output))?;
         let digest_search = digest_search_for_output(output);
-        let preview = output.payload["observations"]
-            .as_array()
-            .and_then(|observations| observations.first())
-            .and_then(|obs| {
-                let fields = if status == "failed" {
-                    ["stderr", "error", "stdout"]
-                } else {
-                    ["text", "stdout", "stderr"]
-                };
-                fields
-                    .into_iter()
-                    .filter_map(|field| obs["payload"][field].as_str())
-                    .map(str::trim)
-                    .find(|v| !v.is_empty())
-            });
-        let excerpt: String = preview
-            .or(error)
-            .unwrap_or(&output.summary)
-            .lines()
-            .next()
-            .unwrap_or_default()
-            .trim_start_matches('#')
-            .trim()
-            .chars()
-            .take(180)
-            .collect();
-        let deliveries_json = serde_json::to_string(deliveries)?;
-        let pi_paths = if output_json.contains("pi-session-") {
-            let paths = crate::agent_cli::extract_pi_session_paths_from_digest_json(&output_json);
-            (!paths.is_empty()).then(|| paths.join("\n"))
-        } else {
-            None
-        };
+        let preview = output.payload["observations"].as_array().and_then(|a| a.first()).and_then(|obs| {
+            let fields = if status == "failed" { ["stderr", "error", "stdout"] } else { ["text", "stdout", "stderr"] };
+            fields.into_iter().filter_map(|f| obs["payload"][f].as_str()).map(str::trim).find(|v| !v.is_empty())
+        });
+        let excerpt: String = preview.or(error).unwrap_or(&output.summary).lines().next().unwrap_or_default().trim_start_matches('#').trim().chars().take(180).collect();
+        let pi_paths = output_json.contains("pi-session-").then(|| crate::agent_cli::extract_pi_session_paths_from_digest_json(&output_json))
+            .filter(|v| !v.is_empty()).map(|v| v.join("\n"));
         let cjk_tokens = extract_cjk_short_tokens(&excerpt, error);
-        let mut conn = conn;
+        let mut conn = self.connect()?;
         let tx = conn.transaction()?;
         tx.execute(
-            "INSERT INTO bot_runs (
-               bot_id, schedule_id, trigger_type, started_at, finished_at, status,
-               digest_date, window_start, window_end, focus_count, secondary_count,
-               all_sources_failed, digest_json, slim_json, digest_search, deliveries_json, error, excerpt, pi_session_path
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            params![
-                bot_id,
-                schedule_id,
-                trigger_type,
-                started_at,
-                finished_at,
-                status,
-                digest_date,
-                window_start,
-                window_end,
-                focus_count as i64,
-                secondary_count as i64,
-                i32::from(all_sources_failed),
-                output_json,
-                slim_json,
-                digest_search,
-                deliveries_json,
-                error,
-                excerpt,
-                pi_paths
-            ],
+            "INSERT INTO bot_runs (bot_id, schedule_id, trigger_type, started_at, finished_at, status, digest_date, window_start, window_end, focus_count, secondary_count, all_sources_failed, digest_json, slim_json, digest_search, deliveries_json, error, excerpt, pi_session_path)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
+            params![bot_id, schedule_id, trigger_type, started_at, finished_at, status, digest_date, window_start, window_end, focus_count as i64, secondary_count as i64, i32::from(all_sources_failed), output_json, slim_json, digest_search, serde_json::to_string(deliveries)?, error, excerpt, pi_paths],
         )?;
         let run_id = tx.last_insert_rowid();
         if !cjk_tokens.is_empty() {
-            let mut ins = tx.prepare_cached(
-                "INSERT OR IGNORE INTO bot_runs_cjk_idx (token, run_id) VALUES (?1, ?2)",
-            )?;
-            for tok in cjk_tokens {
-                ins.execute(params![tok, run_id])?;
-            }
+            let mut ins = tx.prepare_cached("INSERT OR IGNORE INTO bot_runs_cjk_idx (token, run_id) VALUES (?1, ?2)")?;
+            for tok in cjk_tokens { ins.execute(params![tok, run_id])?; }
         }
         tx.commit()?;
         Ok(run_id)
     }
 
-    pub fn update_bot_run_chain_meta(
-        &self,
-        run_id: i64,
-        parent_run_id: Option<i64>,
-        parent_bot_id: Option<&str>,
-        root_run_id: Option<i64>,
-        chain_depth: u8,
-    ) -> Result<()> {
-        let conn = self.connect()?;
-        conn.execute(
-            "UPDATE bot_runs SET parent_run_id = ?, parent_bot_id = ?, root_run_id = ?, chain_depth = ? WHERE id = ?",
-            params![parent_run_id, parent_bot_id, root_run_id, chain_depth as i64, run_id],
-        )?;
+    pub fn update_bot_run_chain_meta(&self, run_id: i64, parent_run_id: Option<i64>, parent_bot_id: Option<&str>, root_run_id: Option<i64>, chain_depth: u8) -> Result<()> {
+        self.connect()?.execute("UPDATE bot_runs SET parent_run_id = ?1, parent_bot_id = ?2, root_run_id = ?3, chain_depth = ?4 WHERE id = ?5", params![parent_run_id, parent_bot_id, root_run_id, chain_depth as i64, run_id])?;
         Ok(())
     }
 
     pub fn get_bot_memory(&self, bot_id: &str) -> Result<Option<BotMemoryRecord>> {
-        let conn = self.connect()?;
-        conn.query_row(
-            "SELECT bot_id, summary_md, incidents_json, last_delta, last_run_id, updated_at
-             FROM bot_memory WHERE bot_id = ?",
-            params![bot_id],
-            |r| {
-                Ok(BotMemoryRecord {
-                    bot_id: r.get("bot_id")?,
-                    summary_md: r.get("summary_md")?,
-                    incidents_json: r.get("incidents_json")?,
-                    last_delta: r.get("last_delta")?,
-                    last_run_id: r.get("last_run_id")?,
-                    updated_at: r.get("updated_at")?,
-                })
-            },
-        )
-        .optional()
-        .map_err(Into::into)
-    }
-
-    pub fn upsert_bot_memory(
-        &self,
-        bot_id: &str,
-        summary_md: &str,
-        incidents_json: &str,
-        last_delta: &str,
-        last_run_id: Option<i64>,
-        updated_at: &str,
-    ) -> Result<BotMemoryRecord> {
-        let conn = self.connect()?;
-        conn.execute(
-            "INSERT INTO bot_memory (bot_id, summary_md, incidents_json, last_delta, last_run_id, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?)
-             ON CONFLICT(bot_id) DO UPDATE SET
-               summary_md = excluded.summary_md,
-               incidents_json = excluded.incidents_json,
-               last_delta = excluded.last_delta,
-               last_run_id = excluded.last_run_id,
-               updated_at = excluded.updated_at",
-            params![bot_id, summary_md, incidents_json, last_delta, last_run_id, updated_at],
-        )?;
-        Ok(BotMemoryRecord {
-            bot_id: bot_id.to_string(),
-            summary_md: summary_md.to_string(),
-            incidents_json: incidents_json.to_string(),
-            last_delta: last_delta.to_string(),
-            last_run_id,
-            updated_at: updated_at.to_string(),
+        query_opt(&*self.connect()?, "SELECT bot_id, summary_md, incidents_json, last_delta, last_run_id, updated_at FROM bot_memory WHERE bot_id = ?1", params![bot_id], |r| {
+            Ok(BotMemoryRecord { bot_id: r.get(0)?, summary_md: r.get(1)?, incidents_json: r.get(2)?, last_delta: r.get(3)?, last_run_id: r.get(4)?, updated_at: r.get(5)? })
         })
     }
 
-    pub fn clear_bot_memory(&self, bot_id: &str) -> Result<bool> {
-        let conn = self.connect()?;
-        let changed = conn.execute("DELETE FROM bot_memory WHERE bot_id = ?", params![bot_id])?;
-        Ok(changed > 0)
+    pub fn upsert_bot_memory(&self, bot_id: &str, summary_md: &str, incidents_json: &str, last_delta: &str, last_run_id: Option<i64>, updated_at: &str) -> Result<BotMemoryRecord> {
+        self.connect()?.execute(
+            "INSERT INTO bot_memory (bot_id, summary_md, incidents_json, last_delta, last_run_id, updated_at) VALUES (?1,?2,?3,?4,?5,?6)
+             ON CONFLICT(bot_id) DO UPDATE SET summary_md=excluded.summary_md, incidents_json=excluded.incidents_json, last_delta=excluded.last_delta, last_run_id=excluded.last_run_id, updated_at=excluded.updated_at",
+            params![bot_id, summary_md, incidents_json, last_delta, last_run_id, updated_at],
+        )?;
+        Ok(BotMemoryRecord { bot_id: bot_id.into(), summary_md: summary_md.into(), incidents_json: incidents_json.into(), last_delta: last_delta.into(), last_run_id, updated_at: updated_at.into() })
     }
 
-    // The index never sends report bodies or full logs to the desktop.
-    // Optimized: covering index for empty queries, WITHOUT ROWID CJK index for 1-2 char CJK,
-    // and decoupled bot-name + FTS5 UNION for >=3 char queries (eliminating OR full-table scans).
+    pub fn clear_bot_memory(&self, bot_id: &str) -> Result<bool> { Ok(self.connect()?.execute("DELETE FROM bot_memory WHERE bot_id = ?1", params![bot_id])? > 0) }
+
     pub fn run_index(&self, query: &str) -> Result<Vec<RunIndexRecord>> {
         let q = query.trim();
         let conn = self.connect()?;
-        let mut out = Vec::new();
         if q.is_empty() {
-            let mut stmt = conn.prepare_cached(
-                "SELECT r.id, r.bot_id, r.status, r.trigger_type, r.finished_at,
-                        r.is_read, r.starred, r.excerpt, r.focus_count
-                 FROM bot_runs r INDEXED BY bot_runs_index_cov
-                 WHERE r.bot_id IN (SELECT id FROM bots)
-                 ORDER BY r.id DESC LIMIT ?1",
-            )?;
-            for row in stmt.query_map(params![RUN_INDEX_LIMIT], row_to_run_index_record)? {
-                out.push(row?);
-            }
-            return Ok(out);
+            return query_all(&conn, "SELECT r.id, r.bot_id, r.status, r.trigger_type, r.finished_at, r.is_read, r.starred, r.excerpt, r.focus_count FROM bot_runs r INDEXED BY bot_runs_index_cov WHERE r.bot_id IN (SELECT id FROM bots) ORDER BY r.id DESC LIMIT ?1", params![RUN_INDEX_LIMIT], row_to_run_index_record);
         }
-
         let q_lower = q.to_lowercase();
-        let matching_bot_ids: Vec<String> = {
-            let mut stmt = conn.prepare_cached("SELECT id, name FROM bots")?;
-            let out: Vec<String> = stmt
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-                .filter_map(|r| r.ok())
-                .filter(|(_, name)| name.to_lowercase().contains(&q_lower))
-                .map(|(id, _)| id)
-                .collect();
-            out
-        };
-
-        let mut hit_ids: Vec<i64> = Vec::new();
-        if q.chars().count() < 3 {
-            let has_non_ascii = q.chars().any(|c| !c.is_ascii());
-            if has_non_ascii {
-                let mut stmt = conn.prepare_cached(
-                    "SELECT run_id FROM bot_runs_cjk_idx WHERE token = ?1 ORDER BY run_id DESC LIMIT ?2",
-                )?;
-                for id in stmt.query_map(params![q_lower, RUN_INDEX_LIMIT], |r| r.get::<_, i64>(0))? {
-                    hit_ids.push(id?);
-                }
+        let matching_bot_ids: Vec<String> = query_all(&conn, "SELECT id, name FROM bots", [], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .into_iter().filter(|(_, n)| n.to_lowercase().contains(&q_lower)).map(|(id, _)| id).collect();
+        let mut hit_ids: Vec<i64> = if q.chars().count() < 3 {
+            if !q.is_ascii() {
+                query_all(&conn, "SELECT run_id FROM bot_runs_cjk_idx WHERE token = ?1 ORDER BY run_id DESC LIMIT ?2", params![q_lower, RUN_INDEX_LIMIT], |r| r.get(0))?
             } else {
-                // Lightweight covering-index scan (avoids reading 300MB digest_json / digest_search blobs)
-                let mut stmt = conn.prepare_cached(
-                    "SELECT r.id, r.bot_id, r.status, r.trigger_type, r.finished_at,
-                            r.is_read, r.starred, r.excerpt, r.focus_count
-                     FROM bot_runs r INDEXED BY bot_runs_index_cov
-                     WHERE r.bot_id IN (SELECT id FROM bots)
-                       AND (instr(lower(r.excerpt), ?1) > 0
-                            OR instr(r.finished_at, ?2) > 0
-                            OR r.bot_id IN (SELECT id FROM bots WHERE instr(lower(name), ?1) > 0))
-                     ORDER BY r.id DESC LIMIT ?3",
-                )?;
-                for row in stmt.query_map(params![q_lower, q, RUN_INDEX_LIMIT], row_to_run_index_record)? {
-                    out.push(row?);
-                }
-                return Ok(out);
+                return query_all(&conn, "SELECT r.id, r.bot_id, r.status, r.trigger_type, r.finished_at, r.is_read, r.starred, r.excerpt, r.focus_count FROM bot_runs r INDEXED BY bot_runs_index_cov WHERE r.bot_id IN (SELECT id FROM bots) AND (instr(lower(r.excerpt), ?1) > 0 OR instr(r.finished_at, ?2) > 0 OR r.bot_id IN (SELECT id FROM bots WHERE instr(lower(name), ?1) > 0)) ORDER BY r.id DESC LIMIT ?3", params![q_lower, q, RUN_INDEX_LIMIT], row_to_run_index_record);
             }
         } else {
-            let phrase = format!("\"{}\"", q.replace('"', "\"\""));
-            let mut stmt = conn.prepare_cached(
-                "SELECT rowid FROM bot_runs_fts WHERE bot_runs_fts MATCH ?1 ORDER BY rowid DESC LIMIT ?2",
-            )?;
-            for id in stmt.query_map(params![phrase, RUN_INDEX_LIMIT], |r| r.get::<_, i64>(0))? {
-                hit_ids.push(id?);
-            }
+            query_all(&conn, "SELECT rowid FROM bot_runs_fts WHERE bot_runs_fts MATCH ?1 ORDER BY rowid DESC LIMIT ?2", params![format!("\"{}\"", q.replace('"', "\"\"")), RUN_INDEX_LIMIT], |r| r.get(0))?
+        };
+        for bid in &matching_bot_ids {
+            hit_ids.extend(query_all(&conn, "SELECT id FROM bot_runs WHERE bot_id = ?1 ORDER BY id DESC LIMIT ?2", params![bid, RUN_INDEX_LIMIT], |r| r.get::<_, i64>(0))?);
         }
-
-        for bot_id in &matching_bot_ids {
-            let mut stmt = conn.prepare_cached(
-                "SELECT id FROM bot_runs WHERE bot_id = ?1 ORDER BY id DESC LIMIT ?2",
-            )?;
-            for id in stmt.query_map(params![bot_id, RUN_INDEX_LIMIT], |r| r.get::<_, i64>(0))? {
-                hit_ids.push(id?);
-            }
-        }
-        if hit_ids.is_empty() {
-            return Ok(out);
-        }
-        hit_ids.sort_unstable_by(|a, b| b.cmp(a));
-        hit_ids.dedup();
-        hit_ids.truncate(RUN_INDEX_LIMIT as usize);
-
-        let mut stmt = conn.prepare_cached(
-            "SELECT r.id, r.bot_id, r.status, r.trigger_type, r.finished_at,
-                    r.is_read, r.starred, r.excerpt, r.focus_count
-             FROM bot_runs r
-             WHERE r.id = ?1 AND EXISTS (SELECT 1 FROM bots b WHERE b.id = r.bot_id)",
-        )?;
-        for id in hit_ids {
-            if let Some(rec) = stmt.query_row(params![id], row_to_run_index_record).optional()? {
-                out.push(rec);
-            }
-        }
+        if hit_ids.is_empty() { return Ok(Vec::new()); }
+        hit_ids.sort_unstable_by(|a, b| b.cmp(a)); hit_ids.dedup(); hit_ids.truncate(RUN_INDEX_LIMIT as usize);
+        let mut stmt = conn.prepare_cached("SELECT r.id, r.bot_id, r.status, r.trigger_type, r.finished_at, r.is_read, r.starred, r.excerpt, r.focus_count FROM bot_runs r WHERE r.id = ?1 AND EXISTS (SELECT 1 FROM bots b WHERE b.id = r.bot_id)")?;
+        let mut out = Vec::with_capacity(hit_ids.len());
+        for id in hit_ids { if let Some(rec) = stmt.query_row(params![id], row_to_run_index_record).optional()? { out.push(rec); } }
         Ok(out)
     }
 
-    /// Computes exact Overview aggregates using persistent `bot_run_daily_stats`
-    /// counters so totals and 14-day trends are unaffected by `RUN_INDEX_LIMIT` or
-    /// automatic `max_runs_per_bot` retention pruning.
     pub fn overview_stats(&self, today: chrono::NaiveDate, days: usize) -> Result<OverviewStats> {
         let days = days.max(1);
         let start = today - chrono::Duration::days((days - 1) as i64);
-        let start_str = start.format("%Y-%m-%d").to_string();
-        let today_str = today.format("%Y-%m-%d").to_string();
-
+        let (start_str, today_str) = (start.format("%Y-%m-%d").to_string(), today.format("%Y-%m-%d").to_string());
         let conn = self.connect()?;
-
-        // Uses partial index `bot_runs_unread_idx` without touching blob overflow pages.
-        let unread: usize = conn
-            .query_row(
-                "SELECT COUNT(*) FROM bot_runs br INDEXED BY bot_runs_unread_idx
-                 WHERE br.is_read = 0 AND br.bot_id IN (SELECT id FROM bots)",
-                [],
-                |r| r.get::<_, i64>(0),
-            )?
-            .max(0) as usize;
-
-        let mut totals = StatusCounts::default();
-        let mut by_bot: HashMap<String, BotOverviewStats> = HashMap::new();
-        {
-            let mut stmt = conn.prepare_cached(
-                "SELECT s.bot_id,
-                        COALESCE(SUM(s.ok_count), 0),
-                        COALESCE(SUM(s.partial_count), 0),
-                        COALESCE(SUM(s.failed_count), 0),
-                        COALESCE(SUM(s.other_count), 0)
-                 FROM bot_run_daily_stats s
-                 INNER JOIN bots b ON b.id = s.bot_id
-                 GROUP BY s.bot_id",
-            )?;
-            let rows = stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, i64>(1)?.max(0) as usize,
-                    r.get::<_, i64>(2)?.max(0) as usize,
-                    r.get::<_, i64>(3)?.max(0) as usize,
-                    r.get::<_, i64>(4)?.max(0) as usize,
-                ))
-            })?;
-            for row in rows {
-                let (bot_id, ok_runs, partial_runs, failed_runs, other_runs) = row?;
-                totals.ok += ok_runs;
-                totals.partial += partial_runs;
-                totals.failed += failed_runs;
-                totals.other += other_runs;
-                by_bot.insert(
-                    bot_id,
-                    BotOverviewStats {
-                        total_runs: ok_runs + partial_runs + failed_runs + other_runs,
-                        ok_runs,
-                        partial_runs,
-                        failed_runs,
-                        ..Default::default()
-                    },
-                );
-            }
+        let unread = conn.query_row("SELECT COUNT(*) FROM bot_runs br INDEXED BY bot_runs_unread_idx WHERE br.is_read = 0 AND br.bot_id IN (SELECT id FROM bots)", [], |r| r.get::<_, i64>(0))?.max(0) as usize;
+        let (mut totals, mut by_bot) = (StatusCounts::default(), HashMap::<String, BotOverviewStats>::new());
+        for (bid, ok, partial, failed, other) in query_all(&conn, "SELECT s.bot_id, COALESCE(SUM(s.ok_count),0), COALESCE(SUM(s.partial_count),0), COALESCE(SUM(s.failed_count),0), COALESCE(SUM(s.other_count),0) FROM bot_run_daily_stats s INNER JOIN bots b ON b.id = s.bot_id GROUP BY s.bot_id", [], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as usize, r.get::<_, i64>(2)?.max(0) as usize, r.get::<_, i64>(3)?.max(0) as usize, r.get::<_, i64>(4)?.max(0) as usize))
+        })? {
+            totals.ok += ok; totals.partial += partial; totals.failed += failed; totals.other += other;
+            by_bot.insert(bid, BotOverviewStats { total_runs: ok + partial + failed + other, ok_runs: ok, partial_runs: partial, failed_runs: failed, ..Default::default() });
         }
-
-        let mut daily: Vec<(String, StatusCounts)> = (0..days)
-            .map(|idx| {
-                let d = start + chrono::Duration::days(idx as i64);
-                (d.format("%Y-%m-%d").to_string(), StatusCounts::default())
-            })
-            .collect();
-        let day_index: HashMap<String, usize> = daily
-            .iter()
-            .enumerate()
-            .map(|(idx, (day, _))| (day.clone(), idx))
-            .collect();
-        {
-            let mut stmt = conn.prepare_cached(
-                "SELECT s.day,
-                        COALESCE(SUM(s.ok_count), 0),
-                        COALESCE(SUM(s.partial_count), 0),
-                        COALESCE(SUM(s.failed_count), 0),
-                        COALESCE(SUM(s.other_count), 0)
-                 FROM bot_run_daily_stats s
-                 INNER JOIN bots b ON b.id = s.bot_id
-                 WHERE s.day >= ?1 AND s.day <= ?2
-                 GROUP BY s.day",
-            )?;
-            let rows = stmt.query_map(params![start_str, today_str], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, i64>(1)?.max(0) as usize,
-                    r.get::<_, i64>(2)?.max(0) as usize,
-                    r.get::<_, i64>(3)?.max(0) as usize,
-                    r.get::<_, i64>(4)?.max(0) as usize,
-                ))
-            })?;
-            for row in rows {
-                let (day, ok, partial, failed, other) = row?;
-                if let Some(&idx) = day_index.get(&day) {
-                    daily[idx].1.ok += ok;
-                    daily[idx].1.partial += partial;
-                    daily[idx].1.failed += failed;
-                    daily[idx].1.other += other;
-                }
-            }
+        let mut daily: Vec<(String, StatusCounts)> = (0..days).map(|i| ((start + chrono::Duration::days(i as i64)).format("%Y-%m-%d").to_string(), StatusCounts::default())).collect();
+        let day_idx: HashMap<String, usize> = daily.iter().enumerate().map(|(i, (d, _))| (d.clone(), i)).collect();
+        for (day, ok, partial, failed, other) in query_all(&conn, "SELECT s.day, COALESCE(SUM(s.ok_count),0), COALESCE(SUM(s.partial_count),0), COALESCE(SUM(s.failed_count),0), COALESCE(SUM(s.other_count),0) FROM bot_run_daily_stats s INNER JOIN bots b ON b.id = s.bot_id WHERE s.day >= ?1 AND s.day <= ?2 GROUP BY s.day", params![start_str, today_str], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as usize, r.get::<_, i64>(2)?.max(0) as usize, r.get::<_, i64>(3)?.max(0) as usize, r.get::<_, i64>(4)?.max(0) as usize))
+        })? {
+            if let Some(&i) = day_idx.get(&day) { daily[i].1.ok += ok; daily[i].1.partial += partial; daily[i].1.failed += failed; daily[i].1.other += other; }
         }
-
-        // Covering index per-bot LIMIT 12 (O(B * 12) instead of O(N log N) full-history window sort).
-        {
-            let bot_ids: Vec<String> = {
-                let mut stmt = conn.prepare_cached("SELECT id FROM bots")?;
-                let ids = stmt
-                    .query_map([], |r| r.get::<_, String>(0))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                ids
-            };
-            let mut stmt = conn.prepare_cached(
-                "SELECT id, finished_at, status, focus_count
-                 FROM bot_runs INDEXED BY bot_runs_bot_pulse_cov
-                 WHERE bot_id = ?1
-                 ORDER BY id DESC
-                 LIMIT ?2",
-            )?;
-            for bot_id in bot_ids {
-                let mut rows: Vec<(i64, String, String, i64)> = stmt
-                    .query_map(params![bot_id, OVERVIEW_BOT_PULSE_RUNS as i64], |r| {
-                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-                    })?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                if rows.is_empty() {
-                    continue;
-                }
-                let entry = by_bot.entry(bot_id).or_default();
-                let (latest_id, latest_finished_at, latest_status, latest_focus_count) = rows[0].clone();
-                entry.latest_id = Some(latest_id);
-                entry.latest_finished_at = Some(latest_finished_at);
-                entry.latest_status = Some(latest_status);
-                entry.latest_focus_count = latest_focus_count;
-                rows.reverse(); // chronological order (oldest -> newest)
-                entry.recent_statuses = rows.into_iter().map(|(_, _, s, _)| s).collect();
-            }
+        // Covering index per-bot LIMIT 12 (never full-history ROW_NUMBER window sort).
+        let bot_ids = query_all(&conn, "SELECT id FROM bots", [], |r| r.get::<_, String>(0))?;
+        let mut stmt = conn.prepare_cached("SELECT id, finished_at, status, focus_count FROM bot_runs INDEXED BY bot_runs_bot_pulse_cov WHERE bot_id = ?1 ORDER BY id DESC LIMIT ?2")?;
+        for bot_id in bot_ids {
+            let mut rows = stmt.query_map(params![bot_id, OVERVIEW_BOT_PULSE_RUNS as i64], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            if rows.is_empty() { continue; }
+            let e = by_bot.entry(bot_id).or_default();
+            e.latest_id = Some(rows[0].0); e.latest_finished_at = Some(rows[0].1.clone()); e.latest_status = Some(rows[0].2.clone()); e.latest_focus_count = rows[0].3;
+            rows.reverse();
+            e.recent_statuses = rows.into_iter().map(|(_, _, s, _)| s).collect();
         }
-
-        Ok(OverviewStats {
-            today: today_str,
-            totals,
-            unread,
-            daily,
-            by_bot,
-        })
+        Ok(OverviewStats { today: today_str, totals, unread, daily, by_bot })
     }
 
-    pub fn mark_run(
-        &self,
-        bot_id: &str,
-        id: i64,
-        read: Option<bool>,
-        starred: Option<bool>,
-    ) -> Result<()> {
-        let count = self.connect()?.execute(
-            "UPDATE bot_runs SET is_read=coalesce(?1,is_read),starred=coalesce(?2,starred) WHERE bot_id=?3 AND id=?4",
-            params![read, starred, bot_id, id])?;
+    pub fn mark_run(&self, bot_id: &str, id: i64, read: Option<bool>, starred: Option<bool>) -> Result<()> {
+        let count = self.connect()?.execute("UPDATE bot_runs SET is_read=coalesce(?1,is_read),starred=coalesce(?2,starred) WHERE bot_id=?3 AND id=?4", params![read, starred, bot_id, id])?;
         anyhow::ensure!(count == 1, "该记录已被删除或清理");
         Ok(())
     }
 
-    /// Mark all unread runs as read, optionally scoped to a single Bot.
     pub fn mark_all_runs_read(&self, bot_id: Option<&str>) -> Result<usize> {
         let conn = self.connect()?;
-        let changed = match bot_id.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(bid) => conn.execute(
-                "UPDATE bot_runs SET is_read = 1 WHERE is_read = 0 AND bot_id = ?",
-                params![bid],
-            )?,
+        Ok(match bot_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(bid) => conn.execute("UPDATE bot_runs SET is_read = 1 WHERE is_read = 0 AND bot_id = ?1", params![bid])?,
             None => conn.execute("UPDATE bot_runs SET is_read = 1 WHERE is_read = 0", [])?,
-        };
-        Ok(changed)
+        })
     }
 
-    pub fn get_run_by_id(&self, run_id: i64) -> Result<Option<BotRunRecord>> {
-        Ok(self
-            .connect()?
-            .query_row(
-                "SELECT * FROM bot_runs WHERE id = ?",
-                params![run_id],
-                row_to_bot_run_record,
-            )
-            .optional()?)
-    }
+    pub fn get_run_by_id(&self, run_id: i64) -> Result<Option<BotRunRecord>> { query_opt(&*self.connect()?, "SELECT * FROM bot_runs WHERE id = ?1", params![run_id], row_to_bot_run_record) }
+    pub fn get_bot_run(&self, bot_id: &str, run_id: i64) -> Result<Option<BotRunRecord>> { query_opt(&*self.connect()?, "SELECT * FROM bot_runs WHERE bot_id = ?1 AND id = ?2", params![bot_id, run_id], row_to_bot_run_record) }
+    pub fn list_bot_runs(&self, bot_id: &str, limit: usize) -> Result<Vec<BotRunRecord>> { query_all(&*self.connect()?, "SELECT * FROM bot_runs WHERE bot_id = ?1 ORDER BY id DESC LIMIT ?2", params![bot_id, limit.max(1) as i64], row_to_bot_run_record) }
 
-    pub fn list_runs_filtered(
-        &self,
-        bot_id: Option<&str>,
-        status: Option<&str>,
-        limit: usize,
-    ) -> Result<Vec<BotRunRecord>> {
-        let conn = self.connect()?;
-        let bid = bot_id.map(str::trim).filter(|s| !s.is_empty());
-        let st = status.map(str::trim).filter(|s| !s.is_empty());
-        let cap = limit.clamp(1, 500) as i64;
-        let mut out = Vec::new();
-        match (bid, st) {
-            (Some(b), Some(s)) => {
-                let mut stmt = conn.prepare_cached(
-                    "SELECT * FROM bot_runs WHERE bot_id = ?1 AND status = ?2 ORDER BY id DESC LIMIT ?3",
-                )?;
-                for r in stmt.query_map(params![b, s, cap], row_to_bot_run_record)? {
-                    out.push(r?);
-                }
-            }
-            (Some(b), None) => {
-                let mut stmt = conn.prepare_cached(
-                    "SELECT * FROM bot_runs WHERE bot_id = ?1 ORDER BY id DESC LIMIT ?2",
-                )?;
-                for r in stmt.query_map(params![b, cap], row_to_bot_run_record)? {
-                    out.push(r?);
-                }
-            }
-            (None, Some(s)) => {
-                let mut stmt = conn.prepare_cached(
-                    "SELECT * FROM bot_runs WHERE status = ?1 ORDER BY id DESC LIMIT ?2",
-                )?;
-                for r in stmt.query_map(params![s, cap], row_to_bot_run_record)? {
-                    out.push(r?);
-                }
-            }
-            (None, None) => {
-                let mut stmt =
-                    conn.prepare_cached("SELECT * FROM bot_runs ORDER BY id DESC LIMIT ?1")?;
-                for r in stmt.query_map(params![cap], row_to_bot_run_record)? {
-                    out.push(r?);
-                }
-            }
-        }
-        Ok(out)
-    }
-
-    pub fn get_bot_run(&self, bot_id: &str, run_id: i64) -> Result<Option<BotRunRecord>> {
-        Ok(self
-            .connect()?
-            .query_row(
-                "SELECT * FROM bot_runs WHERE bot_id = ? AND id = ?",
-                params![bot_id, run_id],
-                row_to_bot_run_record,
-            )
-            .optional()?)
-    }
-
-    pub fn list_bot_runs(&self, bot_id: &str, limit: usize) -> Result<Vec<BotRunRecord>> {
-        let conn = self.connect()?;
-        let mut stmt =
-            conn.prepare_cached("SELECT * FROM bot_runs WHERE bot_id = ? ORDER BY id DESC LIMIT ?")?;
-        let rows = stmt.query_map(params![bot_id, limit.max(1) as i64], row_to_bot_run_record)?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
-        }
-        Ok(out)
+    pub fn list_runs_filtered(&self, bot_id: Option<&str>, status: Option<&str>, limit: usize) -> Result<Vec<BotRunRecord>> {
+        let (bid, st, cap) = (bot_id.map(str::trim).filter(|s| !s.is_empty()), status.map(str::trim).filter(|s| !s.is_empty()), limit.clamp(1, 500) as i64);
+        query_all(
+            &*self.connect()?,
+            "SELECT * FROM bot_runs WHERE (?1 IS NULL OR bot_id = ?1) AND (?2 IS NULL OR status = ?2) ORDER BY id DESC LIMIT ?3",
+            params![bid, st, cap],
+            row_to_bot_run_record,
+        )
     }
 
     fn sync_bot_last_run_from_history(conn: &Connection, bot_id: &str) -> Result<()> {
-        let latest = conn
-            .query_row(
-                "SELECT finished_at, status, focus_count, secondary_count, error
-                 FROM bot_runs WHERE bot_id = ? ORDER BY id DESC LIMIT 1",
-                params![bot_id],
-                |r| {
-                    Ok((
-                        r.get::<_, String>("finished_at")?,
-                        r.get::<_, String>("status")?,
-                        r.get::<_, i64>("focus_count")?,
-                        r.get::<_, i64>("secondary_count")?,
-                        r.get::<_, Option<String>>("error")?,
-                    ))
-                },
-            )
-            .optional()?;
-
-        if let Some((finished_at, status, focus_count, secondary_count, error)) = latest {
-            conn.execute(
-                "UPDATE bots SET
-                   last_run_at = ?,
-                   last_status = ?,
-                   last_focus_count = ?,
-                   last_secondary_count = ?,
-                   last_error = ?
-                 WHERE id = ?",
-                params![
-                    finished_at,
-                    status,
-                    focus_count,
-                    secondary_count,
-                    error,
-                    bot_id
-                ],
-            )?;
+        if let Some((fin, st, fc, sc, err)) = query_opt(conn, "SELECT finished_at, status, focus_count, secondary_count, error FROM bot_runs WHERE bot_id = ?1 ORDER BY id DESC LIMIT 1", params![bot_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?, r.get::<_, Option<String>>(4)?))
+        })? {
+            conn.execute("UPDATE bots SET last_run_at=?1, last_status=?2, last_focus_count=?3, last_secondary_count=?4, last_error=?5 WHERE id=?6", params![fin, st, fc, sc, err, bot_id])?;
         } else {
-            conn.execute(
-                "UPDATE bots SET
-                   last_run_at = NULL,
-                   last_status = NULL,
-                   last_focus_count = 0,
-                   last_secondary_count = 0,
-                   last_error = NULL
-                 WHERE id = ?",
-                params![bot_id],
-            )?;
+            conn.execute("UPDATE bots SET last_run_at=NULL, last_status=NULL, last_focus_count=0, last_secondary_count=0, last_error=NULL WHERE id=?1", params![bot_id])?;
         }
         Ok(())
     }
 
     pub fn list_active_pi_session_paths(&self) -> Result<HashSet<PathBuf>> {
-        let conn = self.connect()?;
-        let paths = collect_pi_paths_from_column(
-            &conn,
-            "SELECT pi_session_path FROM bot_runs INDEXED BY bot_runs_pi_session_idx WHERE pi_session_path IS NOT NULL",
-            [],
-        )?;
-        Ok(paths.into_iter().collect())
+        Ok(collect_pi_paths(&*self.connect()?, "SELECT pi_session_path FROM bot_runs INDEXED BY bot_runs_pi_session_idx WHERE pi_session_path IS NOT NULL", [])?.into_iter().collect())
     }
 
     pub fn delete_bot_run(&self, bot_id: &str, run_id: i64) -> Result<bool> {
         let mut conn = self.connect()?;
         let tx = conn.transaction()?;
-        let target_meta: Option<(String, String)> = tx
-            .query_row(
-                "SELECT
-                   CASE WHEN length(finished_at) >= 10 THEN substr(finished_at, 1, 10) ELSE digest_date END,
-                   status
-                 FROM bot_runs
-                 WHERE id = ? AND bot_id = ?",
-                params![run_id, bot_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        let session_paths = collect_pi_paths_from_column(
-            &tx,
-            "SELECT pi_session_path FROM bot_runs WHERE id = ?1 AND bot_id = ?2 AND pi_session_path IS NOT NULL",
-            params![run_id, bot_id],
-        )?;
-        let changed = tx.execute(
-            "DELETE FROM bot_runs WHERE id = ? AND bot_id = ?",
-            params![run_id, bot_id],
-        )?;
+        let meta = query_opt(&tx, "SELECT CASE WHEN length(finished_at)>=10 THEN substr(finished_at,1,10) ELSE digest_date END, status FROM bot_runs WHERE id=?1 AND bot_id=?2", params![run_id, bot_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let sessions = collect_pi_paths(&tx, "SELECT pi_session_path FROM bot_runs WHERE id=?1 AND bot_id=?2 AND pi_session_path IS NOT NULL", params![run_id, bot_id])?;
+        let changed = tx.execute("DELETE FROM bot_runs WHERE id = ?1 AND bot_id = ?2", params![run_id, bot_id])?;
         if changed > 0 {
-            if let Some((day, status)) = target_meta {
-                if day.len() == 10 {
-                    let (d_ok, d_partial, d_failed, d_other) = match status.as_str() {
-                        "ok" => (1i64, 0i64, 0i64, 0i64),
-                        "partial" => (0, 1, 0, 0),
-                        "failed" => (0, 0, 1, 0),
-                        _ => (0, 0, 0, 1),
-                    };
-                    tx.execute(
-                        "UPDATE bot_run_daily_stats
-                         SET ok_count = MAX(0, ok_count - ?1),
-                             partial_count = MAX(0, partial_count - ?2),
-                             failed_count = MAX(0, failed_count - ?3),
-                             other_count = MAX(0, other_count - ?4)
-                         WHERE bot_id = ?5 AND day = ?6",
-                        params![d_ok, d_partial, d_failed, d_other, bot_id, day],
-                    )?;
-                    tx.execute(
-                        "DELETE FROM bot_run_daily_stats
-                         WHERE bot_id = ?1 AND day = ?2
-                           AND ok_count + partial_count + failed_count + other_count = 0",
-                        params![bot_id, day],
-                    )?;
-                }
+            if let Some((day, st)) = meta.filter(|(d, _)| d.len() == 10) {
+                let (o, p, f, x) = match st.as_str() { "ok" => (1i64, 0, 0, 0), "partial" => (0, 1, 0, 0), "failed" => (0, 0, 1, 0), _ => (0, 0, 0, 1) };
+                tx.execute("UPDATE bot_run_daily_stats SET ok_count=MAX(0,ok_count-?1), partial_count=MAX(0,partial_count-?2), failed_count=MAX(0,failed_count-?3), other_count=MAX(0,other_count-?4) WHERE bot_id=?5 AND day=?6", params![o, p, f, x, bot_id, day])?;
+                tx.execute("DELETE FROM bot_run_daily_stats WHERE bot_id=?1 AND day=?2 AND ok_count+partial_count+failed_count+other_count=0", params![bot_id, day])?;
             }
             Self::sync_bot_last_run_from_history(&tx, bot_id)?;
         }
         tx.commit()?;
-        if changed > 0 {
-            remove_pi_session_files(session_paths);
-        }
+        if changed > 0 { remove_pi_session_files(sessions); }
         Ok(changed > 0)
     }
 
     pub fn clear_bot_runs(&self, bot_id: &str) -> Result<usize> {
         let mut conn = self.connect()?;
         let tx = conn.transaction()?;
-        let session_paths = collect_pi_paths_from_column(
-            &tx,
-            "SELECT pi_session_path FROM bot_runs WHERE bot_id = ?1 AND pi_session_path IS NOT NULL",
-            params![bot_id],
-        )?;
-        let changed = tx.execute("DELETE FROM bot_runs WHERE bot_id = ?", params![bot_id])?;
-        tx.execute("DELETE FROM bot_run_daily_stats WHERE bot_id = ?", params![bot_id])?;
-        if changed > 0 {
-            Self::sync_bot_last_run_from_history(&tx, bot_id)?;
-        }
+        let sessions = collect_pi_paths(&tx, "SELECT pi_session_path FROM bot_runs WHERE bot_id=?1 AND pi_session_path IS NOT NULL", params![bot_id])?;
+        let changed = tx.execute("DELETE FROM bot_runs WHERE bot_id = ?1", params![bot_id])?;
+        tx.execute("DELETE FROM bot_run_daily_stats WHERE bot_id = ?1", params![bot_id])?;
+        if changed > 0 { Self::sync_bot_last_run_from_history(&tx, bot_id)?; }
         tx.commit()?;
-        if changed > 0 {
-            remove_pi_session_files(session_paths);
-        }
+        if changed > 0 { remove_pi_session_files(sessions); }
         Ok(changed)
     }
 
     pub fn prune_bot_runs(&self, bot_id: &str, keep_latest: usize) -> Result<usize> {
-        if keep_latest == 0 {
-            return Ok(0);
-        }
-        let keep_i64 = i64::try_from(keep_latest).unwrap_or(i64::MAX);
+        if keep_latest == 0 { return Ok(0); }
+        let keep = i64::try_from(keep_latest).unwrap_or(i64::MAX);
         let mut conn = self.connect()?;
         let tx = conn.transaction()?;
-        let session_paths = collect_pi_paths_from_column(
-            &tx,
-            "SELECT pi_session_path FROM bot_runs
-             WHERE bot_id = ?1 AND starred = 0 AND pi_session_path IS NOT NULL
-               AND id NOT IN (SELECT id FROM bot_runs WHERE bot_id = ?1 ORDER BY id DESC LIMIT ?2)",
-            params![bot_id, keep_i64],
-        )?;
-        let changed = tx.execute(
-            "DELETE FROM bot_runs
-             WHERE bot_id = ?1 AND starred = 0
-               AND id NOT IN (SELECT id FROM bot_runs WHERE bot_id = ?1 ORDER BY id DESC LIMIT ?2)",
-            params![bot_id, keep_i64],
-        )?;
-        if changed > 0 {
-            Self::sync_bot_last_run_from_history(&tx, bot_id)?;
-        }
+        let sessions = collect_pi_paths(&tx, "SELECT pi_session_path FROM bot_runs WHERE bot_id=?1 AND starred=0 AND pi_session_path IS NOT NULL AND id NOT IN (SELECT id FROM bot_runs WHERE bot_id=?1 ORDER BY id DESC LIMIT ?2)", params![bot_id, keep])?;
+        let changed = tx.execute("DELETE FROM bot_runs WHERE bot_id=?1 AND starred=0 AND id NOT IN (SELECT id FROM bot_runs WHERE bot_id=?1 ORDER BY id DESC LIMIT ?2)", params![bot_id, keep])?;
+        if changed > 0 { Self::sync_bot_last_run_from_history(&tx, bot_id)?; }
         tx.commit()?;
-        if changed > 0 {
-            remove_pi_session_files(session_paths);
-        }
+        if changed > 0 { remove_pi_session_files(sessions); }
         Ok(changed)
     }
 
     pub fn get_latest_bot_runs_map(&self) -> Result<HashMap<String, BotRunRecord>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare_cached(
-            "SELECT br.* FROM bot_runs br
-             INNER JOIN (SELECT bot_id, MAX(id) AS max_id FROM bot_runs GROUP BY bot_id) m
-               ON br.id = m.max_id",
-        )?;
-        let rows = stmt.query_map([], row_to_bot_run_record)?;
-        let mut map = HashMap::new();
-        for r in rows {
-            let rec = r?;
-            map.insert(rec.bot_id.clone(), rec);
-        }
-        Ok(map)
+        Ok(query_all(&*self.connect()?, "SELECT br.* FROM bot_runs br INNER JOIN (SELECT bot_id, MAX(id) AS max_id FROM bot_runs GROUP BY bot_id) m ON br.id = m.max_id", [], row_to_bot_run_record)?
+            .into_iter().map(|r| (r.bot_id.clone(), r)).collect())
     }
 
-    /// Lightweight variant for workspace bootstrap: preserves status, findings, delta, and
-    /// metadata while stripping bulky markdown/stdout/stderr/text payloads for lazy hydration.
     pub fn get_latest_bot_runs_slim_map(&self) -> Result<HashMap<String, BotRunRecord>> {
         let conn = self.connect()?;
         let mut map = HashMap::new();
-        let mut fallback: Vec<(String, i64)> = Vec::new();
-        {
-            let mut stmt = conn.prepare_cached(
-                "SELECT br.id, br.bot_id, br.schedule_id, br.trigger_type, br.started_at,
-                        br.finished_at, br.status, br.digest_date, br.window_start, br.window_end,
-                        br.focus_count, br.secondary_count, br.all_sources_failed, br.slim_json,
-                        br.deliveries_json, br.error, br.parent_run_id, br.parent_bot_id,
-                        br.root_run_id, br.chain_depth
-                 FROM bot_runs br
-                 INNER JOIN (SELECT bot_id, MAX(id) AS max_id FROM bot_runs GROUP BY bot_id) m
-                   ON br.id = m.max_id",
-            )?;
-            let rows = stmt.query_map([], row_to_slim_bot_run_record)?;
-            for row in rows {
-                let (rec, needs_fallback) = row?;
-                if needs_fallback {
-                    fallback.push((rec.bot_id.clone(), rec.id));
-                }
-                map.insert(rec.bot_id.clone(), rec);
-            }
+        let mut fallback = Vec::new();
+        for (rec, needs_fb) in query_all(&conn,
+            "SELECT br.id, br.bot_id, br.schedule_id, br.trigger_type, br.started_at, br.finished_at, br.status, br.digest_date, br.window_start, br.window_end, br.focus_count, br.secondary_count, br.all_sources_failed, br.slim_json, br.deliveries_json, br.error, br.parent_run_id, br.parent_bot_id, br.root_run_id, br.chain_depth
+             FROM bot_runs br INNER JOIN (SELECT bot_id, MAX(id) AS max_id FROM bot_runs GROUP BY bot_id) m ON br.id = m.max_id",
+            [], |r| Ok((row_to_bot_run_record_with_col(r, "slim_json")?, r.get::<_, String>("slim_json")?.is_empty())))? {
+            if needs_fb { fallback.push((rec.bot_id.clone(), rec.id)); }
+            map.insert(rec.bot_id.clone(), rec);
         }
         if !fallback.is_empty() {
-            let mut update =
-                conn.prepare_cached("UPDATE bot_runs SET slim_json = ? WHERE id = ?")?;
-            for (bot_id, id) in fallback {
-                let full = conn.query_row(
-                    "SELECT * FROM bot_runs WHERE id = ?",
-                    params![id],
-                    row_to_bot_run_record,
-                )?;
-                let slim_json =
-                    serde_json::to_string(&slim_output(&full.output)).unwrap_or_default();
-                update.execute(params![slim_json, id])?;
-                let mut rec = full;
-                slim_bot_run(&mut rec);
-                map.insert(bot_id, rec);
+            let mut upd = conn.prepare_cached("UPDATE bot_runs SET slim_json = ?1 WHERE id = ?2")?;
+            for (bid, id) in fallback {
+                let mut full = conn.query_row("SELECT * FROM bot_runs WHERE id = ?1", params![id], row_to_bot_run_record)?;
+                full.output = slim_output(&full.output);
+                upd.execute(params![serde_json::to_string(&full.output).unwrap_or_default(), id])?;
+                map.insert(bid, full);
             }
         }
         Ok(map)
     }
 
-    pub fn list_schedules(&self) -> Result<Vec<ScheduleRecord>> {
-        let conn = self.connect()?;
-        let mut stmt =
-            conn.prepare_cached("SELECT * FROM schedules ORDER BY hour ASC, minute ASC, id ASC")?;
-        let rows = stmt.query_map([], row_to_schedule_record)?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
-        }
-        Ok(out)
-    }
+    pub fn list_schedules(&self) -> Result<Vec<ScheduleRecord>> { query_all(&*self.connect()?, "SELECT * FROM schedules ORDER BY hour ASC, minute ASC, id ASC", [], row_to_schedule_record) }
+    pub fn get_schedule(&self, schedule_id: &str) -> Result<Option<ScheduleRecord>> { query_opt(&*self.connect()?, "SELECT * FROM schedules WHERE id = ?1", params![schedule_id], row_to_schedule_record) }
 
-    pub fn get_schedule(&self, schedule_id: &str) -> Result<Option<ScheduleRecord>> {
-        let conn = self.connect()?;
-        conn.query_row(
-            "SELECT * FROM schedules WHERE id = ?",
-            params![schedule_id],
-            row_to_schedule_record,
-        )
-        .optional()
-        .map_err(Into::into)
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_schedule(&self, id: &str, name: &str, enabled: bool, hour: u32, minute: u32, weekdays: &[u8], bot_ids: &[String], now_iso: &str) -> Result<ScheduleRecord> {
+        self.upsert_recurring_schedule(id, name, enabled, hour, minute, weekdays, bot_ids, now_iso, "")
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn upsert_schedule(
-        &self,
-        id: &str,
-        name: &str,
-        enabled: bool,
-        hour: u32,
-        minute: u32,
-        weekdays: &[u8],
-        bot_ids: &[String],
-        now_iso: &str,
-    ) -> Result<ScheduleRecord> {
-        self.upsert_recurring_schedule(
-            id, name, enabled, hour, minute, weekdays, bot_ids, now_iso, "",
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn upsert_recurring_schedule(
-        &self,
-        id: &str,
-        name: &str,
-        enabled: bool,
-        hour: u32,
-        minute: u32,
-        weekdays: &[u8],
-        bot_ids: &[String],
-        now_iso: &str,
-        recurrence: &str,
-    ) -> Result<ScheduleRecord> {
+    pub(crate) fn upsert_recurring_schedule_on(conn: &Connection, id: &str, name: &str, enabled: bool, hour: u32, minute: u32, weekdays: &[u8], bot_ids: &[String], now_iso: &str, recurrence: &str) -> Result<()> {
         crate::recurrence::validate(recurrence, hour, minute, now_iso)?;
-        let mut conn = self.connect()?;
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let clamped_hour = hour.min(23) as i64;
-        let clamped_minute = minute.min(59) as i64;
-        let weekdays_json = serde_json::to_string(weekdays)?;
-        let bot_ids_json = serde_json::to_string(bot_ids)?;
-
-        let prev: Option<(i64, i64, String, String)> = tx
-            .query_row(
-                "SELECT hour, minute, weekdays_json, recurrence FROM schedules WHERE id = ?",
-                params![id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )
-            .optional()?;
-        let mut norm_new_wds: Vec<u8> = weekdays.to_vec();
-        norm_new_wds.sort_unstable();
-        norm_new_wds.dedup();
-        let timing_changed = prev.as_ref().is_some_and(|(h, m, w, rule)| {
-            let mut norm_old_wds: Vec<u8> = serde_json::from_str(w).unwrap_or_default();
-            norm_old_wds.sort_unstable();
-            norm_old_wds.dedup();
-            rule != recurrence || *h != clamped_hour || *m != clamped_minute || norm_old_wds != norm_new_wds
+        let (h, m, w_json, b_json) = (hour.min(23) as i64, minute.min(59) as i64, serde_json::to_string(weekdays)?, serde_json::to_string(bot_ids)?);
+        let prev = query_opt(conn, "SELECT hour, minute, weekdays_json, recurrence FROM schedules WHERE id = ?1", params![id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)))?;
+        let norm = |v: &mut Vec<u8>| { v.sort_unstable(); v.dedup(); };
+        let mut new_w = weekdays.to_vec(); norm(&mut new_w);
+        // INV-DB-08: compare normalized sorted/deduped weekdays.
+        let timing_changed = prev.as_ref().is_some_and(|(ph, pm, pw, pr)| {
+            let mut old_w: Vec<u8> = serde_json::from_str(pw).unwrap_or_default(); norm(&mut old_w);
+            pr != recurrence || *ph != h || *pm != m || old_w != new_w
         });
-
         if timing_changed {
-            tx.execute(
-                "DELETE FROM scheduled_bot_attempts WHERE schedule_id = ?",
-                [id],
-            )?;
-            tx.execute(
-                "UPDATE schedules SET
-                   name = ?,
-                   enabled = ?,
-                   hour = ?,
-                   minute = ?,
-                   weekdays_json = ?,
-                   bot_ids_json = ?,
-                   last_run_date = NULL,
-                   updated_at = ?
-                 WHERE id = ?",
-                params![
-                    name,
-                    i32::from(enabled),
-                    clamped_hour,
-                    clamped_minute,
-                    weekdays_json,
-                    bot_ids_json,
-                    now_iso,
-                    id
-                ],
-            )?;
+            conn.execute("DELETE FROM scheduled_bot_attempts WHERE schedule_id = ?1", [id])?;
+            conn.execute("UPDATE schedules SET name=?1, enabled=?2, hour=?3, minute=?4, weekdays_json=?5, bot_ids_json=?6, last_run_date=NULL, updated_at=?7 WHERE id=?8", params![name, i32::from(enabled), h, m, w_json, b_json, now_iso, id])?;
         } else {
-            tx.execute(
-                "INSERT INTO schedules (id, name, enabled, hour, minute, weekdays_json, bot_ids_json, created_at, updated_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                 ON CONFLICT(id) DO UPDATE SET
-                   name = excluded.name,
-                   enabled = excluded.enabled,
-                   hour = excluded.hour,
-                   minute = excluded.minute,
-                   weekdays_json = excluded.weekdays_json,
-                   bot_ids_json = excluded.bot_ids_json,
-                   updated_at = excluded.updated_at",
-                params![
-                    id,
-                    name,
-                    i32::from(enabled),
-                    clamped_hour,
-                    clamped_minute,
-                    weekdays_json,
-                    bot_ids_json,
-                    now_iso,
-                    now_iso
-                ],
-            )?;
+            conn.execute("INSERT INTO schedules (id, name, enabled, hour, minute, weekdays_json, bot_ids_json, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?8) ON CONFLICT(id) DO UPDATE SET name=excluded.name, enabled=excluded.enabled, hour=excluded.hour, minute=excluded.minute, weekdays_json=excluded.weekdays_json, bot_ids_json=excluded.bot_ids_json, updated_at=excluded.updated_at", params![id, name, i32::from(enabled), h, m, w_json, b_json, now_iso])?;
         }
-        tx.execute(
-            "UPDATE schedules SET recurrence=? WHERE id=?",
-            params![recurrence, id],
-        )?;
-        tx.commit()?;
-        drop(conn);
-        self.get_schedule(id)?
-            .ok_or_else(|| anyhow::anyhow!("schedule '{id}' not found after upsert"))
-    }
-
-    pub fn set_schedule_enabled(
-        &self,
-        schedule_id: &str,
-        enabled: bool,
-        now_iso: &str,
-    ) -> Result<bool> {
-        let conn = self.connect()?;
-        let changed = conn.execute(
-            "UPDATE schedules SET enabled = ?, updated_at = ? WHERE id = ?",
-            params![i32::from(enabled), now_iso, schedule_id],
-        )?;
-        Ok(changed > 0)
-    }
-
-    pub fn delete_schedule(&self, schedule_id: &str) -> Result<bool> {
-        let conn = self.connect()?;
-        let changed = conn.execute("DELETE FROM schedules WHERE id = ?", params![schedule_id])?;
-        Ok(changed > 0)
-    }
-
-    pub(crate) fn schedule_attempt_status(
-        &self,
-        schedule_id: &str,
-        date: &str,
-        bot_id: &str,
-    ) -> Result<Option<String>> {
-        Ok(self.connect()?.query_row(
-            "SELECT status FROM scheduled_bot_attempts WHERE schedule_id = ? AND run_date = ? AND bot_id = ?",
-            params![schedule_id, date, bot_id],
-            |row| row.get(0),
-        ).optional()?)
-    }
-
-    pub(crate) fn start_schedule_attempt(
-        &self,
-        schedule: &ScheduleRecord,
-        date: &str,
-        bot_id: &str,
-    ) -> Result<bool> {
-        Ok(self.connect()?.execute(
-            "INSERT INTO scheduled_bot_attempts (schedule_id, run_date, bot_id, status)
-             SELECT id, ?, ?, 'running' FROM schedules
-             WHERE id = ? AND enabled = 1 AND updated_at = ?
-             ON CONFLICT DO NOTHING",
-            params![date, bot_id, schedule.id, schedule.updated_at],
-        )? != 0)
-    }
-
-    pub(crate) fn finish_schedule_attempt(
-        &self,
-        schedule_id: &str,
-        date: &str,
-        bot_id: &str,
-        status: &str,
-    ) -> Result<()> {
-        self.connect()?.execute(
-            "UPDATE scheduled_bot_attempts SET status = ?
-             WHERE schedule_id = ? AND run_date = ? AND bot_id = ?",
-            params![status, schedule_id, date, bot_id],
-        )?;
+        conn.execute("UPDATE schedules SET recurrence=?1 WHERE id=?2", params![recurrence, id])?;
         Ok(())
     }
 
-    pub(crate) fn finish_scheduled_occurrence(
-        &self,
-        schedule: &ScheduleRecord,
-        date: &str,
-        now: &str,
-        status: &str,
-    ) -> Result<()> {
-        let mut conn = self.connect()?;
-        let tx = conn.transaction()?;
-        let changed = tx.execute(
-            "UPDATE schedules SET last_run_date = ?, last_run_at = ?, last_status = ?,
-             enabled = CASE WHEN recurrence LIKE 'once:%' THEN 0 ELSE enabled END
-             WHERE id = ? AND updated_at = ? AND enabled = 1",
-            params![date, now, status, schedule.id, schedule.updated_at],
-        )?;
-        if changed != 0 {
-            tx.execute(
-                "DELETE FROM scheduled_bot_attempts WHERE schedule_id = ? AND run_date < ?",
-                params![schedule.id, date],
-            )?;
-        }
-        tx.commit()?;
-        Ok(())
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_recurring_schedule(&self, id: &str, name: &str, enabled: bool, hour: u32, minute: u32, weekdays: &[u8], bot_ids: &[String], now_iso: &str, recurrence: &str) -> Result<ScheduleRecord> {
+        self.with_transaction(|tx| Self::upsert_recurring_schedule_on(tx, id, name, enabled, hour, minute, weekdays, bot_ids, now_iso, recurrence))?;
+        self.get_schedule(id)?.ok_or_else(|| anyhow::anyhow!("schedule '{id}' not found after upsert"))
     }
 
-    pub fn mark_schedule_run(
-        &self,
-        schedule_id: &str,
-        digest_date: &str,
-        run_at_iso: &str,
-        status: &str,
-    ) -> Result<()> {
-        let conn = self.connect()?;
-        conn.execute(
-            "UPDATE schedules SET last_run_date = ?, last_run_at = ?, last_status = ?, updated_at = ? WHERE id = ?",
-            params![digest_date, run_at_iso, status, run_at_iso, schedule_id],
-        )?;
-        Ok(())
+    pub fn set_schedule_enabled(&self, schedule_id: &str, enabled: bool, now_iso: &str) -> Result<bool> {
+        Ok(self.connect()?.execute("UPDATE schedules SET enabled=?1, updated_at=?2 WHERE id=?3", params![i32::from(enabled), now_iso, schedule_id])? > 0)
+    }
+    pub fn delete_schedule(&self, schedule_id: &str) -> Result<bool> { Ok(self.connect()?.execute("DELETE FROM schedules WHERE id=?1", params![schedule_id])? > 0) }
+    pub(crate) fn schedule_attempt_status(&self, schedule_id: &str, date: &str, bot_id: &str) -> Result<Option<String>> {
+        query_opt(&*self.connect()?, "SELECT status FROM scheduled_bot_attempts WHERE schedule_id=?1 AND run_date=?2 AND bot_id=?3", params![schedule_id, date, bot_id], |r| r.get(0))
+    }
+    pub(crate) fn start_schedule_attempt(&self, schedule: &ScheduleRecord, date: &str, bot_id: &str) -> Result<bool> {
+        Ok(self.connect()?.execute("INSERT INTO scheduled_bot_attempts (schedule_id, run_date, bot_id, status) SELECT id, ?1, ?2, 'running' FROM schedules WHERE id=?3 AND enabled=1 AND updated_at=?4 ON CONFLICT DO NOTHING", params![date, bot_id, schedule.id, schedule.updated_at])? != 0)
+    }
+    pub(crate) fn finish_schedule_attempt(&self, schedule_id: &str, date: &str, bot_id: &str, status: &str) -> Result<()> {
+        self.connect()?.execute("UPDATE scheduled_bot_attempts SET status=?1 WHERE schedule_id=?2 AND run_date=?3 AND bot_id=?4", params![status, schedule_id, date, bot_id])?; Ok(())
+    }
+    pub(crate) fn finish_scheduled_occurrence(&self, schedule: &ScheduleRecord, date: &str, now: &str, status: &str) -> Result<()> {
+        self.with_transaction(|tx| {
+            if tx.execute("UPDATE schedules SET last_run_date=?1, last_run_at=?2, last_status=?3, enabled=CASE WHEN recurrence LIKE 'once:%' THEN 0 ELSE enabled END WHERE id=?4 AND updated_at=?5 AND enabled=1", params![date, now, status, schedule.id, schedule.updated_at])? != 0 {
+                tx.execute("DELETE FROM scheduled_bot_attempts WHERE schedule_id=?1 AND run_date<?2", params![schedule.id, date])?;
+            }
+            Ok(())
+        })
+    }
+    pub fn mark_schedule_run(&self, schedule_id: &str, digest_date: &str, run_at_iso: &str, status: &str) -> Result<()> {
+        self.connect()?.execute("UPDATE schedules SET last_run_date=?1, last_run_at=?2, last_status=?3, updated_at=?2 WHERE id=?4", params![digest_date, run_at_iso, status, schedule_id])?; Ok(())
+    }
+    pub fn mark_schedule_manual_run(&self, schedule_id: &str, run_at_iso: &str, status: &str) -> Result<()> {
+        self.connect()?.execute("UPDATE schedules SET last_run_at=?1, last_status=?2 WHERE id=?3", params![run_at_iso, status, schedule_id])?; Ok(())
     }
 
-    pub fn mark_schedule_manual_run(
-        &self,
-        schedule_id: &str,
-        run_at_iso: &str,
-        status: &str,
-    ) -> Result<()> {
-        let conn = self.connect()?;
-        conn.execute(
-            "UPDATE schedules SET last_run_at = ?, last_status = ? WHERE id = ?",
-            params![run_at_iso, status, schedule_id],
-        )?;
-        Ok(())
-    }
-}
-
-// ============================================================================
-// Observation / Finding storage
-//
-// Observations are written first, judgment reads them back. Keeping the two
-// separate is what makes "would this rule have fired last week?" answerable.
-// ============================================================================
-
-fn row_to_observation(r: &rusqlite::Row<'_>) -> rusqlite::Result<Observation> {
-    let payload: String = r.get("payload_json")?;
-    Ok(Observation {
-        id: r.get("id")?,
-        bot_id: r.get("bot_id")?,
-        source_id: r.get("source_id")?,
-        adapter: r.get("adapter")?,
-        subject: r.get("subject")?,
-        kind: r.get("kind")?,
-        observed_at: r.get("observed_at")?,
-        fingerprint: r.get("fingerprint")?,
-        payload: serde_json::from_str(&payload).unwrap_or(serde_json::Value::Null),
-    })
-}
-
-fn row_to_finding(r: &rusqlite::Row<'_>) -> rusqlite::Result<Finding> {
-    let attrs: String = r.get("attributes_json")?;
-    let sev: String = r.get("severity")?;
-    let prov: String = r.get("provenance")?;
-    Ok(Finding {
-        id: r.get("id")?,
-        bot_id: r.get("bot_id")?,
-        kind: r.get("kind")?,
-        subject: r.get("subject")?,
-        severity: Severity::parse(&sev),
-        title: r.get("title")?,
-        summary: r.get("summary")?,
-        url: r.get("url")?,
-        attributes: serde_json::from_str(&attrs).unwrap_or(serde_json::Value::Null),
-        confidence: r.get::<_, f64>("confidence")? as f32,
-        provenance: Provenance::parse(&prov),
-        state: r.get("state")?,
-        fingerprint: r.get("fingerprint")?,
-        first_seen_at: r.get("first_seen_at")?,
-        last_seen_at: r.get("last_seen_at")?,
-    })
-}
-
-impl Database {
-    /// Persist a batch of raw observations for one source.
-    /// Returns them with their assigned row ids and fingerprints.
-    pub fn save_observations(
-        &self,
-        bot_id: &str,
-        source_id: &str,
-        adapter: &str,
-        raws: &[RawObservation],
-        observed_at: &str,
-    ) -> Result<Vec<Observation>> {
-        if raws.is_empty() {
-            return Ok(Vec::new());
-        }
+    pub fn save_observations(&self, bot_id: &str, source_id: &str, adapter: &str, raws: &[RawObservation], observed_at: &str) -> Result<Vec<Observation>> {
+        if raws.is_empty() { return Ok(Vec::new()); }
         let mut conn = self.connect()?;
         let tx = conn.transaction()?;
         let mut out = Vec::with_capacity(raws.len());
         for raw in raws {
-            let payload_json = serde_json::to_string(&raw.payload)?;
-            let fingerprint = raw.fingerprint();
-            tx.execute(
-                "INSERT INTO observations (bot_id, source_id, adapter, subject, kind, observed_at, fingerprint, payload_json)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                params![bot_id, source_id, adapter, raw.subject, raw.kind, observed_at, fingerprint, payload_json],
-            )?;
-            out.push(Observation {
-                id: tx.last_insert_rowid(),
-                bot_id: bot_id.to_string(),
-                source_id: source_id.to_string(),
-                adapter: adapter.to_string(),
-                subject: raw.subject.clone(),
-                kind: raw.kind.clone(),
-                observed_at: observed_at.to_string(),
-                fingerprint,
-                payload: raw.payload.clone(),
-            });
+            let fp = raw.fingerprint();
+            tx.execute("INSERT INTO observations (bot_id, source_id, adapter, subject, kind, observed_at, fingerprint, payload_json) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)", params![bot_id, source_id, adapter, raw.subject, raw.kind, observed_at, fp, serde_json::to_string(&raw.payload)?])?;
+            out.push(Observation { id: tx.last_insert_rowid(), bot_id: bot_id.into(), source_id: source_id.into(), adapter: adapter.into(), subject: raw.subject.clone(), kind: raw.kind.clone(), observed_at: observed_at.into(), fingerprint: fp, payload: raw.payload.clone() });
         }
         tx.commit()?;
         Ok(out)
     }
 
-    pub fn list_observations(&self, bot_id: &str, since: &str) -> Result<Vec<Observation>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare_cached(
-            "SELECT * FROM observations WHERE bot_id = ? AND observed_at >= ? ORDER BY observed_at ASC, id ASC",
-        )?;
-        let rows = stmt.query_map(params![bot_id, since], row_to_observation)?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
-        }
-        Ok(out)
+    pub fn list_observations(&self, bot_id: &str, since: &str) -> Result<Vec<Observation>> { query_all(&*self.connect()?, "SELECT * FROM observations WHERE bot_id=?1 AND observed_at>=?2 ORDER BY observed_at ASC, id ASC", params![bot_id, since], row_to_observation) }
+    pub(crate) fn observations_before(&self, first: &Observation, limit: usize) -> Result<Vec<Observation>> {
+        let mut h = query_all(&*self.connect()?, "SELECT * FROM observations WHERE bot_id=?1 AND source_id=?2 AND subject=?3 AND (?4=0 OR id<?4) ORDER BY id DESC LIMIT ?5", params![first.bot_id, first.source_id, first.subject, first.id, limit as i64], row_to_observation)?;
+        h.reverse();
+        Ok(h)
+    }
+    pub fn previous_observation(&self, bot_id: &str, subject: &str, before_iso: &str) -> Result<Option<Observation>> {
+        query_opt(&*self.connect()?, "SELECT * FROM observations WHERE bot_id=?1 AND subject=?2 AND observed_at<?3 ORDER BY observed_at DESC, id DESC LIMIT 1", params![bot_id, subject, before_iso], row_to_observation)
     }
 
-    pub(crate) fn observations_before(
-        &self,
-        first: &Observation,
-        limit: usize,
-    ) -> Result<Vec<Observation>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare_cached(
-            "SELECT * FROM observations
-             WHERE bot_id = ? AND source_id = ? AND subject = ? AND (? = 0 OR id < ?)
-             ORDER BY id DESC LIMIT ?",
-        )?;
-        let rows = stmt.query_map(
-            params![
-                first.bot_id,
-                first.source_id,
-                first.subject,
-                first.id,
-                first.id,
-                limit as i64
-            ],
-            row_to_observation,
-        )?;
-        let mut history = rows.collect::<rusqlite::Result<Vec<_>>>()?;
-        history.reverse();
-        Ok(history)
-    }
-
-    /// The most recent observation of `subject` strictly before `before_iso`.
-    /// Drives `is_new` / `changed` predicates.
-    pub fn previous_observation(
-        &self,
-        bot_id: &str,
-        subject: &str,
-        before_iso: &str,
-    ) -> Result<Option<Observation>> {
-        let conn = self.connect()?;
-        conn.query_row(
-            "SELECT * FROM observations
-             WHERE bot_id = ? AND subject = ? AND observed_at < ?
-             ORDER BY observed_at DESC, id DESC LIMIT 1",
-            params![bot_id, subject, before_iso],
-            row_to_observation,
-        )
-        .optional()
-        .map_err(Into::into)
-    }
-
-    /// Upsert findings. Existing rows keep their `first_seen_at` and state.
     pub fn upsert_findings(&self, findings: &[Finding]) -> Result<()> {
-        if findings.is_empty() {
-            return Ok(());
-        }
-        let mut conn = self.connect()?;
-        let tx = conn.transaction()?;
-        for f in findings {
-            let attrs = serde_json::to_string(&f.attributes)?;
-            tx.execute(
-                "INSERT INTO findings (
-                   id, bot_id, kind, subject, severity, title, summary, url,
-                   attributes_json, confidence, provenance, state, fingerprint,
-                   first_seen_at, last_seen_at
-                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                 ON CONFLICT(id) DO UPDATE SET
-                   severity = excluded.severity,
-                   title = excluded.title,
-                   summary = excluded.summary,
-                   url = excluded.url,
-                   attributes_json = excluded.attributes_json,
-                   confidence = excluded.confidence,
-                   provenance = excluded.provenance,
-                   fingerprint = excluded.fingerprint,
-                   last_seen_at = excluded.last_seen_at",
-                params![
-                    f.id,
-                    f.bot_id,
-                    f.kind,
-                    f.subject,
-                    f.severity.as_str(),
-                    f.title,
-                    f.summary,
-                    f.url,
-                    attrs,
-                    f.confidence as f64,
-                    f.provenance.as_str(),
-                    f.state,
-                    f.fingerprint,
-                    f.first_seen_at,
-                    f.last_seen_at
-                ],
-            )?;
-        }
-        tx.commit()?;
-        Ok(())
-    }
-
-    pub fn list_findings(&self, bot_id: &str, limit: usize) -> Result<Vec<Finding>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare_cached(
-            "SELECT * FROM findings WHERE bot_id = ? ORDER BY last_seen_at DESC LIMIT ?",
-        )?;
-        let rows = stmt.query_map(params![bot_id, limit as i64], row_to_finding)?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
-        }
-        Ok(out)
-    }
-
-    /// Set the triage state ("new" | "seen" | "acknowledged" | "dismissed").
-    pub fn set_finding_state(&self, finding_id: &str, state: &str) -> Result<bool> {
-        let conn = self.connect()?;
-        let changed = conn.execute(
-            "UPDATE findings SET state = ? WHERE id = ?",
-            params![state, finding_id],
-        )?;
-        Ok(changed > 0)
-    }
-
-    /// De-duplication keyed on content, not calendar day: a genuinely new
-    /// fingerprint must always be delivered, a repeat must never be.
-    pub fn finding_delivery_seen(
-        &self,
-        finding_id: &str,
-        channel: &str,
-        fingerprint: &str,
-    ) -> Result<bool> {
-        let conn = self.connect()?;
-        let exists: Option<i64> = conn
-            .query_row(
-                "SELECT 1 FROM finding_deliveries WHERE finding_id = ? AND channel = ? AND fingerprint = ?",
-                params![finding_id, channel, fingerprint],
-                |r| r.get(0),
-            )
-            .optional()?;
-        Ok(exists.is_some())
-    }
-
-    /// Return the most recent delivery timestamp for `(finding_id, channel)` across all fingerprints,
-    /// parsed as RFC 3339 so comparisons stay accurate even across timezone offset changes.
-    pub fn latest_finding_delivery_at(
-        &self,
-        finding_id: &str,
-        channel: &str,
-    ) -> Result<Option<chrono::DateTime<chrono::FixedOffset>>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(
-            "SELECT sent_at FROM finding_deliveries
-             WHERE finding_id = ? AND channel = ?
-             ORDER BY sent_at DESC
-             LIMIT 20",
-        )?;
-        let rows = stmt.query_map(params![finding_id, channel], |r| r.get::<_, String>(0))?;
-        let mut latest: Option<chrono::DateTime<chrono::FixedOffset>> = None;
-        for row in rows {
-            let raw = row?;
-            if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(raw.trim()) {
-                if latest.is_none_or(|prev| dt.timestamp() > prev.timestamp()) {
-                    latest = Some(dt);
-                }
+        if findings.is_empty() { return Ok(()); }
+        self.with_transaction(|tx| {
+            for f in findings {
+                tx.execute(
+                    "INSERT INTO findings (id, bot_id, kind, subject, severity, title, summary, url, attributes_json, confidence, provenance, state, fingerprint, first_seen_at, last_seen_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)
+                     ON CONFLICT(id) DO UPDATE SET severity=excluded.severity, title=excluded.title, summary=excluded.summary, url=excluded.url, attributes_json=excluded.attributes_json, confidence=excluded.confidence, provenance=excluded.provenance, fingerprint=excluded.fingerprint, last_seen_at=excluded.last_seen_at",
+                    params![f.id, f.bot_id, f.kind, f.subject, f.severity.as_str(), f.title, f.summary, f.url, serde_json::to_string(&f.attributes)?, f.confidence as f64, f.provenance.as_str(), f.state, f.fingerprint, f.first_seen_at, f.last_seen_at],
+                )?;
             }
-        }
-        Ok(latest)
+            Ok(())
+        })
     }
 
-    pub fn record_finding_delivery(
-        &self,
-        finding_id: &str,
-        channel: &str,
-        fingerprint: &str,
-        sent_at: &str,
-    ) -> Result<()> {
-        let conn = self.connect()?;
-        conn.execute(
-            "INSERT OR REPLACE INTO finding_deliveries (finding_id, channel, fingerprint, sent_at)
-             VALUES (?, ?, ?, ?)",
-            params![finding_id, channel, fingerprint, sent_at],
-        )?;
-        Ok(())
+    pub fn list_findings(&self, bot_id: &str, limit: usize) -> Result<Vec<Finding>> { query_all(&*self.connect()?, "SELECT * FROM findings WHERE bot_id=?1 ORDER BY last_seen_at DESC LIMIT ?2", params![bot_id, limit as i64], row_to_finding) }
+    pub fn set_finding_state(&self, finding_id: &str, state: &str) -> Result<bool> { Ok(self.connect()?.execute("UPDATE findings SET state=?1 WHERE id=?2", params![state, finding_id])? > 0) }
+    pub fn finding_delivery_seen(&self, finding_id: &str, channel: &str, fingerprint: &str) -> Result<bool> {
+        Ok(query_opt(&*self.connect()?, "SELECT 1 FROM finding_deliveries WHERE finding_id=?1 AND channel=?2 AND fingerprint=?3", params![finding_id, channel, fingerprint], |r| r.get::<_, i64>(0))?.is_some())
     }
-
-    // ------------------------------------------------------------------
-    // Source backoff
-    // ------------------------------------------------------------------
+    pub fn latest_finding_delivery_at(&self, finding_id: &str, channel: &str) -> Result<Option<chrono::DateTime<chrono::FixedOffset>>> {
+        let rows = query_all(&*self.connect()?, "SELECT sent_at FROM finding_deliveries WHERE finding_id=?1 AND channel=?2 ORDER BY sent_at DESC LIMIT 20", params![finding_id, channel], |r| r.get::<_, String>(0))?;
+        Ok(rows.into_iter().filter_map(|raw| chrono::DateTime::parse_from_rfc3339(raw.trim()).ok()).max_by_key(|dt| dt.timestamp()))
+    }
+    pub fn record_finding_delivery(&self, finding_id: &str, channel: &str, fingerprint: &str, sent_at: &str) -> Result<()> {
+        self.connect()?.execute("INSERT OR REPLACE INTO finding_deliveries (finding_id, channel, fingerprint, sent_at) VALUES (?1,?2,?3,?4)", params![finding_id, channel, fingerprint, sent_at])?; Ok(())
+    }
 
     pub fn source_next_attempt(&self, bot_id: &str, source_id: &str) -> Result<Option<String>> {
-        let conn = self.connect()?;
-        conn.query_row(
-            "SELECT next_attempt_at FROM source_health WHERE bot_id = ? AND source_id = ?",
-            params![bot_id, source_id],
-            |r| r.get::<_, Option<String>>(0),
-        )
-        .optional()
-        .map(|o| o.flatten())
-        .map_err(Into::into)
+        Ok(query_opt(&*self.connect()?, "SELECT next_attempt_at FROM source_health WHERE bot_id=?1 AND source_id=?2", params![bot_id, source_id], |r| r.get::<_, Option<String>>(0))?.flatten())
     }
-
     pub fn mark_source_ok(&self, bot_id: &str, source_id: &str, now_iso: &str) -> Result<()> {
-        let conn = self.connect()?;
-        conn.execute(
-            "INSERT INTO source_health (bot_id, source_id, consecutive_fails, next_attempt_at, last_error, updated_at)
-             VALUES (?, ?, 0, NULL, NULL, ?)
-             ON CONFLICT(bot_id, source_id) DO UPDATE SET
-               consecutive_fails = 0, next_attempt_at = NULL, last_error = NULL, updated_at = excluded.updated_at",
-            params![bot_id, source_id, now_iso],
-        )?;
-        Ok(())
+        self.connect()?.execute("INSERT INTO source_health (bot_id, source_id, consecutive_fails, next_attempt_at, last_error, updated_at) VALUES (?1,?2,0,NULL,NULL,?3) ON CONFLICT(bot_id, source_id) DO UPDATE SET consecutive_fails=0, next_attempt_at=NULL, last_error=NULL, updated_at=excluded.updated_at", params![bot_id, source_id, now_iso])?; Ok(())
     }
-
-    /// Record a failure and return the backoff delay in seconds.
-    /// Exponential from the source cadence, capped at one hour.
-    pub fn mark_source_failed(
-        &self,
-        bot_id: &str,
-        source_id: &str,
-        error: &str,
-        now_iso: &str,
-        now: chrono::DateTime<chrono::FixedOffset>,
-        every_seconds: u64,
-    ) -> Result<u64> {
+    pub fn mark_source_failed(&self, bot_id: &str, source_id: &str, error: &str, now_iso: &str, now: chrono::DateTime<chrono::FixedOffset>, every_seconds: u64) -> Result<u64> {
         let conn = self.connect()?;
-        let prev: i64 = conn
-            .query_row(
-                "SELECT consecutive_fails FROM source_health WHERE bot_id = ? AND source_id = ?",
-                params![bot_id, source_id],
-                |r| r.get(0),
-            )
-            .optional()?
-            .unwrap_or(0);
-        // Kani-verified safe backoff shift (INV-DB-06)
+        let prev = query_opt(&conn, "SELECT consecutive_fails FROM source_health WHERE bot_id=?1 AND source_id=?2", params![bot_id, source_id], |r| r.get::<_, i64>(0))?.unwrap_or(0);
+        // INV-DB-06: Kani-verified safe backoff shift.
         let fails = prev.max(0).saturating_add(1);
-        let shift = (fails.min(6)) as u32;
-        let base = every_seconds.clamp(60, 86_400) as i64;
-        let delay = base.saturating_mul(1i64 << shift).min(3600);
-        let next = crate::config::format_local_sec(now + chrono::Duration::seconds(delay));
-        conn.execute(
-            "INSERT INTO source_health (bot_id, source_id, consecutive_fails, next_attempt_at, last_error, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?)
-             ON CONFLICT(bot_id, source_id) DO UPDATE SET
-               consecutive_fails = excluded.consecutive_fails,
-               next_attempt_at = excluded.next_attempt_at,
-               last_error = excluded.last_error,
-               updated_at = excluded.updated_at",
-            params![bot_id, source_id, fails, next, error, now_iso],
-        )?;
+        let delay = (every_seconds.clamp(60, 86_400) as i64).saturating_mul(1i64 << (fails.min(6) as u32)).min(3600);
+        let next = format_local_sec(now + chrono::Duration::seconds(delay));
+        conn.execute("INSERT INTO source_health (bot_id, source_id, consecutive_fails, next_attempt_at, last_error, updated_at) VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT(bot_id, source_id) DO UPDATE SET consecutive_fails=excluded.consecutive_fails, next_attempt_at=excluded.next_attempt_at, last_error=excluded.last_error, updated_at=excluded.updated_at", params![bot_id, source_id, fails, next, error, now_iso])?;
         Ok(delay as u64)
     }
 
-    /// Retention: drop observations older than the given timestamp.
-    pub fn prune_observations(&self, older_than_iso: &str) -> Result<usize> {
-        let conn = self.connect()?;
-        let changed = conn.execute(
-            "DELETE FROM observations WHERE observed_at < ?",
-            params![older_than_iso],
-        )?;
-        Ok(changed)
-    }
+    pub fn prune_observations(&self, older_than_iso: &str) -> Result<usize> { Ok(self.connect()?.execute("DELETE FROM observations WHERE observed_at < ?1", params![older_than_iso])?) }
 
-    /// Retention: drop non-starred runs older than `older_than_iso`, always preserving
-    /// the single most recent run per Bot. Daily summary counters remain intact.
     pub fn prune_bot_runs_older_than(&self, older_than_iso: &str) -> Result<usize> {
         let mut conn = self.connect()?;
         let tx = conn.transaction()?;
-        let affected_bots: Vec<String> = {
-            let mut stmt = tx.prepare_cached(
-                "SELECT DISTINCT bot_id FROM bot_runs
-                 WHERE starred = 0 AND finished_at < ?1
-                   AND id NOT IN (SELECT MAX(id) FROM bot_runs GROUP BY bot_id)",
-            )?;
-            let rows = stmt.query_map(params![older_than_iso], |r| r.get::<_, String>(0))?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        if affected_bots.is_empty() {
-            return Ok(0);
-        }
-        let session_paths = collect_pi_paths_from_column(
-            &tx,
-            "SELECT pi_session_path FROM bot_runs
-             WHERE starred = 0 AND finished_at < ?1 AND pi_session_path IS NOT NULL
-               AND id NOT IN (SELECT MAX(id) FROM bot_runs GROUP BY bot_id)",
-            params![older_than_iso],
-        )?;
-        let changed = tx.execute(
-            "DELETE FROM bot_runs
-             WHERE starred = 0 AND finished_at < ?1
-               AND id NOT IN (SELECT MAX(id) FROM bot_runs GROUP BY bot_id)",
-            params![older_than_iso],
-        )?;
-        if changed > 0 {
-            for bot_id in &affected_bots {
-                Self::sync_bot_last_run_from_history(&tx, bot_id)?;
-            }
-        }
+        let affected = query_all(&tx, "SELECT DISTINCT bot_id FROM bot_runs WHERE starred=0 AND finished_at<?1 AND id NOT IN (SELECT MAX(id) FROM bot_runs GROUP BY bot_id)", params![older_than_iso], |r| r.get::<_, String>(0))?;
+        if affected.is_empty() { return Ok(0); }
+        let sessions = collect_pi_paths(&tx, "SELECT pi_session_path FROM bot_runs WHERE starred=0 AND finished_at<?1 AND pi_session_path IS NOT NULL AND id NOT IN (SELECT MAX(id) FROM bot_runs GROUP BY bot_id)", params![older_than_iso])?;
+        let changed = tx.execute("DELETE FROM bot_runs WHERE starred=0 AND finished_at<?1 AND id NOT IN (SELECT MAX(id) FROM bot_runs GROUP BY bot_id)", params![older_than_iso])?;
+        if changed > 0 { for bid in &affected { Self::sync_bot_last_run_from_history(&tx, bid)?; } }
         tx.commit()?;
-        if changed > 0 {
-            remove_pi_session_files(session_paths);
-        }
+        if changed > 0 { remove_pi_session_files(sessions); }
         Ok(changed)
     }
 
-    /// Retention: drop findings not seen since `older_than_iso` (and their delivery ledger rows).
     pub fn prune_findings_older_than(&self, older_than_iso: &str) -> Result<usize> {
-        let mut conn = self.connect()?;
-        let tx = conn.transaction()?;
-        tx.execute(
-            "DELETE FROM finding_deliveries
-             WHERE finding_id IN (SELECT id FROM findings WHERE last_seen_at < ?1)",
-            params![older_than_iso],
-        )?;
-        let changed = tx.execute(
-            "DELETE FROM findings WHERE last_seen_at < ?1",
-            params![older_than_iso],
-        )?;
-        tx.commit()?;
-        Ok(changed)
+        self.with_transaction(|tx| {
+            tx.execute("DELETE FROM finding_deliveries WHERE finding_id IN (SELECT id FROM findings WHERE last_seen_at < ?1)", params![older_than_iso])?;
+            Ok(tx.execute("DELETE FROM findings WHERE last_seen_at < ?1", params![older_than_iso])?)
+        })
     }
 
-    /// Retention: drop delivery ledger records sent before `older_than_iso` while preserving
-    /// active fingerprint dedupe rows whose finding is still current (INV-DB-04).
+    /// INV-DB-04: preserve active finding's current fingerprint delivery row.
     pub fn prune_deliveries_older_than(&self, older_than_iso: &str) -> Result<usize> {
-        let mut conn = self.connect()?;
-        let tx = conn.transaction()?;
-        let a = tx.execute(
-            "DELETE FROM finding_deliveries
-             WHERE sent_at < ?1
-               AND NOT EXISTS (
-                 SELECT 1 FROM findings f
-                 WHERE f.id = finding_deliveries.finding_id
-                   AND f.fingerprint = finding_deliveries.fingerprint
-                   AND f.last_seen_at >= ?1
-               )",
-            params![older_than_iso],
-        )?;
-        let b = tx.execute(
-            "DELETE FROM deliveries WHERE sent_at < ?1",
-            params![older_than_iso],
-        )?;
-        tx.commit()?;
-        Ok(a + b)
+        self.with_transaction(|tx| {
+            let a = tx.execute("DELETE FROM finding_deliveries WHERE sent_at < ?1 AND NOT EXISTS (SELECT 1 FROM findings f WHERE f.id = finding_deliveries.finding_id AND f.fingerprint = finding_deliveries.fingerprint AND f.last_seen_at >= ?1)", params![older_than_iso])?;
+            let b = tx.execute("DELETE FROM deliveries WHERE sent_at < ?1", params![older_than_iso])?;
+            Ok(a + b)
+        })
     }
 
-    /// Enforce a soft database file-size budget by estimating reclaimable bytes in one pass,
-    /// batch-deleting oldest non-starred runs (always preserving latest per Bot), and running
-    /// incremental space reclamation once per pass.
     pub fn prune_runs_to_db_budget(&self, max_db_bytes: u64) -> Result<usize> {
-        if max_db_bytes == 0 {
-            return Ok(0);
-        }
-        {
-            let conn = self.connect()?;
-            conn.execute_batch("PRAGMA incremental_vacuum; PRAGMA wal_checkpoint(TRUNCATE);")?;
-        }
+        if max_db_bytes == 0 { return Ok(0); }
+        self.connect()?.execute_batch("PRAGMA incremental_vacuum; PRAGMA wal_checkpoint(TRUNCATE);")?;
         let mut stats = self.storage_stats()?;
-        if stats.db_bytes <= max_db_bytes {
-            return Ok(0);
-        }
+        if stats.db_bytes <= max_db_bytes { return Ok(0); }
         let mut total_deleted = 0usize;
         for _ in 0..3 {
-            let excess = stats.db_bytes.saturating_sub(max_db_bytes);
-            if excess == 0 {
-                break;
-            }
-            let target_raw_bytes = (excess / 2).max(1);
-            let (deleted, session_paths) = {
+            let target = (stats.db_bytes.saturating_sub(max_db_bytes) / 2).max(1);
+            let (deleted, sessions) = {
                 let mut conn = self.connect()?;
                 let tx = conn.transaction()?;
-                let candidates: Vec<(i64, String, Option<String>, u64)> = {
-                    let mut stmt = tx.prepare_cached(
-                        "SELECT id, bot_id, pi_session_path,
-                                length(digest_json) + length(slim_json) + length(digest_search)
-                         FROM bot_runs
-                         WHERE starred = 0
-                           AND id NOT IN (SELECT MAX(id) FROM bot_runs GROUP BY bot_id)
-                         ORDER BY id ASC",
-                    )?;
-                    let list = stmt
-                        .query_map([], |r| {
-                            Ok((
-                                r.get::<_, i64>(0)?,
-                                r.get::<_, String>(1)?,
-                                r.get::<_, Option<String>>(2)?,
-                                r.get::<_, i64>(3)?.max(0) as u64,
-                            ))
-                        })?
-                        .collect::<rusqlite::Result<Vec<_>>>()?;
-                    list
-                };
-                if candidates.is_empty() {
-                    break;
-                }
-                let mut chosen_ids: Vec<i64> = Vec::new();
-                let mut affected_bots: HashSet<String> = HashSet::new();
-                let mut sessions: Vec<PathBuf> = Vec::new();
-                let mut acc_bytes: u64 = 0;
-                for (id, bot_id, pi_col, bytes) in candidates {
-                    chosen_ids.push(id);
-                    affected_bots.insert(bot_id);
-                    if let Some(raw) = pi_col {
-                        for line in raw.lines().filter(|s| !s.is_empty()) {
-                            sessions.push(PathBuf::from(line));
-                        }
-                    }
-                    acc_bytes = acc_bytes.saturating_add(bytes.max(512));
-                    if acc_bytes >= target_raw_bytes && chosen_ids.len() >= 64 {
-                        break;
-                    }
+                let cands = query_all(&tx, "SELECT id, bot_id, pi_session_path, length(digest_json)+length(slim_json)+length(digest_search) FROM bot_runs WHERE starred=0 AND id NOT IN (SELECT MAX(id) FROM bot_runs GROUP BY bot_id) ORDER BY id ASC", [], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, i64>(3)?.max(0) as u64))
+                })?;
+                if cands.is_empty() { break; }
+                let (mut ids, mut bots, mut sessions, mut acc) = (Vec::new(), HashSet::new(), Vec::new(), 0u64);
+                for (id, bid, pi_col, bytes) in cands {
+                    ids.push(id); bots.insert(bid);
+                    if let Some(raw) = pi_col { sessions.extend(raw.lines().filter(|s| !s.is_empty()).map(PathBuf::from)); }
+                    acc = acc.saturating_add(bytes.max(512));
+                    if acc >= target && ids.len() >= 64 { break; }
                 }
                 let mut changed = 0usize;
-                {
-                    let mut del = tx.prepare_cached("DELETE FROM bot_runs WHERE id = ?1")?;
-                    for id in &chosen_ids {
-                        changed += del.execute(params![id])?;
-                    }
-                }
-                if changed > 0 {
-                    for bot_id in &affected_bots {
-                        Self::sync_bot_last_run_from_history(&tx, bot_id)?;
-                    }
-                }
+                { let mut del = tx.prepare_cached("DELETE FROM bot_runs WHERE id = ?1")?; for id in &ids { changed += del.execute(params![id])?; } }
+                if changed > 0 { for bid in &bots { Self::sync_bot_last_run_from_history(&tx, bid)?; } }
                 tx.commit()?;
                 (changed, sessions)
             };
-            if deleted == 0 {
-                break;
-            }
-            remove_pi_session_files(session_paths);
+            if deleted == 0 { break; }
+            remove_pi_session_files(sessions);
             total_deleted += deleted;
-            {
-                let conn = self.connect()?;
-                conn.execute_batch("PRAGMA incremental_vacuum; PRAGMA wal_checkpoint(TRUNCATE);")?;
-            }
+            self.connect()?.execute_batch("PRAGMA incremental_vacuum; PRAGMA wal_checkpoint(TRUNCATE);")?;
             stats = self.storage_stats()?;
-            if stats.db_bytes <= max_db_bytes {
-                break;
-            }
+            if stats.db_bytes <= max_db_bytes { break; }
         }
         Ok(total_deleted)
     }
 }
 
-fn normalize_bot_type(raw: &str) -> String {
-    raw.trim().to_string()
+pub fn is_runnable_bot_type(raw: &str) -> bool { matches!(raw.trim(), "cli_task" | "agent_task") }
+
+fn json_err(e: serde_json::Error) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
 }
 
-/// Whether `bot_type` is one this build knows how to execute.
-/// `custom` is a valid stored type but is not runnable until a capability is chosen.
-pub fn is_runnable_bot_type(raw: &str) -> bool {
-    matches!(normalize_bot_type(raw).as_str(), "cli_task" | "agent_task")
-}
-
-fn row_to_bot_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<BotRecord> {
-    let cfg_str = decode(
-        &format!("bots.config_json:{}", r.get::<_, String>("id")?),
-        r.get("config_json")?,
-    )?;
-    let raw_type: String = r.get("bot_type")?;
-    let bot_type = normalize_bot_type(&raw_type);
-    let config = serde_json::from_str::<BotConfig>(&cfg_str).map_err(|e| {
-        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
-    })?;
-    let spec: Option<BotSpec> = r
-        .get::<_, Option<String>>("spec_json")?
-        .map(|raw| {
-            decode(
-                &format!("bots.spec_json:{}", r.get::<_, String>("id")?),
-                raw,
-            )
-        })
-        .transpose()?
-        .map(|s| {
-            serde_json::from_str(&s).map_err(|e| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    0,
-                    rusqlite::types::Type::Text,
-                    Box::new(e),
-                )
-            })
-        })
-        .transpose()?;
+fn row_to_bot_record(r: &Row<'_>) -> rusqlite::Result<BotRecord> {
+    let id: String = r.get("id")?;
+    let config = serde_json::from_str(&decode(&format!("bots.config_json:{id}"), r.get("config_json")?)?).map_err(json_err)?;
+    let spec = r.get::<_, Option<String>>("spec_json")?
+        .map(|raw| decode(&format!("bots.spec_json:{id}"), raw)).transpose()?
+        .map(|s| serde_json::from_str(&s).map_err(json_err)).transpose()?;
     Ok(BotRecord {
-        id: r.get("id")?,
-        name: r.get("name")?,
-        description: r.get("description")?,
-        bot_type,
-        enabled: r.get::<_, i32>("enabled")? != 0,
-        config,
-        spec,
-        created_at: r.get("created_at")?,
-        updated_at: r.get("updated_at")?,
-        last_run_at: r.get("last_run_at")?,
-        last_status: r.get("last_status")?,
-        last_focus_count: r.get("last_focus_count")?,
-        last_secondary_count: r.get("last_secondary_count")?,
-        last_error: r.get("last_error")?,
+        bot_type: r.get::<_, String>("bot_type")?.trim().to_string(), id, name: r.get("name")?,
+        description: r.get("description")?, enabled: r.get::<_, i32>("enabled")? != 0, config, spec,
+        created_at: r.get("created_at")?, updated_at: r.get("updated_at")?, last_run_at: r.get("last_run_at")?,
+        last_status: r.get("last_status")?, last_focus_count: r.get("last_focus_count")?,
+        last_secondary_count: r.get("last_secondary_count")?, last_error: r.get("last_error")?,
+    })
+}
+
+fn row_to_observation(r: &Row<'_>) -> rusqlite::Result<Observation> {
+    Ok(Observation {
+        id: r.get("id")?, bot_id: r.get("bot_id")?, source_id: r.get("source_id")?, adapter: r.get("adapter")?,
+        subject: r.get("subject")?, kind: r.get("kind")?, observed_at: r.get("observed_at")?, fingerprint: r.get("fingerprint")?,
+        payload: serde_json::from_str(&r.get::<_, String>("payload_json")?).unwrap_or(Value::Null),
+    })
+}
+
+fn row_to_finding(r: &Row<'_>) -> rusqlite::Result<Finding> {
+    Ok(Finding {
+        id: r.get("id")?, bot_id: r.get("bot_id")?, kind: r.get("kind")?, subject: r.get("subject")?,
+        severity: Severity::parse(&r.get::<_, String>("severity")?), title: r.get("title")?, summary: r.get("summary")?,
+        url: r.get("url")?, attributes: serde_json::from_str(&r.get::<_, String>("attributes_json")?).unwrap_or(Value::Null),
+        confidence: r.get::<_, f64>("confidence")? as f32, provenance: Provenance::parse(&r.get::<_, String>("provenance")?),
+        state: r.get("state")?, fingerprint: r.get("fingerprint")?, first_seen_at: r.get("first_seen_at")?, last_seen_at: r.get("last_seen_at")?,
     })
 }
 
 fn parse_run_output(raw_json: &str, focus_count: usize) -> BotRunOutput {
-    serde_json::from_str::<BotRunOutput>(raw_json).unwrap_or_else(|_| BotRunOutput {
-        kind: "unknown".to_string(),
-        title: "运行结果".to_string(),
-        summary: String::new(),
-        item_count: focus_count,
-        markdown: String::new(),
-        payload: Value::Null,
+    serde_json::from_str(raw_json).unwrap_or_else(|_| BotRunOutput {
+        kind: "unknown".into(), title: "运行结果".into(), summary: String::new(),
+        item_count: focus_count, markdown: String::new(), payload: Value::Null,
     })
 }
 
-fn row_to_bot_run_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<BotRunRecord> {
-    let raw_json: String = r.get("digest_json")?;
-    let deliv_str: String = r.get("deliveries_json")?;
+fn row_to_bot_run_record(r: &Row<'_>) -> rusqlite::Result<BotRunRecord> { row_to_bot_run_record_with_col(r, "digest_json") }
+
+fn row_to_bot_run_record_with_col(r: &Row<'_>, col: &str) -> rusqlite::Result<BotRunRecord> {
     let focus_count = r.get::<_, i64>("focus_count")? as usize;
-    let secondary_count = r.get::<_, i64>("secondary_count")? as usize;
-    let all_sources_failed = r.get::<_, i32>("all_sources_failed")? != 0;
-
-    let output = parse_run_output(&raw_json, focus_count);
-
     Ok(BotRunRecord {
-        id: r.get("id")?,
-        bot_id: r.get("bot_id")?,
-        schedule_id: r.get("schedule_id")?,
-        trigger_type: r.get("trigger_type")?,
-        started_at: r.get("started_at")?,
-        finished_at: r.get("finished_at")?,
-        status: r.get("status")?,
-        digest_date: r.get("digest_date")?,
-        window_start: r.get("window_start")?,
-        window_end: r.get("window_end")?,
-        focus_count,
-        secondary_count,
-        all_sources_failed,
-        output,
-        deliveries: serde_json::from_str(&deliv_str).unwrap_or_default(),
-        error: r.get("error")?,
-        parent_run_id: r.get("parent_run_id").ok().flatten(),
-        parent_bot_id: r.get("parent_bot_id").ok().flatten(),
-        root_run_id: r.get("root_run_id").ok().flatten(),
-        chain_depth: r
-            .get::<_, Option<i64>>("chain_depth")
-            .ok()
-            .flatten()
-            .unwrap_or(0)
-            .max(0) as u8,
+        id: r.get("id")?, bot_id: r.get("bot_id")?, schedule_id: r.get("schedule_id")?, trigger_type: r.get("trigger_type")?,
+        started_at: r.get("started_at")?, finished_at: r.get("finished_at")?, status: r.get("status")?,
+        digest_date: r.get("digest_date")?, window_start: r.get("window_start")?, window_end: r.get("window_end")?,
+        focus_count, secondary_count: r.get::<_, i64>("secondary_count")? as usize,
+        all_sources_failed: r.get::<_, i32>("all_sources_failed")? != 0,
+        output: parse_run_output(&r.get::<_, String>(col)?, focus_count),
+        deliveries: serde_json::from_str(&r.get::<_, String>("deliveries_json")?).unwrap_or_default(),
+        error: r.get("error")?, parent_run_id: r.get("parent_run_id").ok().flatten(),
+        parent_bot_id: r.get("parent_bot_id").ok().flatten(), root_run_id: r.get("root_run_id").ok().flatten(),
+        chain_depth: r.get::<_, Option<i64>>("chain_depth").ok().flatten().unwrap_or(0).max(0) as u8,
     })
 }
 
-fn row_to_slim_bot_run_record(
-    r: &rusqlite::Row<'_>,
-) -> rusqlite::Result<(BotRunRecord, bool)> {
-    let raw_json: String = r.get("slim_json")?;
-    let needs_fallback = raw_json.is_empty();
-    let deliv_str: String = r.get("deliveries_json")?;
-    let focus_count = r.get::<_, i64>("focus_count")? as usize;
-    let secondary_count = r.get::<_, i64>("secondary_count")? as usize;
-    let all_sources_failed = r.get::<_, i32>("all_sources_failed")? != 0;
-    let output = parse_run_output(&raw_json, focus_count);
-    let record = BotRunRecord {
-        id: r.get("id")?,
-        bot_id: r.get("bot_id")?,
-        schedule_id: r.get("schedule_id")?,
-        trigger_type: r.get("trigger_type")?,
-        started_at: r.get("started_at")?,
-        finished_at: r.get("finished_at")?,
-        status: r.get("status")?,
-        digest_date: r.get("digest_date")?,
-        window_start: r.get("window_start")?,
-        window_end: r.get("window_end")?,
-        focus_count,
-        secondary_count,
-        all_sources_failed,
-        output,
-        deliveries: serde_json::from_str(&deliv_str).unwrap_or_default(),
-        error: r.get("error")?,
-        parent_run_id: r.get("parent_run_id").ok().flatten(),
-        parent_bot_id: r.get("parent_bot_id").ok().flatten(),
-        root_run_id: r.get("root_run_id").ok().flatten(),
-        chain_depth: r
-            .get::<_, Option<i64>>("chain_depth")
-            .ok()
-            .flatten()
-            .unwrap_or(0)
-            .max(0) as u8,
-    };
-    Ok((record, needs_fallback))
+fn row_to_run_index_record(r: &Row<'_>) -> rusqlite::Result<RunIndexRecord> {
+    Ok(RunIndexRecord {
+        id: r.get(0)?, bot_id: r.get(1)?, status: r.get(2)?, trigger_type: r.get(3)?, finished_at: r.get(4)?,
+        read: r.get(5)?, starred: r.get(6)?, summary: r.get(7)?, focus_count: r.get(8)?,
+    })
 }
 
-fn row_to_run_index_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<RunIndexRecord> {
-    Ok(RunIndexRecord {
-        id: r.get(0)?,
-        bot_id: r.get(1)?,
-        status: r.get(2)?,
-        trigger_type: r.get(3)?,
-        finished_at: r.get(4)?,
-        read: r.get(5)?,
-        starred: r.get(6)?,
-        summary: r.get(7)?,
-        focus_count: r.get(8)?,
+fn row_to_schedule_record(r: &Row<'_>) -> rusqlite::Result<ScheduleRecord> {
+    Ok(ScheduleRecord {
+        recurrence: r.get("recurrence")?, id: r.get("id")?, name: r.get("name")?,
+        enabled: r.get::<_, i32>("enabled")? != 0,
+        hour: r.get::<_, i64>("hour")?.clamp(0, 23) as u32,
+        minute: r.get::<_, i64>("minute")?.clamp(0, 59) as u32,
+        weekdays: serde_json::from_str(&r.get::<_, String>("weekdays_json")?).unwrap_or_else(|_| vec![1, 2, 3, 4, 5, 6, 7]),
+        bot_ids: serde_json::from_str(&r.get::<_, String>("bot_ids_json")?).unwrap_or_default(),
+        last_run_date: r.get("last_run_date")?, last_run_at: r.get("last_run_at")?, last_status: r.get("last_status")?,
+        next_run_at: String::new(), created_at: r.get("created_at")?, updated_at: r.get("updated_at")?,
     })
 }
 
 fn slim_output(output: &BotRunOutput) -> BotRunOutput {
     let mut out = output.clone();
     out.markdown.clear();
-    if !out.payload.is_object() {
-        out.payload = serde_json::json!({});
-    }
+    if !out.payload.is_object() { out.payload = serde_json::json!({}); }
     if let Some(root) = out.payload.as_object_mut() {
-        if let Some(obs_list) = root.get_mut("observations").and_then(Value::as_array_mut) {
-            for obs in obs_list {
-                if let Some(payload) = obs.get_mut("payload").and_then(Value::as_object_mut) {
-                    for bulky in ["stdout", "stderr", "text", "raw"] {
-                        payload.remove(bulky);
-                    }
+        if let Some(obs) = root.get_mut("observations").and_then(Value::as_array_mut) {
+            for o in obs {
+                if let Some(p) = o.get_mut("payload").and_then(Value::as_object_mut) {
+                    for k in ["stdout", "stderr", "text", "raw"] { p.remove(k); }
                 }
             }
         }
-        root.insert("_slim".to_string(), Value::Bool(true));
+        root.insert("_slim".into(), Value::Bool(true));
     }
     out
 }
 
-fn slim_digest_json(raw_json: &str) -> String {
-    let output = parse_run_output(raw_json, 0);
-    serde_json::to_string(&slim_output(&output)).unwrap_or_default()
-}
+fn slim_digest_json(raw_json: &str) -> String { serde_json::to_string(&slim_output(&parse_run_output(raw_json, 0))).unwrap_or_default() }
 
 fn collect_json_text(value: &Value, out: &mut String) {
-    if out.len() >= MAX_DIGEST_SEARCH_BYTES {
-        return;
-    }
+    if out.len() >= MAX_DIGEST_SEARCH_BYTES { return; }
     match value {
         Value::String(s) => {
-            let remaining = MAX_DIGEST_SEARCH_BYTES.saturating_sub(out.len());
-            if remaining == 0 {
-                return;
-            }
-            if s.len() <= remaining {
-                out.push_str(s);
-                if out.len() < MAX_DIGEST_SEARCH_BYTES {
-                    out.push('\n');
-                }
-            } else {
-                let mut end = remaining;
-                while end > 0 && !s.is_char_boundary(end) {
-                    end -= 1;
-                }
-                out.push_str(&s[..end]);
-            }
+            let rem = MAX_DIGEST_SEARCH_BYTES.saturating_sub(out.len());
+            if s.len() <= rem { out.push_str(s); if out.len() < MAX_DIGEST_SEARCH_BYTES { out.push('\n'); } }
+            else { let mut end = rem; while end > 0 && !s.is_char_boundary(end) { end -= 1; } out.push_str(&s[..end]); }
         }
-        Value::Array(items) => {
-            for item in items {
-                if out.len() >= MAX_DIGEST_SEARCH_BYTES {
-                    break;
-                }
-                collect_json_text(item, out);
-            }
-        }
-        Value::Object(map) => {
-            for (k, v) in map {
-                if out.len() >= MAX_DIGEST_SEARCH_BYTES {
-                    break;
-                }
-                if matches!(
-                    k.as_str(),
-                    "fingerprint" | "session" | "tool_events" | "next_memory" | "_slim"
-                ) {
-                    continue;
-                }
-                collect_json_text(v, out);
-            }
-        }
+        Value::Array(items) => for i in items { if out.len() >= MAX_DIGEST_SEARCH_BYTES { break; } collect_json_text(i, out); },
+        Value::Object(map) => for (k, v) in map {
+            if out.len() >= MAX_DIGEST_SEARCH_BYTES { break; }
+            if !matches!(k.as_str(), "fingerprint" | "session" | "tool_events" | "next_memory" | "_slim") { collect_json_text(v, out); }
+        },
         _ => {}
     }
 }
 
-/// Remove expired date-named subdirectories under `<data_dir>/runs/<bot_id>/<YYYY-MM-DD>`
-/// and expired date-named `.md` files under `<reports_dir>/<bot_id>/<YYYY-MM-DD>.md`.
-/// Non-date entries such as `memory.md` are never touched.
-fn collect_pi_paths_from_column<P: rusqlite::Params>(
-    conn: &Connection,
-    sql: &str,
-    params: P,
-) -> Result<Vec<PathBuf>> {
-    let mut stmt = conn.prepare_cached(sql)?;
-    let rows = stmt
-        .query_map(params, |r| r.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut out = Vec::new();
-    for raw in rows {
-        for line in raw.lines().filter(|s| !s.is_empty()) {
-            out.push(PathBuf::from(line));
-        }
-    }
-    Ok(out)
+fn digest_search_text(raw_json: &str) -> String {
+    serde_json::from_str::<Value>(raw_json).ok().map(|v| { let mut out = String::new(); collect_json_text(&v, &mut out); out }).unwrap_or_default()
 }
 
-pub fn prune_companion_dirs(paths: &crate::config::RuntimePaths, older_than_date: &str) -> usize {
-    prune_companion_dirs_preserving(None, paths, older_than_date)
+fn digest_search_for_output(output: &BotRunOutput) -> String {
+    let mut out = String::new();
+    for s in [&output.title, &output.summary] { if !s.is_empty() { collect_json_text(&Value::String(s.clone()), &mut out); } }
+    collect_json_text(&output.payload, &mut out);
+    if !output.markdown.is_empty() { collect_json_text(&Value::String(output.markdown.clone()), &mut out); }
+    out
 }
 
-/// INV-DB-01: Remove expired date-named companion artifacts while preserving any
-/// `(bot_id, digest_date)` still referenced by a surviving DB run (e.g. starred or latest).
-pub fn prune_companion_dirs_preserving(
-    db: Option<&Database>,
-    paths: &crate::config::RuntimePaths,
-    older_than_date: &str,
-) -> usize {
-    let preserved: HashSet<(String, String)> = db
-        .and_then(|d| {
-            let conn = d.connect().ok()?;
-            let mut stmt = conn
-                .prepare_cached("SELECT DISTINCT bot_id, digest_date FROM bot_runs WHERE digest_date < ?1")
-                .ok()?;
-            let rows = stmt
-                .query_map(params![older_than_date], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                })
-                .ok()?;
-            Some(rows.filter_map(|r| r.ok()).collect())
-        })
-        .unwrap_or_default();
+fn collect_pi_paths(conn: &Connection, sql: &str, p: impl rusqlite::Params) -> Result<Vec<PathBuf>> {
+    Ok(query_all(conn, sql, p, |r| r.get::<_, String>(0))?
+        .into_iter().flat_map(|raw| raw.lines().filter(|s| !s.is_empty()).map(PathBuf::from).collect::<Vec<_>>()).collect())
+}
 
+fn remove_pi_session_files(paths: Vec<PathBuf>) { for p in paths { crate::agent_cli::remove_pi_session_file(&p); } }
+
+pub fn prune_companion_dirs(paths: &RuntimePaths, older_than_date: &str) -> usize { prune_companion_dirs_preserving(None, paths, older_than_date) }
+
+/// INV-DB-01: preserve date-named companion artifacts referenced by surviving DB runs.
+pub fn prune_companion_dirs_preserving(db: Option<&Database>, paths: &RuntimePaths, older_than_date: &str) -> usize {
+    let preserved: HashSet<(String, String)> = db.and_then(|d| {
+        query_all(&*d.connect().ok()?, "SELECT DISTINCT bot_id, digest_date FROM bot_runs WHERE digest_date < ?1", params![older_than_date], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).ok()
+    }).map(|v| v.into_iter().collect()).unwrap_or_default();
     let mut removed = 0usize;
-    let runs_root = paths.data_dir.join("runs");
-    if let Ok(bot_dirs) = std::fs::read_dir(&runs_root) {
-        for bot_entry in bot_dirs.flatten() {
-            let bot_path = bot_entry.path();
-            let Some(bot_id) = bot_path.file_name().and_then(|n| n.to_str()) else { continue };
-            if !bot_path.is_dir() {
-                continue;
-            }
-            if let Ok(day_entries) = std::fs::read_dir(&bot_path) {
-                for entry in day_entries.flatten() {
-                    let path = entry.path();
-                    if !path.is_dir() {
-                        continue;
-                    }
-                    let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
-                    if crate::config::validate_date_str(name).is_ok()
-                        && name < older_than_date
-                        && !preserved.contains(&(bot_id.to_string(), name.to_string()))
-                        && std::fs::remove_dir_all(&path).is_ok()
-                    {
-                        removed += 1;
-                    }
+    let mut sweep = |root: &Path, is_dir: bool| {
+        for bot in std::fs::read_dir(root).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir()) {
+            let Some(bid) = bot.file_name().and_then(|n| n.to_str()) else { continue };
+            for entry in std::fs::read_dir(&bot).into_iter().flatten().flatten().map(|e| e.path()) {
+                let valid = if is_dir { entry.is_dir() } else { entry.is_file() && entry.extension().and_then(|e| e.to_str()) == Some("md") };
+                if !valid { continue; }
+                let key = if is_dir { entry.file_name() } else { entry.file_stem() }.and_then(|s| s.to_str());
+                if key.is_some_and(|d| validate_date_str(d).is_ok() && d < older_than_date && !preserved.contains(&(bid.into(), d.into()))) {
+                    let ok = if is_dir { std::fs::remove_dir_all(&entry) } else { std::fs::remove_file(&entry) };
+                    if ok.is_ok() { removed += 1; }
                 }
             }
         }
-    }
-    if let Ok(bot_dirs) = std::fs::read_dir(&paths.reports_dir) {
-        for bot_entry in bot_dirs.flatten() {
-            let bot_path = bot_entry.path();
-            let Some(bot_id) = bot_path.file_name().and_then(|n| n.to_str()) else { continue };
-            if !bot_path.is_dir() {
-                continue;
-            }
-            if let Ok(files) = std::fs::read_dir(&bot_path) {
-                for entry in files.flatten() {
-                    let path = entry.path();
-                    if !path.is_file() || path.extension().and_then(|e| e.to_str()) != Some("md") {
-                        continue;
-                    }
-                    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else { continue };
-                    if crate::config::validate_date_str(stem).is_ok()
-                        && stem < older_than_date
-                        && !preserved.contains(&(bot_id.to_string(), stem.to_string()))
-                        && std::fs::remove_file(&path).is_ok()
-                    {
-                        removed += 1;
-                    }
-                }
-            }
-        }
-    }
+    };
+    sweep(&paths.data_dir.join("runs"), true);
+    sweep(&paths.reports_dir, false);
     removed
 }
 
-/// Execute full retention pruning (per-Bot count cap, age TTL for runs/observations/findings/deliveries
-/// and companion files, and soft DB size budget) followed by incremental or full space reclamation.
-pub fn run_storage_maintenance(
-    db: &Database,
-    paths: &crate::config::RuntimePaths,
-    settings: &AppSettings,
-    full_vacuum: bool,
-) -> Result<MaintenanceReport> {
-    let before = db.storage_stats()?;
-    let now = crate::config::local_now();
+pub fn run_storage_maintenance(db: &Database, paths: &RuntimePaths, settings: &AppSettings, full_vacuum: bool) -> Result<MaintenanceReport> {
+    let (before, now) = (db.storage_stats()?, local_now());
     let mut pruned_runs = 0usize;
-    if settings.max_runs_per_bot > 0 {
-        for bot in db.list_bots()? {
-            pruned_runs += db.prune_bot_runs(&bot.id, settings.max_runs_per_bot)?;
-        }
-    }
-    let obs_days = if settings.retention_days > 0 {
-        settings.retention_days
-    } else {
-        FALLBACK_OBSERVATION_RETENTION_DAYS
-    };
-    let obs_cutoff = crate::config::format_local_sec(now - chrono::Duration::days(i64::from(obs_days)));
-    let pruned_observations = db.prune_observations(&obs_cutoff)?;
-
-    let mut pruned_findings = 0usize;
-    let mut pruned_deliveries = 0usize;
-    let mut pruned_files = 0usize;
+    if settings.max_runs_per_bot > 0 { for bot in db.list_bots()? { pruned_runs += db.prune_bot_runs(&bot.id, settings.max_runs_per_bot)?; } }
+    let obs_days = if settings.retention_days > 0 { settings.retention_days } else { FALLBACK_OBSERVATION_RETENTION_DAYS };
+    let pruned_observations = db.prune_observations(&format_local_sec(now - chrono::Duration::days(i64::from(obs_days))))?;
+    let (mut pruned_findings, mut pruned_deliveries, mut pruned_files) = (0, 0, 0);
     if settings.retention_days > 0 {
         let cutoff_dt = now - chrono::Duration::days(i64::from(settings.retention_days));
-        let cutoff_iso = crate::config::format_local_sec(cutoff_dt);
-        let cutoff_date = crate::config::local_today_str(cutoff_dt);
+        let (cutoff_iso, cutoff_date) = (format_local_sec(cutoff_dt), local_today_str(cutoff_dt));
         pruned_runs += db.prune_bot_runs_older_than(&cutoff_iso)?;
         pruned_findings = db.prune_findings_older_than(&cutoff_iso)?;
         pruned_deliveries = db.prune_deliveries_older_than(&cutoff_iso)?;
         pruned_files = prune_companion_dirs_preserving(Some(db), paths, &cutoff_date);
     }
-
-    if settings.max_db_size_mb > 0 {
-        pruned_runs +=
-            db.prune_runs_to_db_budget(u64::from(settings.max_db_size_mb) * 1024 * 1024)?;
-    }
-
-    let after = if full_vacuum {
-        db.compact_storage()?
-    } else {
-        db.maintenance_checkpoint()?;
-        db.storage_stats()?
-    };
-
-    Ok(MaintenanceReport {
-        pruned_runs,
-        pruned_observations,
-        pruned_findings,
-        pruned_deliveries,
-        pruned_files,
-        before,
-        after,
-    })
-}
-
-fn digest_search_text(raw_json: &str) -> String {
-    let Ok(value) = serde_json::from_str::<Value>(raw_json) else {
-        return String::new();
-    };
-    let mut out = String::new();
-    collect_json_text(&value, &mut out);
-    out
-}
-
-fn digest_search_for_output(output: &BotRunOutput) -> String {
-    let mut out = String::new();
-    for s in [&output.title, &output.summary] {
-        if !s.is_empty() {
-            collect_json_text(&Value::String(s.clone()), &mut out);
-        }
-    }
-    collect_json_text(&output.payload, &mut out);
-    if !output.markdown.is_empty() {
-        collect_json_text(&Value::String(output.markdown.clone()), &mut out);
-    }
-    out
-}
-
-fn row_to_schedule_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduleRecord> {
-    let wd_str: String = r.get("weekdays_json")?;
-    let bids_str: String = r.get("bot_ids_json")?;
-    Ok(ScheduleRecord {
-        recurrence: r.get("recurrence")?,
-        id: r.get("id")?,
-        name: r.get("name")?,
-        enabled: r.get::<_, i32>("enabled")? != 0,
-        hour: (r.get::<_, i64>("hour")?).clamp(0, 23) as u32,
-        minute: (r.get::<_, i64>("minute")?).clamp(0, 59) as u32,
-        weekdays: serde_json::from_str(&wd_str).unwrap_or_else(|_| vec![1, 2, 3, 4, 5, 6, 7]),
-        bot_ids: serde_json::from_str(&bids_str).unwrap_or_default(),
-        last_run_date: r.get("last_run_date")?,
-        last_run_at: r.get("last_run_at")?,
-        last_status: r.get("last_status")?,
-        next_run_at: String::new(),
-        created_at: r.get("created_at")?,
-        updated_at: r.get("updated_at")?,
-    })
-}
-
-fn slim_bot_run(rec: &mut BotRunRecord) {
-    rec.output.markdown.clear();
-    if !rec.output.payload.is_object() {
-        rec.output.payload = serde_json::json!({});
-    }
-    if let Some(root) = rec.output.payload.as_object_mut() {
-        if let Some(obs_list) = root.get_mut("observations").and_then(Value::as_array_mut) {
-            for obs in obs_list {
-                if let Some(payload) = obs.get_mut("payload").and_then(Value::as_object_mut) {
-                    for bulky in ["stdout", "stderr", "text", "raw"] {
-                        payload.remove(bulky);
-                    }
-                }
-            }
-        }
-        root.insert("_slim".to_string(), Value::Bool(true));
-    }
-}
-
-fn remove_pi_session_files(paths: Vec<PathBuf>) {
-    for path in paths {
-        crate::agent_cli::remove_pi_session_file(&path);
-    }
+    if settings.max_db_size_mb > 0 { pruned_runs += db.prune_runs_to_db_budget(u64::from(settings.max_db_size_mb) * 1024 * 1024)?; }
+    let after = if full_vacuum { db.compact_storage()? } else { db.maintenance_checkpoint()?; db.storage_stats()? };
+    Ok(MaintenanceReport { pruned_runs, pruned_observations, pruned_findings, pruned_deliveries, pruned_files, before, after })
 }
 
 #[cfg(test)]

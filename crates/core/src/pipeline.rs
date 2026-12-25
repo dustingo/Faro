@@ -1,4 +1,4 @@
-use crate::config::{local_now, RuntimePaths};
+use crate::config::{format_local_sec, local_now, RuntimePaths};
 use crate::db::Database;
 use crate::models::BotRunRecord;
 use anyhow::Result;
@@ -25,13 +25,8 @@ impl std::fmt::Debug for ProgressCallback {
 }
 
 impl ProgressCallback {
-    pub fn new(f: impl Fn(RunProgressEvent) + Send + Sync + 'static) -> Self {
-        Self(Arc::new(f))
-    }
-
-    pub fn emit(&self, ev: RunProgressEvent) {
-        (self.0)(ev);
-    }
+    pub fn new(f: impl Fn(RunProgressEvent) + Send + Sync + 'static) -> Self { Self(Arc::new(f)) }
+    pub fn emit(&self, ev: RunProgressEvent) { (self.0)(ev); }
 }
 
 pub fn emit_progress(
@@ -43,8 +38,8 @@ pub fn emit_progress(
 ) {
     if let Some(cb) = cb {
         cb.emit(RunProgressEvent {
-            bot_id: bot_id.to_string(),
-            phase: phase.to_string(),
+            bot_id: bot_id.into(),
+            phase: phase.into(),
             message: crate::privacy::text(&message.into()),
             detail: detail.map(|v| crate::privacy::text(&v)),
             ts: local_now().format("%H:%M:%S").to_string(),
@@ -62,61 +57,31 @@ pub struct BotRunOptions {
     pub deliver: bool,
     pub schedule_id: Option<String>,
     pub trigger_type: String,
-    #[serde(skip)]
-    pub progress: Option<ProgressCallback>,
-    #[serde(skip)]
-    pub cancel: Option<crate::scheduler::CancelToken>,
-    #[serde(skip)]
-    pub chain_context: Option<crate::memory::ChainTriggerContext>,
+    #[serde(skip)] pub progress: Option<ProgressCallback>,
+    #[serde(skip)] pub cancel: Option<crate::scheduler::CancelToken>,
+    #[serde(skip)] pub chain_context: Option<crate::memory::ChainTriggerContext>,
 }
 
 impl Default for BotRunOptions {
     fn default() -> Self {
         Self {
-            date: None,
-            lookback_hours: None,
-            all_high: None,
-            include_backfill: None,
-            dry_run: false,
-            deliver: true,
-            schedule_id: None,
-            trigger_type: "manual".to_string(),
-            progress: None,
-            cancel: None,
-            chain_context: None,
+            date: None, lookback_hours: None, all_high: None, include_backfill: None,
+            dry_run: false, deliver: true, schedule_id: None, trigger_type: "manual".into(),
+            progress: None, cancel: None, chain_context: None,
         }
     }
 }
 
-pub fn ensure_initialized(_db: &Database, _paths: &RuntimePaths) -> Result<()> {
-    Ok(())
-}
+pub fn ensure_initialized(_db: &Database, _paths: &RuntimePaths) -> Result<()> { Ok(()) }
 
-/// Decide whether a Bot is overdue for a run, used by the scheduler on startup
-/// so a machine that was asleep does not silently skip its cadence forever.
-pub fn is_overdue(
-    last_run_at: Option<&str>,
-    every_seconds: u64,
-    now: DateTime<FixedOffset>,
-) -> bool {
-    if every_seconds == 0 {
-        return false;
-    }
-    let Some(last) = last_run_at else { return true };
-    let Ok(dt) = DateTime::parse_from_rfc3339(last) else {
-        return true;
-    };
+pub fn is_overdue(last_run_at: Option<&str>, every_seconds: u64, now: DateTime<FixedOffset>) -> bool {
+    if every_seconds == 0 { return false; }
+    let Some(dt) = last_run_at.and_then(|s| DateTime::parse_from_rfc3339(s).ok()) else { return true };
     (now - dt).num_seconds() >= every_seconds as i64
 }
 
-pub async fn run_bot(
-    db: &Database,
-    paths: &RuntimePaths,
-    bot_id: &str,
-    opts: &BotRunOptions,
-) -> Result<BotRunRecord> {
-    let _lock = db
-        .try_run_lock("bot", bot_id)?
+pub async fn run_bot(db: &Database, paths: &RuntimePaths, bot_id: &str, opts: &BotRunOptions) -> Result<BotRunRecord> {
+    let _lock = db.try_run_lock("bot", bot_id)?
         .ok_or_else(|| anyhow::anyhow!("Bot '{bot_id}' 正在执行中，请稍候"))?;
     run_locked_bot(db, paths, bot_id, opts).await
 }
@@ -130,13 +95,9 @@ pub(crate) async fn run_locked_bot(
     let rec = crate::bots::dispatch_bot_run(db, paths, bot_id, opts).await?;
     if !opts.dry_run {
         if let Ok(settings) = db.get_settings() {
-            if settings.max_runs_per_bot > 0 {
-                let _ = db.prune_bot_runs(bot_id, settings.max_runs_per_bot);
-            }
+            if settings.max_runs_per_bot > 0 { let _ = db.prune_bot_runs(bot_id, settings.max_runs_per_bot); }
             if settings.retention_days > 0 {
-                let cutoff = crate::config::format_local_sec(
-                    local_now() - chrono::Duration::days(i64::from(settings.retention_days)),
-                );
+                let cutoff = format_local_sec(local_now() - chrono::Duration::days(i64::from(settings.retention_days)));
                 let _ = db.prune_bot_runs_older_than(&cutoff);
             }
         }

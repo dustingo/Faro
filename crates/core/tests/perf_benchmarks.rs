@@ -179,7 +179,7 @@ fn heavy_core_workload_benchmarks() {
     let ant_tok = ["sk", "ant", "api03", "SuperSecretToken1234567890"].join("-");
     let gh_tok = ["ghp", "1234567890abcdef1234567890abcdef1234"].join("_");
     let slack_tok = ["xoxb", "123456789012", "1234567890123", "SecretTokenValue"].join("-");
-    let secrets = vec![
+    let secrets = [
         ant_tok.clone(),
         gh_tok,
         slack_tok,
@@ -204,6 +204,15 @@ fn heavy_core_workload_benchmarks() {
         let mut total_len = 0usize;
         for leaf in &leaves {
             let clean = privacy::output(leaf, secrets.iter().map(String::as_str));
+            total_len += clean.len();
+        }
+        assert!(total_len > 0);
+    });
+    let redactor = privacy::Redactor::new(secrets.iter().map(String::as_str));
+    let redactor_10k_us = measure_us(10, || {
+        let mut total_len = 0usize;
+        for leaf in &leaves {
+            let clean = redactor.redact_cow(leaf);
             total_len += clean.len();
         }
         assert!(total_len > 0);
@@ -267,6 +276,7 @@ fn heavy_core_workload_benchmarks() {
             "get_latest_bot_runs_slim_map": (latest_slim_map_us * 10.0).round() / 10.0,
             "database_open_cached": (db_reopen_us * 10.0).round() / 10.0,
             "privacy_redact_10k_leaves": (redact_10k_us * 10.0).round() / 10.0,
+            "privacy_redactor_10k_leaves": (redactor_10k_us * 10.0).round() / 10.0,
             "feishu_payload_60_items": (feishu_payload_us * 10.0).round() / 10.0,
             "prune_runs_to_budget_ms": (prune_budget_ms * 100.0).round() / 100.0,
             "pruned_count": pruned,
