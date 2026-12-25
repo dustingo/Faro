@@ -11,7 +11,7 @@ mod prefs; mod pty;
 #[allow(dead_code)] mod rail_sort;
 mod state; mod terminal; mod terminal_help;
 #[allow(dead_code)] mod theme;
-mod tray; #[allow(dead_code)] mod ui; mod views;
+mod tray; mod ui; mod views;
 #[cfg(test)] mod rearch_tests;
 
 use faro_core::{config::RuntimePaths, SchedulerController};

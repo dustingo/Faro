@@ -1,3 +1,4 @@
+use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
@@ -5,219 +6,140 @@ use gpui::{
     ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
 };
 use gpui_component::scroll::ScrollableElement;
+use serde_json::{json, Value};
 
 use crate::bot_fields::{coerce_params, fields_by_source, parse_arguments_text, FieldKind, FieldValue};
 use crate::bridge::CreateBotRequest;
 use crate::i18n::{t, t_en, UiLanguage};
 use crate::icons;
 use crate::models::*;
-use crate::state::{ActiveDrag, AppState, BotUpdateContext};
+use crate::state::{ActiveDrag, AppState, BotUpdateContext, DropdownOption, ModelPickerTarget};
 use crate::theme::{self, Palette};
 use crate::ui;
 use crate::views::chain_stage::would_form_chain_cycle;
 use crate::views::modals::execution_fields_ui;
 use crate::views::model_picker::model_selector_field;
 
-pub const ADAPTER_CATALOG: &[(&str, &str)] = &[
-    ("http-probe", "HTTP 探测"),
-    ("cli", "CLI 脚本"),
-    ("agent", "Agent"),
-];
-
-fn adapter_label(id: &str) -> &str {
-    ADAPTER_CATALOG
-        .iter()
-        .find(|(k, _)| *k == id)
-        .map(|(_, l)| *l)
-        .unwrap_or(id)
-}
-
+pub const ADAPTER_CATALOG: &[(&str, &str)] = &[("http-probe", "HTTP 探测"), ("cli", "CLI 脚本"), ("agent", "Agent")];
 const CUSTOM_METRIC_SENTINEL: &str = "__custom__";
 
+fn adapter_label(id: &str) -> &str { ADAPTER_CATALOG.iter().find(|(k, _)| *k == id).map(|(_, l)| *l).unwrap_or(id) }
 fn adapter_metrics(adapter: &str) -> &'static [(&'static str, &'static str)] {
     match adapter {
-        "http-probe" => &[
-            ("failed", "请求失败 (0/1)"),
-            ("status_code", "HTTP 状态码"),
-            ("latency_ms", "响应耗时 (ms)"),
-        ],
-        "cli" => &[
-            ("failed", "命令失败 (0/1)"),
-            ("exit_code", "退出码"),
-            ("duration_ms", "执行耗时 (ms)"),
-        ],
+        "http-probe" => &[("failed", "请求失败 (0/1)"), ("status_code", "HTTP 状态码"), ("latency_ms", "响应耗时 (ms)")],
+        "cli" => &[("failed", "命令失败 (0/1)"), ("exit_code", "退出码"), ("duration_ms", "执行耗时 (ms)")],
         _ => &[],
     }
 }
-
-fn supports_custom_metrics(sources: &[SourceSpec]) -> bool {
-    sources.iter().any(|s| s.adapter != "http-probe")
+fn supports_custom_metrics(sources: &[SourceSpec]) -> bool { sources.iter().any(|s| s.adapter != "http-probe") }
+fn bot_uses_agent(bot: &BotRecord, spec: &BotSpec) -> bool {
+    normalize_bot_type(&bot.bot_type) == "agent_task" || spec.sources.iter().any(|s| s.adapter == "agent")
+}
+fn dd_opt(v: impl Into<String>, label: impl Into<String>, f: impl Fn(&mut AppState, &mut Context<AppState>) + 'static) -> DropdownOption {
+    DropdownOption { value: v.into(), label: label.into(), on_select: Rc::new(f) }
+}
+fn edit_draft_mut<'a>(this: &'a mut AppState, bot_id: &str) -> Option<&'a mut EditBotDraft> {
+    this.edit_draft.as_mut().filter(|d| d.bot_id == bot_id)
+}
+fn edit_pred_mut<'a>(this: &'a mut AppState, bot_id: &str, idx: usize) -> Option<&'a mut Predicate> {
+    edit_draft_mut(this, bot_id)?.spec.as_mut()?.judge.predicates.get_mut(idx)
+}
+fn section_title(label: impl Into<SharedString>, pal: &Palette) -> gpui::Div {
+    div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(pal.ink_muted).child(label.into())
+}
+fn section_wrap(pal: &Palette) -> gpui::Div {
+    ui::vstack(8.).pb(px(14.)).mb(px(14.)).border_b_1().border_color(pal.hairline)
+}
+fn mini_field(label: impl Into<SharedString>, pal: &Palette, el: impl IntoElement) -> gpui::Div {
+    ui::vstack(3.).flex_1().min_w(px(0.)).child(div().text_size(px(11.)).text_color(pal.ink_muted).child(label.into())).child(el)
+}
+fn json_str_arr(v: Option<&Value>) -> Vec<String> {
+    v.and_then(Value::as_array).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default()
 }
 
-fn collect_predicate_metrics(
-    spec: &BotSpec,
-    latest_obs: &[serde_json::Value],
-    lang: UiLanguage,
-) -> Vec<(String, String)> {
-    let mut metric_map: Vec<(String, String)> = Vec::new();
-    for s in &spec.sources {
-        for (key, label) in adapter_metrics(&s.adapter) {
-            if !metric_map.iter().any(|(k, _)| k == key) {
-                metric_map.push(((*key).to_string(), (*label).to_string()));
-            }
-        }
-    }
-    let custom_prefix = t_en(lang, "自定义", "Custom");
+fn collect_predicate_metrics(spec: &BotSpec, latest_obs: &[Value], lang: UiLanguage) -> Vec<(String, String)> {
+    let mut map: Vec<(String, String)> = Vec::new();
+    let push_uniq = |map: &mut Vec<(String, String)>, k: &str, l: String| {
+        if !k.is_empty() && k != CUSTOM_METRIC_SENTINEL && !map.iter().any(|(ek, _)| ek == k) { map.push((k.into(), l)); }
+    };
+    for s in &spec.sources { for &(k, l) in adapter_metrics(&s.adapter) { push_uniq(&mut map, k, l.into()); } }
+    let prefix = t_en(lang, "自定义", "Custom");
     for obs in latest_obs {
-        if let Some(custom) = obs
-            .get("payload")
-            .and_then(|p| p.get("custom_metrics"))
-            .and_then(|v| v.as_array())
-        {
-            for k in custom {
-                if let Some(k) = k.as_str() {
-                    let k = k.trim();
-                    if !k.is_empty() && !metric_map.iter().any(|(key, _)| key == k) {
-                        metric_map.push((k.to_string(), format!("{custom_prefix} · {k}")));
-                    }
-                }
-            }
+        for k in json_str_arr(obs.get("payload").and_then(|p| p.get("custom_metrics"))) {
+            let kt = k.trim();
+            push_uniq(&mut map, kt, format!("{prefix} · {kt}"));
         }
     }
     for p in &spec.judge.predicates {
-        let k = p.metric.trim();
-        if !k.is_empty()
-            && k != CUSTOM_METRIC_SENTINEL
-            && !metric_map.iter().any(|(key, _)| key == k)
-        {
-            metric_map.push((k.to_string(), format!("{custom_prefix} · {k}")));
-        }
+        let kt = p.metric.trim();
+        push_uniq(&mut map, kt, format!("{prefix} · {kt}"));
     }
-    metric_map
+    map
 }
 
-fn resolve_predicate_metric(current_metric: &str, custom_input: Option<&str>) -> (String, bool) {
-    if current_metric == CUSTOM_METRIC_SENTINEL || current_metric.trim().is_empty() {
-        if let Some(custom) = custom_input.map(str::trim).filter(|s| !s.is_empty()) {
-            return (custom.to_string(), true);
-        }
-        return (CUSTOM_METRIC_SENTINEL.to_string(), false);
+fn resolve_predicate_metric(cur: &str, custom: Option<&str>) -> (String, bool) {
+    if cur == CUSTOM_METRIC_SENTINEL || cur.trim().is_empty() {
+        return match custom.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(c) => (c.into(), true),
+            None => (CUSTOM_METRIC_SENTINEL.into(), false),
+        };
     }
-    (current_metric.to_string(), false)
+    (cur.into(), false)
 }
 
-fn has_incomplete_predicate_metric(predicates: &[Predicate]) -> bool {
-    predicates
-        .iter()
-        .any(|p| p.metric.trim().is_empty() || p.metric == CUSTOM_METRIC_SENTINEL)
+fn has_incomplete_predicate_metric(preds: &[Predicate]) -> bool {
+    preds.iter().any(|p| p.metric.trim().is_empty() || p.metric == CUSTOM_METRIC_SENTINEL)
 }
 
-fn build_metric_dropdown_options(
-    metric_map: &[(String, String)],
-    bot_id: &str,
-    index: usize,
-    custom_key: &str,
-    allow_custom: bool,
-    lang: UiLanguage,
-) -> Vec<crate::state::DropdownOption> {
-    let mut opts: Vec<crate::state::DropdownOption> = metric_map
-        .iter()
-        .map(|(k, l)| {
-            let key = k.clone();
-            let bot_id_cb = bot_id.to_string();
-            let custom_key_cb = custom_key.to_string();
-            crate::state::DropdownOption {
-                value: key.clone(),
-                label: l.clone(),
-                on_select: std::rc::Rc::new(move |this: &mut AppState, cx| {
-                    if let Some(d) = this.edit_draft.as_mut() {
-                        if d.bot_id == bot_id_cb {
-                            if let Some(s) = d.spec.as_mut() {
-                                if let Some(p) = s.judge.predicates.get_mut(index) {
-                                    p.metric = key.clone();
-                                }
-                            }
-                        }
-                    }
-                    this.inputs.remove(&custom_key_cb);
-                    cx.notify();
-                }),
-            }
+fn build_metric_dropdown_options(metric_map: &[(String, String)], bot_id: &str, idx: usize, custom_key: &str, allow_custom: bool, lang: UiLanguage) -> Vec<DropdownOption> {
+    let mut opts: Vec<DropdownOption> = metric_map.iter().map(|(k, l)| {
+        let (key, bid, ck) = (k.clone(), bot_id.to_string(), custom_key.to_string());
+        dd_opt(key.clone(), l.clone(), move |this, cx| {
+            if let Some(p) = edit_pred_mut(this, &bid, idx) { p.metric = key.clone(); }
+            this.inputs.remove(&ck); cx.notify();
         })
-        .collect();
+    }).collect();
     if allow_custom {
-        let bot_id_custom = bot_id.to_string();
-        let custom_key_custom = custom_key.to_string();
-        opts.push(crate::state::DropdownOption {
-            value: CUSTOM_METRIC_SENTINEL.into(),
-            label: t_en(lang, "自定义指标…", "Custom metric…").to_string(),
-            on_select: std::rc::Rc::new(move |this: &mut AppState, cx| {
-                if let Some(d) = this.edit_draft.as_mut() {
-                    if d.bot_id == bot_id_custom {
-                        if let Some(s) = d.spec.as_mut() {
-                            if let Some(p) = s.judge.predicates.get_mut(index) {
-                                p.metric = CUSTOM_METRIC_SENTINEL.into();
-                            }
-                        }
-                    }
-                }
-                this.inputs.remove(&custom_key_custom);
-                cx.notify();
-            }),
-        });
+        let (bid, ck) = (bot_id.to_string(), custom_key.to_string());
+        opts.push(dd_opt(CUSTOM_METRIC_SENTINEL, t_en(lang, "自定义指标…", "Custom metric…"), move |this, cx| {
+            if let Some(p) = edit_pred_mut(this, &bid, idx) { p.metric = CUSTOM_METRIC_SENTINEL.into(); }
+            this.inputs.remove(&ck); cx.notify();
+        }));
     }
     opts
 }
 
 pub fn resolve_avatar_id(avatar: &str) -> String {
-    let crew = crate::avatars::resolve_crew_avatar(if avatar.trim().is_empty() {
-        None
-    } else {
-        Some(avatar)
-    });
-    crew.id.to_string()
+    crate::avatars::resolve_crew_avatar((!avatar.trim().is_empty()).then_some(avatar)).id.into()
 }
 
 impl AppState {
     pub fn init_edit_draft(&self, bot: &BotRecord) -> EditBotDraft {
         EditBotDraft {
-            bot_id: bot.id.clone(),
-            avatar: resolve_avatar_id(&bot.config.avatar),
-            name: bot.name.clone(),
-            description: bot.description.clone(),
-            spec: Some(spec_of(bot)),
-            config: Some(bot.config.clone()),
+            bot_id: bot.id.clone(), avatar: resolve_avatar_id(&bot.config.avatar),
+            name: bot.name.clone(), description: bot.description.clone(),
+            spec: Some(spec_of(bot)), config: Some(bot.config.clone()),
         }
     }
 
     pub fn open_bot_inspector(&mut self, bot_id: &str, cx: &mut Context<Self>) {
-        let Some(bot) = self.bots.iter().find(|b| b.id == bot_id).cloned() else {
-            return;
-        };
-        if self.active_bot().map(|b| b.id) != Some(bot_id.to_string()) {
-            self.selected_snapshot = None;
-            self.expanded_finding_id = None;
-        }
+        let Some(bot) = self.bots.iter().find(|b| b.id == bot_id).cloned() else { return };
+        if self.active_bot().is_none_or(|b| b.id != bot_id) { self.selected_snapshot = None; self.expanded_finding_id = None; }
         self.ensure_agent_clis_loaded();
         self.remember_non_settings_center();
-        self.center = CenterMode::Bot {
-            bot_id: bot_id.to_string(),
-        };
+        self.center = CenterMode::Bot { bot_id: bot_id.into() };
         self.edit_draft = Some(self.init_edit_draft(&bot));
         self.inspector_error.clear();
         self.inspector_collapsed = false;
         self.exec_edits.remove(&format!("insp:{bot_id}:exec"));
         self.remove_inputs_with_prefix(&format!("insp:{bot_id}:"));
-        self.bridge.load_bot_memory(bot_id.to_string());
+        self.bridge.load_bot_memory(bot_id.into());
         cx.notify();
     }
 
     pub fn close_inspector(&mut self, cx: &mut Context<Self>) {
-        if let Some(bot_id) = self.edit_draft.as_ref().map(|d| d.bot_id.clone()) {
-            self.exec_edits.remove(&format!("insp:{bot_id}:exec"));
-        }
+        if let Some(id) = self.edit_draft.take().map(|d| d.bot_id) { self.exec_edits.remove(&format!("insp:{id}:exec")); }
         self.inspector_collapsed = true;
-        self.edit_draft = None;
         self.inspector_error.clear();
         self.pending_focus_root = true;
         cx.notify();
@@ -234,2054 +156,504 @@ impl AppState {
     }
 
     pub fn sync_edit_draft_from_inputs(&mut self, bot_id: &str, cx: &mut Context<Self>) {
-        let Some(bot) = self.bots.iter().find(|b| b.id == bot_id).cloned() else {
-            return;
-        };
-        let Some(mut draft) = self.edit_draft.clone().filter(|d| d.bot_id == bot_id) else {
-            return;
-        };
+        let Some(bot) = self.bots.iter().find(|b| b.id == bot_id).cloned() else { return };
+        let Some(mut draft) = self.edit_draft.clone().filter(|d| d.bot_id == bot_id) else { return };
         let prefix = format!("insp:{bot_id}:");
-        if self.inputs.contains_key(&format!("{prefix}name")) {
-            draft.name = self.input_value(&format!("{prefix}name"), cx);
-        }
-        if self.inputs.contains_key(&format!("{prefix}desc")) {
-            draft.description = self.input_value(&format!("{prefix}desc"), cx);
-        }
-        let mut config = draft
-            .config
-            .clone()
-            .unwrap_or_else(|| bot.config.clone());
-        let exec_prefix = format!("{prefix}exec");
-        if let Ok(exec) = self.collect_execution(&exec_prefix, &config.execution, false, cx) {
-            config.execution = exec;
-        }
+        if self.inputs.contains_key(&format!("{prefix}name")) { draft.name = self.input_value(&format!("{prefix}name"), cx); }
+        if self.inputs.contains_key(&format!("{prefix}desc")) { draft.description = self.input_value(&format!("{prefix}desc"), cx); }
+        let mut config = draft.config.clone().unwrap_or_else(|| bot.config.clone());
+        if let Ok(exec) = self.collect_execution(&format!("{prefix}exec"), &config.execution, false, cx) { config.execution = exec; }
         let mut spec = draft.spec.clone().unwrap_or_else(|| spec_of(&bot));
-        for (i, source) in spec.sources.iter_mut().enumerate() {
-            let kind = source.adapter.clone();
-            let src_prefix = format!("{prefix}src:{i}:");
-            if self.inputs.contains_key(&format!("{src_prefix}target")) {
-                source.target = self.input_value(&format!("{src_prefix}target"), cx).trim().to_string();
+        for (i, src) in spec.sources.iter_mut().enumerate() {
+            let sp = format!("{prefix}src:{i}:");
+            if self.inputs.contains_key(&format!("{sp}target")) { src.target = self.input_value(&format!("{sp}target"), cx).trim().into(); }
+            if self.inputs.contains_key(&format!("{sp}every")) {
+                if let Ok(v) = self.input_value(&format!("{sp}every"), cx).trim().parse::<u64>() { src.every_seconds = v.max(60); }
             }
-            if self.inputs.contains_key(&format!("{src_prefix}every")) {
-                if let Ok(v) = self.input_value(&format!("{src_prefix}every"), cx).trim().parse::<u64>() {
-                    source.every_seconds = v.max(60);
-                }
+            if self.inputs.contains_key(&format!("{sp}window")) {
+                if let Ok(v) = self.input_value(&format!("{sp}window"), cx).trim().parse::<u64>() { src.window_seconds = v.max(60); }
             }
-            if self.inputs.contains_key(&format!("{src_prefix}window")) {
-                if let Ok(v) = self.input_value(&format!("{src_prefix}window"), cx).trim().parse::<u64>() {
-                    source.window_seconds = v.max(60);
-                }
-            }
-            if self.inputs.contains_key(&format!("{src_prefix}params")) {
-                let raw = self.input_value(&format!("{src_prefix}params"), cx);
-                match serde_json::from_str::<serde_json::Value>(if raw.trim().is_empty() { "{}" } else { &raw }) {
-                    Ok(serde_json::Value::Object(map)) => {
-                        source.params = serde_json::Value::Object(map);
-                    }
-                    Ok(_) => {
-                        self.inspector_error = "参数需要是 JSON 对象".to_string();
-                    }
-                    Err(err) => {
-                        self.inspector_error = format!("参数 JSON 解析失败：{err}");
-                    }
+            if self.inputs.contains_key(&format!("{sp}params")) {
+                let raw = self.input_value(&format!("{sp}params"), cx);
+                match serde_json::from_str::<Value>(if raw.trim().is_empty() { "{}" } else { &raw }) {
+                    Ok(v @ Value::Object(_)) => src.params = v,
+                    Ok(_) => self.inspector_error = "参数需要是 JSON 对象".into(),
+                    Err(e) => self.inspector_error = format!("参数 JSON 解析失败：{e}"),
                 }
                 continue;
             }
-            let is_script = kind == "cli";
-            if is_script {
-                if self.inputs.contains_key(&format!("{src_prefix}param:script_command")) {
-                    let cmd = self
-                        .input_value(&format!("{src_prefix}param:script_command"), cx)
-                        .trim()
-                        .to_string();
-                    let prev = source
-                        .params
-                        .get("script_args")
-                        .and_then(|v| v.as_array())
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|v| v.as_str().map(str::to_string))
-                                .collect::<Vec<_>>()
-                        });
-                    let prev_text = prev.as_ref().map(|a| a.join("\n"));
-                    let args_raw = if self.inputs.contains_key(&format!("{src_prefix}param:script_args")) {
-                        Some(self.input_value(&format!("{src_prefix}param:script_args"), cx))
-                    } else {
-                        None
-                    };
-                    if let Some(obj) = source.params.as_object_mut() {
-                        obj.insert("script_command".into(), serde_json::Value::String(cmd.clone()));
+            if src.adapter == "cli" {
+                let ck = format!("{sp}param:script_command");
+                if self.inputs.contains_key(&ck) {
+                    let cmd = self.input_value(&ck, cx).trim().to_string();
+                    let prev = json_str_arr(src.params.get("script_args"));
+                    let prev_t = prev.join("\n");
+                    let ak = format!("{sp}param:script_args");
+                    let args_raw = self.inputs.contains_key(&ak).then(|| self.input_value(&ak, cx));
+                    if let Some(obj) = src.params.as_object_mut() {
+                        obj.insert("script_command".into(), Value::String(cmd.clone()));
                         if let Some(raw) = args_raw {
-                            let parsed = parse_arguments_text(
-                                &raw,
-                                prev.as_deref(),
-                                prev_text.as_deref(),
-                                Some(&cmd),
-                            );
-                            obj.insert(
-                                "script_args".into(),
-                                serde_json::to_value(parsed).unwrap_or(serde_json::Value::Null),
-                            );
+                            let parsed = parse_arguments_text(&raw, Some(&prev), Some(&prev_t), Some(&cmd));
+                            obj.insert("script_args".into(), json!(parsed));
                         }
                     }
                 }
                 continue;
             }
-            set_source_params_from_inputs(
-                self,
-                cx,
-                &src_prefix,
-                kind.as_str(),
-                &mut source.params,
-                None,
-                &spec.judge,
-            );
+            set_source_params_from_inputs(self, cx, &sp, &src.adapter, &mut src.params);
         }
-        // predicates
-        let is_agent = bot_uses_agent(&bot, &spec);
-        if !is_agent {
-            let mut new_preds = Vec::new();
-            let mut clear_custom_keys = Vec::new();
-            for (i, p) in spec.judge.predicates.iter().cloned().enumerate() {
-                let pred_prefix = format!("{prefix}pred:{i}:");
-                let custom_key = format!("{pred_prefix}metric_custom");
-                let custom_input = if self.inputs.contains_key(&custom_key) {
-                    Some(self.input_value(&custom_key, cx))
-                } else {
-                    None
-                };
-                let (metric, clear_custom) =
-                    resolve_predicate_metric(&p.metric, custom_input.as_deref());
-                if clear_custom {
-                    clear_custom_keys.push(custom_key);
-                }
-                let value = self
-                    .input_value(&format!("{pred_prefix}value"), cx)
-                    .trim()
-                    .parse::<f64>()
-                    .unwrap_or(p.value);
-                let windows = self
-                    .input_value(&format!("{pred_prefix}windows"), cx)
-                    .trim()
-                    .parse::<u32>()
-                    .unwrap_or(p.require_windows)
-                    .max(1);
-                new_preds.push(Predicate {
-                    metric,
-                    op: p.op,
-                    value,
-                    severity: p.severity,
-                    require_windows: windows,
-                    title_template: p.title_template.clone(),
-                });
-            }
-            for key in clear_custom_keys {
-                self.inputs.remove(&key);
-            }
-            spec.judge.predicates = new_preds;
+        if !bot_uses_agent(&bot, &spec) {
+            let mut clear = Vec::new();
+            spec.judge.predicates = spec.judge.predicates.iter().enumerate().map(|(i, p)| {
+                let pp = format!("{prefix}pred:{i}:");
+                let ck = format!("{pp}metric_custom");
+                let (metric, do_clear) = resolve_predicate_metric(&p.metric, self.inputs.contains_key(&ck).then(|| self.input_value(&ck, cx)).as_deref());
+                if do_clear { clear.push(ck); }
+                let value = self.input_value(&format!("{pp}value"), cx).trim().parse::<f64>().unwrap_or(p.value);
+                let require_windows = self.input_value(&format!("{pp}windows"), cx).trim().parse::<u32>().unwrap_or(p.require_windows).max(1);
+                Predicate { metric, value, require_windows, ..p.clone() }
+            }).collect();
+            for k in clear { self.inputs.remove(&k); }
         }
-        draft.name = draft.name.trim().to_string();
-        draft.description = draft.description.trim().to_string();
-        draft.config = Some(config);
-        draft.spec = Some(spec);
+        draft.name = draft.name.trim().into();
+        draft.description = draft.description.trim().into();
+        draft.config = Some(config); draft.spec = Some(spec);
         self.edit_draft = Some(draft);
     }
 
-    pub fn save_inspector(&mut self, bot_id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(bot) = self.bots.iter().find(|b| b.id == bot_id).cloned() else {
-            return;
-        };
+    pub fn save_inspector(&mut self, bot_id: &str, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(bot) = self.bots.iter().find(|b| b.id == bot_id).cloned() else { return };
         self.inspector_error.clear();
         self.sync_edit_draft_from_inputs(bot_id, cx);
-        let Some(draft) = self.edit_draft.clone().filter(|d| d.bot_id == bot_id) else {
-            return;
-        };
+        let Some(draft) = self.edit_draft.clone().filter(|d| d.bot_id == bot_id) else { return };
         let name = draft.name.trim().to_string();
-        if name.is_empty() {
-            self.inspector_error = "Bot 名称不能为空".to_string();
-            cx.notify();
-            return;
-        }
-        if !self.inspector_error.is_empty() {
-            cx.notify();
-            return;
-        }
+        if name.is_empty() { self.inspector_error = "Bot 名称不能为空".into(); cx.notify(); return; }
+        if !self.inspector_error.is_empty() { cx.notify(); return; }
         let mut config = draft.config.unwrap_or_else(|| bot.config.clone());
         let mut spec = draft.spec.unwrap_or_else(|| spec_of(&bot));
         config.notify_channels.retain(|c| c != "__pick__");
-        for route in &mut spec.routes {
-            route.channels.retain(|c| c != "__pick__");
-        }
+        for r in &mut spec.routes { r.channels.retain(|c| c != "__pick__"); }
         if !bot_uses_agent(&bot, &spec) && has_incomplete_predicate_metric(&spec.judge.predicates) {
-            self.inspector_error = t_en(
-                self.language,
-                "请填写自定义指标名，或删除空白告警规则",
-                "Enter a custom metric name or remove the empty alert rule",
-            )
-            .to_string();
-            cx.notify();
-            return;
+            self.inspector_error = t_en(self.language, "请填写自定义指标名，或删除空白告警规则", "Enter a custom metric name or remove the empty alert rule");
+            cx.notify(); return;
         }
         let exec_prefix = format!("insp:{bot_id}:exec");
-        if let Ok(exec) = self.collect_execution(&exec_prefix, &config.execution, true, cx) {
-            config.execution = exec;
-        } else {
-            self.inspector_error = format!(
-                "{}：{}",
-                t_en(self.language, "保存失败", "Save failed"),
-                self.exec_edits_error(&exec_prefix, &config.execution, cx)
-            );
-            cx.notify();
-            return;
+        match self.collect_execution(&exec_prefix, &config.execution, true, cx) {
+            Ok(exec) => config.execution = exec,
+            Err(err) => { self.inspector_error = format!("{}：{err}", t_en(self.language, "保存失败", "Save failed")); cx.notify(); return; }
         }
-        config.avatar = draft.avatar.clone();
+        config.avatar = draft.avatar;
         self.pending_bot_update = Some(BotUpdateContext::InspectorSave);
         self.bridge.update_bot(CreateBotRequest {
-            id: bot.id.clone(),
-            name,
-            description: draft.description.trim().to_string(),
-            bot_type: normalize_bot_type(&bot.bot_type).to_string(),
-            enabled: bot.enabled,
-            config,
-            spec: Some(spec),
+            id: bot.id, name, description: draft.description.trim().into(),
+            bot_type: normalize_bot_type(&bot.bot_type).into(), enabled: bot.enabled, config, spec: Some(spec),
         });
-        let _ = window;
         cx.notify();
     }
 
-    fn exec_edits_error(&self, prefix: &str, base: &Execution, cx: &gpui::App) -> String {
-        self.collect_execution(prefix, base, true, cx)
-            .err()
-            .unwrap_or_default()
-    }
-
-    pub fn render_inspector(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        if self.inspector_collapsed || !matches!(self.center, CenterMode::Bot { .. }) {
-            return None;
-        }
+    pub fn render_inspector(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.inspector_collapsed || !matches!(self.center, CenterMode::Bot { .. }) { return None; }
         let bot = self.active_bot()?;
-        let bot_id = bot.id.clone();
-        let pal = *theme::palette(self.theme);
-        let lang = self.language;
-        if self.edit_draft.as_ref().map(|d| d.bot_id != bot_id).unwrap_or(true) {
-            self.edit_draft = Some(self.init_edit_draft(&bot));
-        }
+        let (bot_id, pal, lang) = (bot.id.clone(), *theme::palette(self.theme), self.language);
+        if self.edit_draft.as_ref().is_none_or(|d| d.bot_id != bot_id) { self.edit_draft = Some(self.init_edit_draft(&bot)); }
         let draft = self.edit_draft.clone().unwrap();
         let bot_cfg = draft.config.clone().unwrap_or_else(|| bot.config.clone());
         let spec = draft.spec.clone().unwrap_or_else(|| spec_of(&bot));
-        let selected_avatar = if draft.avatar.is_empty() {
-            resolve_avatar_id(&bot_cfg.avatar)
-        } else {
-            draft.avatar.clone()
-        };
-        let has_agent_source = bot_uses_agent(&bot, &spec);
-        let width = self.inspector_width.clamp(280., 640.);
-
+        let selected_avatar = if draft.avatar.is_empty() { resolve_avatar_id(&bot_cfg.avatar) } else { draft.avatar.clone() };
+        let has_agent = bot_uses_agent(&bot, &spec);
         let prefix = format!("insp:{bot_id}:");
 
-        // header
-        let header = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(10.))
-            .px(px(14.))
-            .py(px(10.))
-            .border_b_1()
-            .border_color(pal.hairline)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .whitespace_nowrap()
-                    .text_size(px(13.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(pal.ink)
-                    .child(format!("{} · {}", t(lang, "编辑"), bot.name)),
-            )
-            .child(
-                ui::with_tooltip(
-                    ui::icon_button("close-inspector", "x", 15., &pal, Some(pal.ink_muted))
-                        .on_click(cx.listener(|this, _ev, _window, cx| {
-                            this.close_inspector(cx);
-                        })),
-                    t_en(lang, "关闭检查器 (Esc)", "Close inspector (Esc)"),
-                ),
-            );
+        let header = ui::row_between(10.).px(px(14.)).py(px(10.)).border_b_1().border_color(pal.hairline)
+            .child(div().flex_1().min_w(px(0.)).overflow_hidden().text_ellipsis().whitespace_nowrap()
+                .text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(pal.ink)
+                .child(format!("{} · {}", t(lang, "编辑"), bot.name)))
+            .child(ui::with_tooltip(ui::icon_button("close-inspector", "x", 15., &pal, Some(pal.ink_muted))
+                .on_click(cx.listener(|this, _, _, cx| this.close_inspector(cx))), t_en(lang, "关闭检查器 (Esc)", "Close inspector (Esc)")));
 
-        let mut body = div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h(px(0.))
-            .p(px(16.));
+        let mut body = ui::vstack(0.).flex_1().min_h(px(0.)).p(px(16.))
+            .child(section_wrap(&pal).gap(px(0.))
+                .child(ui::field_wrap(t(lang, "名称"), &pal, self.input_widget(&format!("{prefix}name"), &draft.name, "", false, 34., window, cx)))
+                .child(ui::field_wrap(t(lang, "职责说明"), &pal, self.input_widget(&format!("{prefix}desc"), &draft.description, "", false, 34., window, cx))));
 
-        // name/description
-        body = body.child(
-            div()
-                .flex()
-                .flex_col()
-                .pb(px(14.))
-                .mb(px(14.))
-                .border_b_1()
-                .border_color(pal.hairline)
-                .child(ui::field_wrap(
-                    t(lang, "名称"),
-                    &pal,
-                    self.input_widget(
-                        &format!("{prefix}name"),
-                        &draft.name,
-                        "",
-                        false,
-                        34.,
-                        window,
-                        cx,
-                    ),
-                ))
-                .child(ui::field_wrap(
-                    t(lang, "职责说明"),
-                    &pal,
-                    self.input_widget(
-                        &format!("{prefix}desc"),
-                        &draft.description,
-                        "",
-                        false,
-                        34.,
-                        window,
-                        cx,
-                    ),
-                )),
-        );
-
-        // sources section
-        let single_simple = spec.sources.len() == 1
-            && (has_agent_source
-                || spec.sources[0]
-                    .params
-                    .get("script_command")
-                    .and_then(|v| v.as_str())
-                    .is_some());
-        let mut sources_section = div()
-            .flex()
-            .flex_col()
-            .pb(px(14.))
-            .mb(px(14.))
-            .border_b_1()
-            .border_color(pal.hairline)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.))
-                    .mb(px(8.))
-                    .child(
-                        div()
-                            .text_size(px(13.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(pal.ink_muted)
-                            .child(if single_simple {
-                                t_en(lang, "任务", "Task").to_string()
-                            } else {
-                                format!("{} ({})", t(lang, "数据源"), spec.sources.len())
-                            }),
-                    )
-                    .child({
-                        let bot_id_add = bot_id.clone();
-                        ui::button(
-                            "btn-add-source",
-                            t_en(lang, "添加数据源", "Add source"),
-                            &pal,
-                            ui::BtnKind::Ghost,
-                            false,
-                        )
-                        .h(px(26.))
-                        .px(px(8.))
-                        .child(icons::icon("plus", 12., pal.ink_secondary))
-                        .on_click(cx.listener(move |this, _ev, _window, cx| {
-                            this.sync_edit_draft_from_inputs(&bot_id_add, cx);
-                            let suffix = crate::models::now_ms();
-                            if let Some(d) = this.edit_draft.as_mut() {
-                                if let Some(s) = d.spec.as_mut() {
-                                    s.sources.push(SourceSpec {
-                                        id: format!("src_{suffix}"),
-                                        adapter: "http-probe".to_string(),
-                                        target: String::new(),
-                                        enabled: true,
-                                        every_seconds: 300,
-                                        window_seconds: 3600,
-                                        auth_ref: String::new(),
-                                        params: serde_json::json!({}),
-                                    });
-                                }
-                            }
-                            cx.notify();
-                        }))
-                    }),
-            );
+        let single_simple = spec.sources.len() == 1 && (has_agent || spec.sources[0].params.get("script_command").and_then(Value::as_str).is_some());
+        let bid_add = bot_id.clone();
+        let mut sources_sec = section_wrap(&pal).gap(px(0.)).child(ui::row_between(8.).mb(px(8.))
+            .child(section_title(if single_simple { t_en(lang, "任务", "Task") } else { format!("{} ({})", t(lang, "数据源"), spec.sources.len()) }, &pal))
+            .child(ui::button("btn-add-source", t_en(lang, "添加数据源", "Add source"), &pal, ui::BtnKind::Ghost, false).h(px(26.)).px(px(8.))
+                .child(icons::icon("plus", 12., pal.ink_secondary))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.sync_edit_draft_from_inputs(&bid_add, cx);
+                    if let Some(s) = edit_draft_mut(this, &bid_add).and_then(|d| d.spec.as_mut()) {
+                        s.sources.push(SourceSpec { id: format!("src_{}", now_ms()), adapter: "http-probe".into(), target: String::new(), enabled: true, every_seconds: 300, window_seconds: 3600, auth_ref: String::new(), params: json!({}) });
+                    }
+                    cx.notify();
+                }))));
         if spec.sources.is_empty() {
-            sources_section = sources_section.child(ui::hint_text(
-                t_en(
-                    lang,
-                    "添加数据源后可配置并执行 Bot。",
-                    "Add a source to configure and run this Bot.",
-                ),
-                &pal,
-            ));
+            sources_sec = sources_sec.child(ui::hint_text(t_en(lang, "添加数据源后可配置并执行 Bot。", "Add a source to configure and run this Bot."), &pal));
         }
-        let sources_snapshot = spec.sources.clone();
-        for (i, source) in sources_snapshot.iter().enumerate() {
-            let kind = source.adapter.clone();
-            let params = source.params.clone();
-            let src_prefix = format!("{prefix}src:{i}:");
-            let mut card = div()
-                .flex()
-                .flex_col()
-                .gap(px(8.))
-                .p(px(10.))
-                .px(px(10.))
-                .mb(px(8.))
-                .rounded(px(8.))
-                .border_1()
-                .border_color(pal.hairline)
-                .bg(pal.well_bg);
-
-            let mut head = div().flex().items_center().gap(px(6.));
-            {
-                let adapter = source.adapter.clone();
-                let bot_id_ad = bot_id.clone();
-                let label = adapter_label(&source.adapter);
-                let adapter_select = self.select_control(
-                    SharedString::from(format!("{prefix}src:{i}:adapter-sel")),
-                    label,
-                    move || {
-                        ADAPTER_CATALOG
-                            .iter()
-                            .map(|(id, label)| {
-                                let id_s = id.to_string();
-                                let bot_id = bot_id_ad.clone();
-                                let adapter_now = adapter.clone();
-                                crate::state::DropdownOption {
-                                    value: id_s.clone(),
-                                    label: label.to_string(),
-                                    on_select: std::rc::Rc::new(move |this: &mut AppState, cx| {
-                                        this.sync_edit_draft_from_inputs(&bot_id, cx);
-                                        if let Some(d) = this.edit_draft.as_mut() {
-                                            if let Some(s) = d.spec.as_mut() {
-                                                if let Some(src) = s.sources.get_mut(i) {
-                                                    src.adapter = id_s.clone();
-                                                    let _ = adapter_now;
-                                                }
-                                            }
-                                        }
-                                        this.remove_inputs_with_prefix(&format!(
-                                            "insp:{bot_id}:src:{i}:"
-                                        ));
-                                        cx.notify();
-                                    }),
-                                }
-                            })
-                            .collect()
-                    },
-                    cx,
-                );
-                head = head.child(div().flex_1().child(adapter_select));
-            }
-            let enabled = source.enabled;
-            let bot_id_en = bot_id.clone();
-            head = head.child(
-                ui::checkbox_control(
-                    SharedString::from(format!("{prefix}src:{i}:enabled")),
-                    enabled,
-                    &pal,
-                    t(lang, "启用"),
-                )
-                .on_click(cx.listener(move |this, _ev, _window, cx| {
-                    this.sync_edit_draft_from_inputs(&bot_id_en, cx);
-                    if let Some(d) = this.edit_draft.as_mut() {
-                        if let Some(s) = d.spec.as_mut() {
-                            if let Some(src) = s.sources.get_mut(i) {
-                                src.enabled = !enabled;
-                            }
-                        }
-                    }
-                    cx.notify();
-                })),
-            );
-            {
-                let bot_id_del = bot_id.clone();
-                head = head.child(
-                    ui::icon_button(
-                        SharedString::from(format!("{prefix}src:{i}:del")),
-                        "trash",
-                        13.,
-                        &pal,
-                        Some(pal.ink_muted),
-                    )
-                    .on_click(cx.listener(move |this, _ev, _window, cx| {
-                        this.sync_edit_draft_from_inputs(&bot_id_del, cx);
-                        if let Some(d) = this.edit_draft.as_mut() {
-                            if let Some(s) = d.spec.as_mut() {
-                                if i < s.sources.len() {
-                                    s.sources.remove(i);
-                                }
-                            }
-                        }
-                        this.remove_inputs_with_prefix(&format!("insp:{bot_id_del}:"));
-                        cx.notify();
-                    })),
-                );
-            }
-            card = card.child(head);
-
-            if source.adapter == "http-probe" {
-                card = card.child(ui::field_wrap(
-                    "目标 URL",
-                    &pal,
-                    self.input_widget(
-                        &format!("{src_prefix}target"),
-                        &source.target,
-                        "https://example.com/health",
-                        false,
-                        32.,
-                        window,
-                        cx,
-                    ),
-                ));
-            }
-            card = card.child(ui::field_wrap(
-                t_en(lang, "检查间隔（秒）", "Check interval (seconds)"),
-                &pal,
-                self.input_widget(
-                    &format!("{src_prefix}every"),
-                    &source.every_seconds.to_string(),
-                    "300",
-                    false,
-                    32.,
-                    window,
-                    cx,
-                ),
-            ));
-
-            let fields = fields_by_source(&kind);
-            let is_script = kind == "cli";
-            if is_script {
-                let cmd = params
-                    .get("script_command")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                let args = params
-                    .get("script_args")
-                    .and_then(|v| v.as_array())
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|v| v.as_str().map(str::to_string))
-                            .collect::<Vec<_>>()
-                            .join("\n")
-                    })
-                    .unwrap_or_default();
-                card = card.child(ui::field_wrap(
-                    t_en(lang, "命令或可执行脚本", "Command or executable script"),
-                    &pal,
-                    self.input_widget(
-                        &format!("{src_prefix}param:script_command"),
-                        cmd,
-                        "/path/to/check-backup.sh",
-                        false,
-                        32.,
-                        window,
-                        cx,
-                    ),
-                ));
-                card = card.child(ui::field_wrap(
-                    t_en(lang, "参数（可选，每行一个）", "Arguments (optional, one per line)"),
-                    &pal,
-                    self.textarea_widget(
-                        &format!("{src_prefix}param:script_args"),
-                        &args,
-                        "",
-                        3,
-                        window,
-                        cx,
-                    ),
-                ));
-            } else if let Some(fields) = fields {
-                if source.adapter == "http-probe"
-                    && params.get("targets").and_then(|v| v.as_array()).is_some()
-                {
-                    let raw = serde_json::to_string_pretty(&params).unwrap_or_default();
-                    card = card.child(ui::field_wrap(
-                        t_en(lang, "参数 JSON", "Parameters JSON"),
-                        &pal,
-                        self.textarea_widget(
-                            &format!("{src_prefix}params"),
-                            &raw,
-                            "{}",
-                            4,
-                            window,
-                            cx,
-                        ),
-                    ));
-                } else {
-                    let coerced = coerce_params(&kind, &params);
-                    for field in fields {
-                        let key = format!("{src_prefix}param:{}", field.key);
-                        let label = t(lang, field.label);
-                        match field.kind {
-                            FieldKind::Checkbox => {
-                                let checked = coerced
-                                    .get(field.key)
-                                    .and_then(|v| v.as_bool())
-                                    .unwrap_or(match field.fallback {
-                                        Some(FieldValue::Bool(b)) => b,
-                                        _ => false,
-                                    });
-                                let bot_id_cb = bot_id.clone();
-                                let field_key = field.key.to_string();
-                                card = card.child(
-                                    ui::checkbox_control(
-                                        SharedString::from(key.clone()),
-                                        checked,
-                                        &pal,
-                                        label,
-                                    )
-                                    .on_click(cx.listener(move |this, _ev, _window, cx| {
-                                        this.sync_edit_draft_from_inputs(&bot_id_cb, cx);
-                                        if let Some(d) = this.edit_draft.as_mut() {
-                                            if let Some(s) = d.spec.as_mut() {
-                                                if let Some(src) = s.sources.get_mut(i) {
-                                                    if let Some(obj) = src.params.as_object_mut() {
-                                                        obj.insert(
-                                                            field_key.clone(),
-                                                            serde_json::Value::Bool(!checked),
-                                                        );
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        cx.notify();
-                                    })),
-                                );
-                            }
-                            FieldKind::Number => {
-                                let val = coerced
-                                    .get(field.key)
-                                    .map(|v| {
-                                        v.as_i64()
-                                            .map(|n| n.to_string())
-                                            .or_else(|| v.as_f64().map(|n| n.to_string()))
-                                            .unwrap_or_default()
-                                    })
-                                    .or_else(|| match field.fallback {
-                                        Some(FieldValue::Num(n)) => Some(n.to_string()),
-                                        _ => None,
-                                    })
-                                    .unwrap_or_default();
-                                card = card.child(ui::field_wrap(
-                                    label,
-                                    &pal,
-                                    self.input_widget(&key, &val, "", false, 32., window, cx),
-                                ));
-                            }
-                            FieldKind::Lines | FieldKind::Arguments | FieldKind::Textarea => {
-                                let val = coerced
-                                    .get(field.key)
-                                    .map(|v| {
-                                        if let Some(arr) = v.as_array() {
-                                            arr.iter()
-                                                .filter_map(|x| x.as_str().map(str::to_string))
-                                                .collect::<Vec<_>>()
-                                                .join("\n")
-                                        } else {
-                                            v.as_str().unwrap_or("").to_string()
-                                        }
-                                    })
-                                    .unwrap_or_default();
-                                card = card.child(ui::field_wrap(
-                                    label,
-                                    &pal,
-                                    self.textarea_widget(&key, &val, "", 3, window, cx),
-                                ));
-                            }
-                            FieldKind::Text | FieldKind::Password => {
-                                let val = coerced
-                                    .get(field.key)
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("")
-                                    .to_string();
-                                card = card.child(ui::field_wrap(
-                                    label,
-                                    &pal,
-                                    self.input_widget(
-                                        &key,
-                                        &val,
-                                        "",
-                                        field.kind == FieldKind::Password,
-                                        32.,
-                                        window,
-                                        cx,
-                                    ),
-                                ));
-                            }
-                        }
-                    }
-                }
-            } else {
-                let raw = serde_json::to_string_pretty(&params).unwrap_or_default();
-                card = card.child(ui::field_wrap(
-                    t_en(lang, "参数 JSON", "Parameters JSON"),
-                    &pal,
-                    self.textarea_widget(
-                        &format!("{src_prefix}params"),
-                        &raw,
-                        "{}",
-                        4,
-                        window,
-                        cx,
-                    ),
-                ));
-            }
-            sources_section = sources_section.child(card);
+        for (i, src) in spec.sources.iter().enumerate() {
+            sources_sec = sources_sec.child(self.render_source_card(&bot_id, i, src, &pal, window, cx));
         }
-        body = body.child(sources_section);
+        body = body.child(sources_sec);
 
-        // Agent picker for agent sources
-        let agent_runtime_for_picker = |app: &AppState| -> Option<LocalModel> {
-            if has_agent_source {
-                if let Some(rt) = bot_cfg.agent_runtime.clone() {
-                    return Some(LocalModel::from_config(&rt));
-                }
-                if bot_cfg.inherit_agent_runtime {
-                    let legacy_id = if !bot_cfg.agent_runtime_id.is_empty() {
-                        bot_cfg.agent_runtime_id.clone()
-                    } else {
-                        app.settings
-                            .as_ref()
-                            .map(|s| s.default_agent_runtime_id.clone())
-                            .unwrap_or_default()
-                    };
-                    let runtimes = app
-                        .settings
-                        .as_ref()
-                        .map(|s| s.agent_runtimes.clone())
-                        .unwrap_or_default();
-                    let rt = runtimes
-                        .iter()
-                        .find(|r| r.id == legacy_id)
-                        .or_else(|| runtimes.first());
-                    if let Some(rt) = rt {
-                        return Some(crate::models::LocalModel {
-                            cli_id: rt.cli_id.clone(),
-                            command: rt.command.clone(),
-                            model: rt.model.clone(),
-                        });
-                    }
-                }
-            }
-            None
-        };
-        let agent_picker_runtime = agent_runtime_for_picker(self);
-        if has_agent_source {
-            body = body.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .pb(px(14.))
-                    .mb(px(14.))
-                    .border_b_1()
-                    .border_color(pal.hairline)
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .mb(px(8.))
-                            .child(
-                                div()
-                                    .text_size(px(13.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(pal.ink_muted)
-                                    .child(t_en(lang, "本机模型", "Local model")),
-                            )
-                            .child(
-                                ui::button(
-                                    "refresh-agent-clis",
-                                    t_en(lang, "重新探测", "Detect again"),
-                                    &pal,
-                                    ui::BtnKind::Ghost,
-                                    false,
-                                )
-                                .when(self.agent_clis.is_none(), |this| this.opacity(0.5))
-                                .h(px(26.))
-                                .px(px(8.))
-                                .on_click(cx.listener(|this, _ev, _window, cx| {
-                                    if this.agent_clis.is_none() {
-                                        return;
-                                    }
-                                    this.refresh_agent_clis();
-                                    cx.notify();
-                                })),
-                            ),
-                    )
-                    .child(model_selector_field(
-                        self,
-                        "bot-agent",
-                        crate::state::ModelPickerTarget::BotAgent {
-                            bot_id: bot_id.clone(),
-                        },
-                        agent_picker_runtime.as_ref(),
-                        window,
-                        cx,
-                    )),
-            );
-        }
-
-        // Advanced toggle
-        let advanced_open = self.inspector_advanced_open;
-        body = body.child(
-            div()
-                .id("insp-advanced-toggle")
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .py(px(6.))
-                .cursor_pointer()
-                .text_size(px(13.))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(pal.ink_muted)
-                .child(icons::icon(
-                    if advanced_open {
-                        "chevronDown"
-                    } else {
-                        "chevronRight"
-                    },
-                    13.,
-                    pal.ink_muted,
-                ))
-                .child(t(lang, "高级设置"))
-                .on_click(cx.listener(|this, _ev, _window, cx| {
-                    this.inspector_advanced_open = !this.inspector_advanced_open;
-                    cx.notify();
-                })),
-        );
-
-        if advanced_open {
-            // chain trigger
-            let ct = bot_cfg
-                .chain_trigger
-                .clone()
-                .unwrap_or_default();
-            let chain_enabled = ct.enabled;
-            let bot_id_chain = bot_id.clone();
-            let mut chain_section = div()
-                .flex()
-                .flex_col()
-                .gap(px(8.))
-                .pb(px(14.))
-                .mb(px(14.))
-                .border_b_1()
-                .border_color(pal.hairline)
-                .child(
-                    div()
-                        .text_size(px(13.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(pal.ink_muted)
-                        .child(t(lang, "协作联动（上游触发）")),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(12.))
-                        .child(
-                            div()
-                                .text_size(px(13.))
-                                .text_color(pal.ink)
-                                .child(t(lang, "由上游 Bot 完成后自动触发")),
-                        )
-                        .child(
-                            ui::switch_control("edit-chain-enabled", chain_enabled, &pal)
-                                .on_click(cx.listener(move |this, _ev, _window, cx| {
-                                    if let Some(d) = this.edit_draft.as_mut() {
-                                        if d.bot_id == bot_id_chain {
-                                            if let Some(c) = d.config.as_mut() {
-                                                let trigger = c
-                                                    .chain_trigger
-                                                    .get_or_insert_with(ChainTrigger::default);
-                                                trigger.enabled = !chain_enabled;
-                                            }
-                                        }
-                                    }
-                                    cx.notify();
-                                })),
-                        ),
-                );
-            if chain_enabled {
-                let eligible: Vec<BotRecord> = self
-                    .bots
-                    .iter()
-                    .filter(|candidate| {
-                        !would_form_chain_cycle(&self.bots, &bot.id, &candidate.id)
-                    })
-                    .cloned()
-                    .collect();
-                let up_label = if ct.upstream_bot_id.is_empty() {
-                    t_en(lang, "选择上游 Bot", "Select upstream Bot").to_string()
-                } else {
-                    eligible
-                        .iter()
-                        .find(|b| b.id == ct.upstream_bot_id)
-                        .map(|b| b.name.clone())
-                        .unwrap_or_else(|| ct.upstream_bot_id.clone())
-                };
-                let bot_id_up = bot_id.clone();
-                let eligible_cb = eligible.clone();
-                let up_select = self.select_control(
-                    "edit-chain-upstream",
-                    up_label,
-                    move || {
-                        let bot_id_first = bot_id_up.clone();
-                        let mut opts: Vec<crate::state::DropdownOption> = vec![crate::state::DropdownOption {
-                            value: String::new(),
-                            label: t_en(lang, "选择上游 Bot", "Select upstream Bot").to_string(),
-                            on_select: std::rc::Rc::new(move |this: &mut AppState, cx| {
-                                if let Some(d) = this.edit_draft.as_mut() {
-                                    if d.bot_id == bot_id_first {
-                                        if let Some(c) = d.config.as_mut() {
-                                            if let Some(t) = c.chain_trigger.as_mut() {
-                                                t.upstream_bot_id.clear();
-                                            }
-                                        }
-                                    }
-                                }
-                                cx.notify();
-                            }),
-                        }];
-                        for b in &eligible_cb {
-                            let bid = b.id.clone();
-                            let bot_id_cb = bot_id_up.clone();
-                            opts.push(crate::state::DropdownOption {
-                                value: bid.clone(),
-                                label: b.name.clone(),
-                                on_select: std::rc::Rc::new(move |this: &mut AppState, cx| {
-                                    if let Some(d) = this.edit_draft.as_mut() {
-                                        if d.bot_id == bot_id_cb {
-                                            if let Some(c) = d.config.as_mut() {
-                                                if let Some(t) = c.chain_trigger.as_mut() {
-                                                    t.upstream_bot_id = bid.clone();
-                                                }
-                                            }
-                                        }
-                                    }
-                                    cx.notify();
-                                }),
-                            });
-                        }
-                        opts
-                    },
-                    cx,
-                );
-                chain_section = chain_section.child(ui::field_wrap(
-                    t(lang, "上游 Bot"),
-                    &pal,
-                    up_select,
-                ));
-                let when_label = match ct.when.as_str() {
-                    "on_success" => t(lang, "仅上游成功完成时（无报错）"),
-                    "on_findings" => t(lang, "有新发现或状态变动时"),
-                    "on_failure" => t(lang, "仅上游失败或部分异常时"),
-                    "always" => t(lang, "上游每次完成后"),
-                    _ => t(lang, "有异常或需关注时（推荐）"),
-                };
-                let bot_id_when = bot_id.clone();
-                let when_select = self.select_control(
-                    "edit-chain-when",
-                    when_label,
-                    move || {
-                        [
-                            ("on_attention", t(lang, "有异常或需关注时（推荐）").to_string()),
-                            ("on_success", t(lang, "仅上游成功完成时（无报错）").to_string()),
-                            ("on_findings", t(lang, "有新发现或状态变动时").to_string()),
-                            ("on_failure", t(lang, "仅上游失败或部分异常时").to_string()),
-                            ("always", t(lang, "上游每次完成后").to_string()),
-                        ]
-                        .into_iter()
-                        .map(|(value, label)| {
-                            let bot_id_cb = bot_id_when.clone();
-                            crate::state::DropdownOption {
-                                value: value.to_string(),
-                                label,
-                                on_select: std::rc::Rc::new(move |this: &mut AppState, cx| {
-                                    if let Some(d) = this.edit_draft.as_mut() {
-                                        if d.bot_id == bot_id_cb {
-                                            if let Some(c) = d.config.as_mut() {
-                                                if let Some(t) = c.chain_trigger.as_mut() {
-                                                    t.when = value.to_string();
-                                                }
-                                            }
-                                        }
-                                    }
-                                    cx.notify();
-                                }),
-                            }
-                        })
-                        .collect()
-                    },
-                    cx,
-                );
-                chain_section = chain_section.child(ui::field_wrap(
-                    t(lang, "触发条件"),
-                    &pal,
-                    when_select,
-                ));
-            }
-            body = body.child(chain_section);
-
-            // memory & AI alert verdict
-            if has_agent_source {
-                let mem_enabled = bot_cfg.memory_enabled;
-                let quiet = bot_cfg.quiet_when_unchanged;
-                let alert_on = bot_cfg.alert_enabled;
-                let bot_id_mem = bot_id.clone();
-                let bot_id_q = bot_id.clone();
-                let bot_id_alert = bot_id.clone();
-                let memory = self.bot_memory_cache.get(&bot_id).cloned().flatten();
-                let mut mem_section = div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .pb(px(14.))
-                    .mb(px(14.))
-                    .border_b_1()
-                    .border_color(pal.hairline)
-                    .child(
-                        div()
-                            .text_size(px(13.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(pal.ink_muted)
-                            .child(t_en(
-                                lang,
-                                "AI 告警判定与跨次记忆",
-                                "AI alerts & cross-run memory",
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(12.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.))
-                                    .child(
-                                        div()
-                                            .text_size(px(13.))
-                                            .text_color(pal.ink)
-                                            .child(t_en(
-                                                lang,
-                                                "允许 AI 自主判定告警级别",
-                                                "Allow AI to emit alert severity",
-                                            )),
-                                    )
-                                    .child(ui::hint_text(
-                                        t_en(
-                                            lang,
-                                            "开启后 AI 可按严重度输出告警，直接配合「仅异常告警」模式与冷却去重。",
-                                            "Lets AI emit structured alert severity for only-alerts delivery and cooldowns.",
-                                        ),
-                                        &pal,
-                                    )),
-                            )
-                            .child(
-                                ui::switch_control("edit-agent-alert-enabled", alert_on, &pal)
-                                    .on_click(cx.listener(move |this, _ev, _window, cx| {
-                                        if let Some(d) = this.edit_draft.as_mut() {
-                                            if d.bot_id == bot_id_alert {
-                                                if let Some(c) = d.config.as_mut() {
-                                                    c.alert_enabled = !alert_on;
-                                                }
-                                            }
-                                        }
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(12.))
-                            .child(
-                                div()
-                                    .text_size(px(13.))
-                                    .text_color(pal.ink)
-                                    .child(t(lang, "启用跨次记忆与增量对比")),
-                            )
-                            .child(
-                                ui::switch_control("edit-memory-enabled", mem_enabled, &pal)
-                                    .on_click(cx.listener(move |this, _ev, _window, cx| {
-                                        if let Some(d) = this.edit_draft.as_mut() {
-                                            if d.bot_id == bot_id_mem {
-                                                if let Some(c) = d.config.as_mut() {
-                                                    c.memory_enabled = !mem_enabled;
-                                                }
-                                            }
-                                        }
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(12.))
-                            .child(
-                                div()
-                                    .text_size(px(13.))
-                                    .text_color(pal.ink)
-                                    .child(t(lang, "无新增变化时静默通知")),
-                            )
-                            .child(
-                                ui::switch_control("edit-quiet-unchanged", quiet, &pal)
-                                    .on_click(cx.listener(move |this, _ev, _window, cx| {
-                                        if let Some(d) = this.edit_draft.as_mut() {
-                                            if d.bot_id == bot_id_q {
-                                                if let Some(c) = d.config.as_mut() {
-                                                    c.quiet_when_unchanged = !quiet;
-                                                }
-                                            }
-                                        }
-                                        cx.notify();
-                                    })),
-                            ),
-                    );
-                if let Some(mem) = memory {
-                    if !mem.summary_md.trim().is_empty() {
-                        let bot_id_clear = bot_id.clone();
-                        mem_section = mem_section.child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(6.))
-                                .p(px(8.))
-                                .rounded(px(8.))
-                                .border_1()
-                                .border_color(pal.hairline)
-                                .bg(pal.well_bg)
-                                .child(
-                                    div()
-                                        .text_size(px(12.))
-                                        .text_color(pal.ink_secondary)
-                                        .child(format!(
-                                            "当前记忆摘要 ({})",
-                                            mem.updated_at.get(5..16).unwrap_or("").replace('T', " ")
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .font_family(theme::mono_font())
-                                        .text_size(px(12.))
-                                        .text_color(pal.ink)
-                                        .child(mem.summary_md.clone()),
-                                )
-                                .child(
-                                    ui::button(
-                                        "btn-clear-bot-memory",
-                                        t(lang, "清空记忆"),
-                                        &pal,
-                                        ui::BtnKind::Ghost,
-                                        false,
-                                    )
-                                    .h(px(26.))
-                                    .on_click(cx.listener(move |this, _ev, _window, cx| {
-                                        this.bridge.clear_bot_memory(bot_id_clear.clone());
-                                        cx.notify();
-                                    })),
-                                ),
-                        );
-                    }
-                }
-                mem_section = mem_section.child(ui::hint_text(
-                    t_en(
-                        lang,
-                        "暂无历史记忆基线，下次运行成功后自动生成。",
-                        "No baseline memory yet; saved automatically after the next Agent run.",
-                    ),
-                    &pal,
-                ));
-                body = body.child(mem_section);
-            }
-
-            // execution fields
-            let has_exec_source = spec.sources.iter().any(|s| {
-                s.adapter == "agent" || s.adapter == "cli"
+        if has_agent {
+            let rt = bot_cfg.agent_runtime.as_ref().map(LocalModel::from_config).or_else(|| {
+                if !bot_cfg.inherit_agent_runtime { return None; }
+                let runtimes = self.settings.as_ref()?.agent_runtimes.as_slice();
+                let id = if !bot_cfg.agent_runtime_id.is_empty() { &bot_cfg.agent_runtime_id } else { &self.settings.as_ref()?.default_agent_runtime_id };
+                runtimes.iter().find(|r| r.id == *id).or_else(|| runtimes.first())
+                    .map(|r| LocalModel { cli_id: r.cli_id.clone(), command: r.command.clone(), model: r.model.clone() })
             });
-            if has_exec_source {
-                let exec_ui = execution_fields_ui(
-                    self,
-                    &format!("{prefix}exec"),
-                    &bot_cfg.execution,
-                    window,
-                    cx,
-                );
-                body = body.child(
-                    div()
-                        .pb(px(14.))
-                        .mb(px(14.))
-                        .border_b_1()
-                        .border_color(pal.hairline)
-                        .child(exec_ui),
-                );
-            }
-
-            // avatar picker
-            let mut avatar_grid = div().flex().flex_wrap().gap(px(8.));
-            for crew in crate::avatars::CREW_AVATARS {
-                let sid = crew.id.to_string();
-                let active = selected_avatar == sid;
-                let label = if lang == UiLanguage::En {
-                    crew.label_en
-                } else {
-                    crew.label
-                };
-                let bot_id_av = bot_id.clone();
-                avatar_grid = avatar_grid.child(ui::with_tooltip(
-                    div()
-                        .id(SharedString::from(format!("avatar-{}", sid)))
-                        .w(px(58.))
-                        .py(px(7.))
-                        .rounded(px(9.))
-                        .border_1()
-                        .border_color(if active {
-                            pal.ink
-                        } else {
-                            pal.hairline
-                        })
-                        .bg(if active {
-                            pal.active_bg
-                        } else {
-                            pal.canvas_bg
-                        })
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(pal.hover_bg))
-                        .child(ui::avatar(Some(crew.id), 36.))
-                        .on_click(cx.listener(move |this, _ev, _window, cx| {
-                            if let Some(d) = this.edit_draft.as_mut() {
-                                if d.bot_id == bot_id_av {
-                                    d.avatar = sid.clone();
-                                }
-                            }
-                            cx.notify();
-                        })),
-                    label,
-                ));
-            }
-            body = body.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .pb(px(14.))
-                    .mb(px(14.))
-                    .border_b_1()
-                    .border_color(pal.hairline)
-                    .child(
-                        div()
-                            .text_size(px(13.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(pal.ink_muted)
-                            .mb(px(8.))
-                            .child(t(lang, "头像")),
-                    )
-                    .child(avatar_grid),
-            );
-
-            // judge predicates
-            if !has_agent_source {
-                body = body.child(self.render_predicates_section(&bot_id, &spec, &pal, window, cx));
-            }
-
-            // delivery section
-            let delivery_ui = self.render_bot_delivery_fields(&bot_id, &pal, window, cx);
-            body = body.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .pb(px(14.))
-                    .child(delivery_ui),
-            );
+            body = body.child(section_wrap(&pal).gap(px(0.))
+                .child(ui::row_between(8.).mb(px(8.))
+                    .child(section_title(t_en(lang, "本机模型", "Local model"), &pal))
+                    .child(ui::button("refresh-agent-clis", t_en(lang, "重新探测", "Detect again"), &pal, ui::BtnKind::Ghost, self.agent_clis.is_none()).h(px(26.)).px(px(8.))
+                        .on_click(cx.listener(|this, _, _, cx| if this.agent_clis.is_some() { this.refresh_agent_clis(); cx.notify(); }))))
+                .child(model_selector_field(self, "bot-agent", ModelPickerTarget::BotAgent { bot_id: bot_id.clone() }, rt.as_ref(), window, cx)));
         }
 
-        let footer = div()
-            .flex()
-            .flex_col()
-            .gap(px(6.))
-            .px(px(16.))
-            .py(px(10.))
-            .border_t_1()
-            .border_color(pal.hairline)
-            .when(!self.inspector_error.is_empty(), |this| {
-                this.child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(pal.crit)
-                        .child(self.inspector_error.clone()),
-                )
-            })
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(
-                        ui::button(
-                            "discard-draft",
-                            t_en(lang, "放弃草稿", "Discard draft"),
-                            &pal,
-                            ui::BtnKind::Ghost,
-                            false,
-                        )
-                        .flex_1()
-                        .h(px(38.))
-                        .on_click(cx.listener(|this, _ev, _window, cx| {
-                            this.discard_inspector_draft(cx);
-                        })),
-                    )
-                    .child(
-                        ui::button(
-                            "btn-save-bot",
-                            t(lang, "保存配置"),
-                            &pal,
-                            ui::BtnKind::Primary,
-                            false,
-                        )
-                        .flex_1()
-                        .min_h(px(38.))
-                        .rounded(px(13.))
-                        .on_click(cx.listener({
-                            let bot_id = bot_id.clone();
-                            move |this, _ev, window, cx| {
-                                this.save_inspector(&bot_id, window, cx);
-                            }
-                        })),
-                    ),
-            );
+        let adv = self.inspector_advanced_open;
+        body = body.child(ui::hstack(6.).id("insp-advanced-toggle").py(px(6.)).cursor_pointer()
+            .text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(pal.ink_muted)
+            .child(icons::icon(if adv { "chevronDown" } else { "chevronRight" }, 13., pal.ink_muted))
+            .child(t(lang, "高级设置"))
+            .on_click(cx.listener(|this, _, _, cx| { this.inspector_advanced_open = !this.inspector_advanced_open; cx.notify(); })));
 
-        let dragging_inspector =
-            matches!(self.active_drag, Some(ActiveDrag::InspectorWidth { .. }));
-        let resize_handle = div()
-            .id("inspector-resize-handle")
-            .absolute()
-            .left(px(-3.))
-            .top_0()
-            .bottom_0()
-            .w(px(6.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor(CursorStyle::ResizeColumn)
-            .group("insp-resize")
-            .child(
-                div()
-                    .h_full()
-                    .w(px(if dragging_inspector { 2.0 } else { 1.0 }))
-                    .bg(if dragging_inspector {
-                        pal.sky
-                    } else {
-                        crate::theme::clear()
-                    })
-                    .group_hover("insp-resize", move |s| s.w(px(2.0)).bg(pal.sky)),
-            )
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, ev: &gpui::MouseDownEvent, _window, cx| {
-                    if ev.click_count >= 2 {
-                        this.inspector_width = 344.0;
-                        this.prefs.inspector_width = 344.0;
-                        this.save_prefs();
-                        this.active_drag = None;
-                    } else {
-                        this.active_drag = Some(ActiveDrag::InspectorWidth {
-                            start_x: ev.position.x.into(),
-                            start_width: this.inspector_width,
-                        });
-                    }
-                    cx.stop_propagation();
-                    cx.notify();
-                }),
-            );
+        if adv {
+            body = body.child(self.render_chain_section(&bot, &bot_cfg, &pal, cx));
+            if has_agent { body = body.child(self.render_memory_section(&bot_id, &bot_cfg, &pal, cx)); }
+            if spec.sources.iter().any(|s| matches!(s.adapter.as_str(), "agent" | "cli")) {
+                let exec_ui = execution_fields_ui(self, &format!("{prefix}exec"), &bot_cfg.execution, window, cx);
+                body = body.child(section_wrap(&pal).gap(px(0.)).child(exec_ui));
+            }
+            let mut av_grid = div().flex().flex_wrap().gap(px(8.));
+            for crew in crate::avatars::CREW_AVATARS {
+                let (sid, active, bid) = (crew.id.to_string(), selected_avatar == crew.id, bot_id.clone());
+                let lbl = if lang == UiLanguage::En { crew.label_en } else { crew.label };
+                av_grid = av_grid.child(ui::with_tooltip(
+                    div().id(SharedString::from(format!("avatar-{sid}"))).w(px(58.)).py(px(7.)).rounded(px(9.)).border_1()
+                        .border_color(if active { pal.ink } else { pal.hairline }).bg(if active { pal.active_bg } else { pal.canvas_bg })
+                        .flex().items_center().justify_center().cursor_pointer().hover(move |s| s.bg(pal.hover_bg))
+                        .child(ui::avatar(Some(crew.id), 36.))
+                        .on_click(cx.listener(move |this, _, _, cx| { if let Some(d) = edit_draft_mut(this, &bid) { d.avatar = sid.clone(); } cx.notify(); })),
+                    lbl,
+                ));
+            }
+            body = body.child(section_wrap(&pal).child(section_title(t(lang, "头像"), &pal)).child(av_grid));
+            if !has_agent { body = body.child(self.render_predicates_section(&bot_id, &spec, &pal, window, cx)); }
+            let deliv = self.render_bot_delivery_fields(&bot_id, &pal, window, cx);
+            body = body.child(ui::vstack(0.).pb(px(14.)).child(deliv));
+        }
 
-        Some(
-            div()
-                .id("inspector")
-                .relative()
-                .w(px(width))
-                .flex_shrink_0()
-                .h_full()
-                .min_h(px(0.))
-                .bg(pal.inspector_bg)
-                .border_l_1()
-                .border_color(pal.hairline)
-                .flex()
-                .flex_col()
-                .child(header)
-                .child(body.overflow_y_scrollbar().id("insp-body"))
-                .child(footer)
-                .child(resize_handle)
-                .into_any_element(),
-        )
+        let bid_save = bot_id.clone();
+        let footer = ui::vstack(6.).px(px(16.)).py(px(10.)).border_t_1().border_color(pal.hairline)
+            .when(!self.inspector_error.is_empty(), |el| el.child(div().text_size(px(12.)).text_color(pal.crit).child(self.inspector_error.clone())))
+            .child(ui::hstack(8.)
+                .child(ui::button("discard-draft", t_en(lang, "放弃草稿", "Discard draft"), &pal, ui::BtnKind::Ghost, false).flex_1().h(px(38.))
+                    .on_click(cx.listener(|this, _, _, cx| this.discard_inspector_draft(cx))))
+                .child(ui::button("btn-save-bot", t(lang, "保存配置"), &pal, ui::BtnKind::Primary, false).flex_1().min_h(px(38.)).rounded(px(13.))
+                    .on_click(cx.listener(move |this, _, w, cx| this.save_inspector(&bid_save, w, cx)))));
+
+        let dragging = matches!(self.active_drag, Some(ActiveDrag::InspectorWidth { .. }));
+        let handle = div().id("inspector-resize-handle").absolute().left(px(-3.)).top_0().bottom_0().w(px(6.))
+            .flex().items_center().justify_center().cursor(CursorStyle::ResizeColumn).group("insp-resize")
+            .child(div().h_full().w(px(if dragging { 2.0 } else { 1.0 })).bg(if dragging { pal.sky } else { theme::clear() })
+                .group_hover("insp-resize", move |s| s.w(px(2.0)).bg(pal.sky)))
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
+                if ev.click_count >= 2 { this.inspector_width = 344.0; this.prefs.inspector_width = 344.0; this.save_prefs(); this.active_drag = None; }
+                else { this.active_drag = Some(ActiveDrag::InspectorWidth { start_x: ev.position.x.into(), start_width: this.inspector_width }); }
+                cx.stop_propagation(); cx.notify();
+            }));
+
+        Some(div().id("inspector").relative().w(px(self.inspector_width.clamp(280., 640.))).flex_shrink_0().h_full().min_h(px(0.))
+            .bg(pal.inspector_bg).border_l_1().border_color(pal.hairline).flex().flex_col()
+            .child(header).child(body.overflow_y_scrollbar().id("insp-body")).child(footer).child(handle).into_any_element())
     }
 
-    fn render_predicates_section(
-        &mut self,
-        bot_id: &str,
-        spec: &BotSpec,
-        pal: &Palette,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn render_source_card(&mut self, bot_id: &str, i: usize, src: &SourceSpec, pal: &Palette, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let (lang, kind, sp) = (self.language, src.adapter.clone(), format!("insp:{bot_id}:src:{i}:"));
+        let (bid_ad, bid_en, bid_del, enabled) = (bot_id.to_string(), bot_id.to_string(), bot_id.to_string(), src.enabled);
+        let ad_sel = self.select_control(SharedString::from(format!("{sp}adapter-sel")), adapter_label(&kind), move || {
+            ADAPTER_CATALOG.iter().map(|&(id, lbl)| {
+                let bid = bid_ad.clone();
+                dd_opt(id, lbl, move |this, cx| {
+                    this.sync_edit_draft_from_inputs(&bid, cx);
+                    if let Some(s) = edit_draft_mut(this, &bid).and_then(|d| d.spec.as_mut()).and_then(|s| s.sources.get_mut(i)) { s.adapter = id.into(); }
+                    this.remove_inputs_with_prefix(&format!("insp:{bid}:src:{i}:")); cx.notify();
+                })
+            }).collect()
+        }, cx);
+        let mut card = ui::vstack(8.).p(px(10.)).mb(px(8.)).rounded(px(8.)).border_1().border_color(pal.hairline).bg(pal.well_bg)
+            .child(ui::hstack(6.).child(div().flex_1().child(ad_sel))
+                .child(ui::checkbox_control(SharedString::from(format!("{sp}enabled")), enabled, pal, t(lang, "启用"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.sync_edit_draft_from_inputs(&bid_en, cx);
+                        if let Some(s) = edit_draft_mut(this, &bid_en).and_then(|d| d.spec.as_mut()).and_then(|s| s.sources.get_mut(i)) { s.enabled = !enabled; }
+                        cx.notify();
+                    })))
+                .child(ui::icon_button(SharedString::from(format!("{sp}del")), "trash", 13., pal, Some(pal.ink_muted))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.sync_edit_draft_from_inputs(&bid_del, cx);
+                        if let Some(s) = edit_draft_mut(this, &bid_del).and_then(|d| d.spec.as_mut()) { if i < s.sources.len() { s.sources.remove(i); } }
+                        this.remove_inputs_with_prefix(&format!("insp:{bid_del}:")); cx.notify();
+                    }))));
+        if kind == "http-probe" {
+            card = card.child(ui::field_wrap("目标 URL", pal, self.input_widget(&format!("{sp}target"), &src.target, "https://example.com/health", false, 32., window, cx)));
+        }
+        card = card.child(ui::field_wrap(t_en(lang, "检查间隔（秒）", "Check interval (seconds)"), pal, self.input_widget(&format!("{sp}every"), &src.every_seconds.to_string(), "300", false, 32., window, cx)));
+        if kind == "cli" {
+            let cmd = src.params.get("script_command").and_then(Value::as_str).unwrap_or("");
+            let args = json_str_arr(src.params.get("script_args")).join("\n");
+            card = card.child(ui::field_wrap(t_en(lang, "命令或可执行脚本", "Command or executable script"), pal, self.input_widget(&format!("{sp}param:script_command"), cmd, "/path/to/check-backup.sh", false, 32., window, cx)))
+                .child(ui::field_wrap(t_en(lang, "参数（可选，每行一个）", "Arguments (optional, one per line)"), pal, self.textarea_widget(&format!("{sp}param:script_args"), &args, "", 3, window, cx)));
+        } else if let (Some(fields), false) = (fields_by_source(&kind), kind == "http-probe" && src.params.get("targets").and_then(Value::as_array).is_some()) {
+            let coerced = coerce_params(&kind, &src.params);
+            for f in fields {
+                let (key, label) = (format!("{sp}param:{}", f.key), t(lang, f.label));
+                match f.kind {
+                    FieldKind::Checkbox => {
+                        let checked = coerced.get(f.key).and_then(Value::as_bool).unwrap_or(matches!(f.fallback, Some(FieldValue::Bool(true))));
+                        let (bid, fk) = (bot_id.to_string(), f.key.to_string());
+                        card = card.child(ui::checkbox_control(SharedString::from(key), checked, pal, label).on_click(cx.listener(move |this, _, _, cx| {
+                            this.sync_edit_draft_from_inputs(&bid, cx);
+                            if let Some(obj) = edit_draft_mut(this, &bid).and_then(|d| d.spec.as_mut()).and_then(|s| s.sources.get_mut(i)).and_then(|s| s.params.as_object_mut()) {
+                                obj.insert(fk.clone(), Value::Bool(!checked));
+                            }
+                            cx.notify();
+                        })));
+                    }
+                    FieldKind::Number => {
+                        let val = coerced.get(f.key).map(|v| v.as_i64().map(|n| n.to_string()).or_else(|| v.as_f64().map(|n| n.to_string())).unwrap_or_default())
+                            .or_else(|| match f.fallback { Some(FieldValue::Num(n)) => Some(n.to_string()), _ => None }).unwrap_or_default();
+                        card = card.child(ui::field_wrap(label, pal, self.input_widget(&key, &val, "", false, 32., window, cx)));
+                    }
+                    FieldKind::Lines | FieldKind::Arguments | FieldKind::Textarea => {
+                        let val = coerced.get(f.key).map(|v| if v.is_array() { json_str_arr(Some(v)).join("\n") } else { v.as_str().unwrap_or("").into() }).unwrap_or_default();
+                        card = card.child(ui::field_wrap(label, pal, self.textarea_widget(&key, &val, "", 3, window, cx)));
+                    }
+                    FieldKind::Text | FieldKind::Password => {
+                        let val = coerced.get(f.key).and_then(Value::as_str).unwrap_or("").to_string();
+                        card = card.child(ui::field_wrap(label, pal, self.input_widget(&key, &val, "", f.kind == FieldKind::Password, 32., window, cx)));
+                    }
+                }
+            }
+        } else {
+            let raw = serde_json::to_string_pretty(&src.params).unwrap_or_default();
+            card = card.child(ui::field_wrap(t_en(lang, "参数 JSON", "Parameters JSON"), pal, self.textarea_widget(&format!("{sp}params"), &raw, "{}", 4, window, cx)));
+        }
+        card.into_any_element()
+    }
+
+    fn render_chain_section(&mut self, bot: &BotRecord, cfg: &BotConfig, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let (lang, ct, bid) = (self.language, cfg.chain_trigger.clone().unwrap_or_default(), bot.id.clone());
+        let bid_en = bid.clone();
+        let mut sec = section_wrap(pal).child(section_title(t(lang, "协作联动（上游触发）"), pal))
+            .child(ui::switch_row("edit-chain-enabled", t(lang, "由上游 Bot 完成后自动触发"), None, ct.enabled, pal)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(c) = edit_draft_mut(this, &bid_en).and_then(|d| d.config.as_mut()) {
+                        let tr = c.chain_trigger.get_or_insert_with(ChainTrigger::default);
+                        tr.enabled = !ct.enabled;
+                    }
+                    cx.notify();
+                })));
+        if ct.enabled {
+            let eligible: Vec<_> = self.bots.iter().filter(|c| !would_form_chain_cycle(&self.bots, &bot.id, &c.id)).cloned().collect();
+            let up_lbl = if ct.upstream_bot_id.is_empty() { t_en(lang, "选择上游 Bot", "Select upstream Bot") }
+                else { eligible.iter().find(|b| b.id == ct.upstream_bot_id).map(|b| b.name.clone()).unwrap_or_else(|| ct.upstream_bot_id.clone()) };
+            let (bid_up, elig_cb) = (bid.clone(), eligible.clone());
+            let up_sel = self.select_control("edit-chain-upstream", up_lbl, move || {
+                let b0 = bid_up.clone();
+                let mut opts = vec![dd_opt("", t_en(lang, "选择上游 Bot", "Select upstream Bot"), move |this, cx| {
+                    if let Some(t) = edit_draft_mut(this, &b0).and_then(|d| d.config.as_mut()).and_then(|c| c.chain_trigger.as_mut()) { t.upstream_bot_id.clear(); }
+                    cx.notify();
+                })];
+                for b in &elig_cb {
+                    let (id, bid) = (b.id.clone(), bid_up.clone());
+                    opts.push(dd_opt(id.clone(), b.name.clone(), move |this, cx| {
+                        if let Some(t) = edit_draft_mut(this, &bid).and_then(|d| d.config.as_mut()).and_then(|c| c.chain_trigger.as_mut()) { t.upstream_bot_id = id.clone(); }
+                        cx.notify();
+                    }));
+                }
+                opts
+            }, cx);
+            let whens = [
+                ("on_attention", "有异常或需关注时（推荐）"), ("on_success", "仅上游成功完成时（无报错）"),
+                ("on_findings", "有新发现或状态变动时"), ("on_failure", "仅上游失败或部分异常时"), ("always", "上游每次完成后"),
+            ];
+            let cur_when = whens.iter().find(|(k, _)| *k == ct.when).map(|(_, l)| *l).unwrap_or(whens[0].1);
+            let bid_w = bid.clone();
+            let when_sel = self.select_control("edit-chain-when", t(lang, cur_when), move || {
+                whens.into_iter().map(|(v, l)| {
+                    let bid = bid_w.clone();
+                    dd_opt(v, t(lang, l), move |this, cx| {
+                        if let Some(t) = edit_draft_mut(this, &bid).and_then(|d| d.config.as_mut()).and_then(|c| c.chain_trigger.as_mut()) { t.when = v.into(); }
+                        cx.notify();
+                    })
+                }).collect()
+            }, cx);
+            sec = sec.child(ui::field_wrap(t(lang, "上游 Bot"), pal, up_sel)).child(ui::field_wrap(t(lang, "触发条件"), pal, when_sel));
+        }
+        sec.into_any_element()
+    }
+
+    fn render_memory_section(&mut self, bot_id: &str, cfg: &BotConfig, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let lang = self.language;
-        let prefix = format!("insp:{bot_id}:");
-        // metrics list
-        let latest_obs = self
-            .latest_runs
-            .get(bot_id)
-            .and_then(|r| r.output.payload.get("observations"))
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default();
+        let (b1, b2, b3, bc) = (bot_id.to_string(), bot_id.to_string(), bot_id.to_string(), bot_id.to_string());
+        let (alert_on, mem_on, quiet) = (cfg.alert_enabled, cfg.memory_enabled, cfg.quiet_when_unchanged);
+        let mut sec = section_wrap(pal).child(section_title(t_en(lang, "AI 告警判定与跨次记忆", "AI alerts & cross-run memory"), pal))
+            .child(ui::switch_row("edit-agent-alert-enabled", t_en(lang, "允许 AI 自主判定告警级别", "Allow AI to emit alert severity"),
+                Some(t_en(lang, "开启后 AI 可按严重度输出告警，直接配合「仅异常告警」模式与冷却去重。", "Lets AI emit structured alert severity for only-alerts delivery and cooldowns.").into()), alert_on, pal)
+                .on_click(cx.listener(move |this, _, _, cx| { if let Some(c) = edit_draft_mut(this, &b1).and_then(|d| d.config.as_mut()) { c.alert_enabled = !alert_on; } cx.notify(); })))
+            .child(ui::switch_row("edit-memory-enabled", t(lang, "启用跨次记忆与增量对比"), None, mem_on, pal)
+                .on_click(cx.listener(move |this, _, _, cx| { if let Some(c) = edit_draft_mut(this, &b2).and_then(|d| d.config.as_mut()) { c.memory_enabled = !mem_on; } cx.notify(); })))
+            .child(ui::switch_row("edit-quiet-unchanged", t(lang, "无新增变化时静默通知"), None, quiet, pal)
+                .on_click(cx.listener(move |this, _, _, cx| { if let Some(c) = edit_draft_mut(this, &b3).and_then(|d| d.config.as_mut()) { c.quiet_when_unchanged = !quiet; } cx.notify(); })));
+        if let Some(mem) = self.bot_memory_cache.get(bot_id).cloned().flatten().filter(|m| !m.summary_md.trim().is_empty()) {
+            sec = sec.child(ui::vstack(6.).p(px(8.)).rounded(px(8.)).border_1().border_color(pal.hairline).bg(pal.well_bg)
+                .child(div().text_size(px(12.)).text_color(pal.ink_secondary).child(format!("当前记忆摘要 ({})", mem.updated_at.get(5..16).unwrap_or("").replace('T', " "))))
+                .child(div().font_family(theme::mono_font()).text_size(px(12.)).text_color(pal.ink).child(mem.summary_md))
+                .child(ui::button("btn-clear-bot-memory", t(lang, "清空记忆"), pal, ui::BtnKind::Ghost, false).h(px(26.))
+                    .on_click(cx.listener(move |this, _, _, cx| { this.bridge.clear_bot_memory(bc.clone()); cx.notify(); }))));
+        }
+        sec.child(ui::hint_text(t_en(lang, "暂无历史记忆基线，下次运行成功后自动生成。", "No baseline memory yet; saved automatically after the next Agent run."), pal)).into_any_element()
+    }
+
+    fn render_predicates_section(&mut self, bot_id: &str, spec: &BotSpec, pal: &Palette, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let lang = self.language;
+        let latest_obs = self.latest_runs.get(bot_id).and_then(|r| r.output.payload.get("observations")).and_then(Value::as_array).cloned().unwrap_or_default();
         let metric_map = collect_predicate_metrics(spec, &latest_obs, lang);
         let allow_custom = supports_custom_metrics(&spec.sources);
-        let op_labels: [(&str, &str, &str); 8] = [
-            ("gt", ">", ">"),
-            ("gte", "≥", "≥"),
-            ("lt", "<", "<"),
-            ("lte", "≤", "≤"),
-            ("eq", "=", "="),
-            ("ne", "≠", "≠"),
-            ("is_new", "新出现", "New"),
-            ("changed", "有变化", "Changed"),
-        ];
-        let sev_labels: [(&str, &str, &str); 5] = [
-            ("info", "提示", "Info"),
-            ("low", "低", "Low"),
-            ("medium", "中", "Med"),
-            ("high", "高", "High"),
-            ("critical", "严重", "Crit"),
-        ];
-        let mut section = div()
-            .flex()
-            .flex_col()
-            .pb(px(14.))
-            .mb(px(14.))
-            .border_b_1()
-            .border_color(pal.hairline)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .mb(px(8.))
-                    .child(
-                        div()
-                            .text_size(px(13.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(pal.ink_muted)
-                            .child(t_en(lang, "告警条件", "Alert rules")),
-                    )
-                    .child({
-                        let bot_id_add = bot_id.to_string();
-                        let spec_cb = spec.clone();
-                        ui::button(
-                            "btn-add-pred",
-                            t_en(lang, "规则", "Rule"),
-                            pal,
-                            ui::BtnKind::Ghost,
-                            false,
-                        )
-                        .h(px(24.))
-                        .px(px(8.))
-                        .child(icons::icon("plus", 12., pal.ink_secondary))
-                        .on_click(cx.listener(move |this, _ev, _window, cx| {
-                            this.sync_edit_draft_from_inputs(&bot_id_add, cx);
-                            let first_metric = spec_cb
-                                .sources
-                                .iter()
-                                .flat_map(|s| adapter_metrics(&s.adapter).iter().map(|(k, _)| *k))
-                                .next()
-                                .unwrap_or("failed")
-                                .to_string();
-                            if let Some(d) = this.edit_draft.as_mut() {
-                                if d.bot_id == bot_id_add {
-                                    if let Some(s) = d.spec.as_mut() {
-                                        s.judge.predicates.push(Predicate {
-                                            metric: first_metric,
-                                            op: CompareOp::Gt,
-                                            value: 0.0,
-                                            severity: Severity::High,
-                                            require_windows: 1,
-                                            title_template: String::new(),
-                                        });
-                                    }
-                                }
-                            }
-                            cx.notify();
-                        }))
-                    }),
-            );
+        const OPS: [(&str, &str, &str); 8] = [("gt", ">", ">"), ("gte", "≥", "≥"), ("lt", "<", "<"), ("lte", "≤", "≤"), ("eq", "=", "="), ("ne", "≠", "≠"), ("is_new", "新出现", "New"), ("changed", "有变化", "Changed")];
+        const SEVS: [(&str, &str, &str); 5] = [("info", "提示", "Info"), ("low", "低", "Low"), ("medium", "中", "Med"), ("high", "高", "High"), ("critical", "严重", "Crit")];
+
+        let (bid_add, spec_cb) = (bot_id.to_string(), spec.clone());
+        let mut sec = section_wrap(pal).gap(px(0.)).child(ui::row_between(8.).mb(px(8.))
+            .child(section_title(t_en(lang, "告警条件", "Alert rules"), pal))
+            .child(ui::button("btn-add-pred", t_en(lang, "规则", "Rule"), pal, ui::BtnKind::Ghost, false).h(px(24.)).px(px(8.))
+                .child(icons::icon("plus", 12., pal.ink_secondary))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.sync_edit_draft_from_inputs(&bid_add, cx);
+                    let first = spec_cb.sources.iter().flat_map(|s| adapter_metrics(&s.adapter).iter().map(|(k, _)| *k)).next().unwrap_or("failed").into();
+                    if let Some(s) = edit_draft_mut(this, &bid_add).and_then(|d| d.spec.as_mut()) {
+                        s.judge.predicates.push(Predicate { metric: first, op: CompareOp::Gt, value: 0.0, severity: Severity::High, require_windows: 1, title_template: String::new() });
+                    }
+                    cx.notify();
+                }))));
         if spec.judge.predicates.is_empty() {
-            section = section.child(ui::hint_text(
-                t_en(
-                    lang,
-                    "未配置自定义规则，默认规则：失败即判为「高」。",
-                    "No custom rules. Default: failures alert as High.",
-                ),
-                pal,
-            ));
+            sec = sec.child(ui::hint_text(t_en(lang, "未配置自定义规则，默认规则：失败即判为「高」。", "No custom rules. Default: failures alert as High."), pal));
         }
         for (i, p) in spec.judge.predicates.iter().enumerate() {
-            let pred_prefix = format!("{prefix}pred:{i}:");
-            let custom_key = format!("{pred_prefix}metric_custom");
+            let pp = format!("insp:{bot_id}:pred:{i}:");
+            let ck = format!("{pp}metric_custom");
             let use_custom = p.metric == CUSTOM_METRIC_SENTINEL || p.metric.trim().is_empty();
-            let current_metric_label = metric_map
-                .iter()
-                .find(|(k, _)| k == &p.metric)
-                .map(|(_, l)| l.clone())
-                .unwrap_or_else(|| p.metric.clone());
-            let metric_control: AnyElement = if !use_custom {
-                let bot_id_m = bot_id.to_string();
-                let mm = metric_map.clone();
-                let custom_key_m = custom_key.clone();
-                self.select_control(
-                    SharedString::from(format!("{pred_prefix}metric")),
-                    current_metric_label,
-                    move || {
-                        build_metric_dropdown_options(
-                            &mm,
-                            &bot_id_m,
-                            i,
-                            &custom_key_m,
-                            allow_custom,
-                            lang,
-                        )
-                    },
-                    cx,
-                )
-                .h(px(30.))
-                .py(px(0.))
-                .into_any_element()
+            let metric_ctrl: AnyElement = if !use_custom {
+                let lbl = metric_map.iter().find(|(k, _)| k == &p.metric).map(|(_, l)| l.clone()).unwrap_or_else(|| p.metric.clone());
+                let (bid, mm, ck2) = (bot_id.to_string(), metric_map.clone(), ck.clone());
+                self.select_control(SharedString::from(format!("{pp}metric")), lbl, move || build_metric_dropdown_options(&mm, &bid, i, &ck2, allow_custom, lang), cx).h(px(30.)).py(px(0.)).into_any_element()
             } else {
-                let bot_id_list = bot_id.to_string();
-                let mm_list = metric_map.clone();
-                let custom_key_list = custom_key.clone();
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.))
-                    .w_full()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .child(self.input_widget(
-                                &custom_key,
-                                "",
-                                &t_en(lang, "如 disk_pct", "e.g. disk_pct"),
-                                false,
-                                28.,
-                                window,
-                                cx,
-                            )),
-                    )
+                let (bid, mm, ck2) = (bot_id.to_string(), metric_map.clone(), ck.clone());
+                ui::hstack(4.).w_full()
+                    .child(div().flex_1().min_w(px(0.)).child(self.input_widget(&ck, "", &t_en(lang, "如 disk_pct", "e.g. disk_pct"), false, 28., window, cx)))
                     .child(ui::with_tooltip(
-                        div()
-                            .id(SharedString::from(format!("{pred_prefix}metric_list")))
-                            .w(px(28.))
-                            .h(px(30.))
-                            .flex_shrink_0()
-                            .rounded(px(7.))
-                            .border_1()
-                            .border_color(pal.hairline_strong)
-                            .bg(pal.canvas_bg)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .hover(move |s| s.border_color(pal.ink_muted))
-                            .child(icons::icon("chevronDown", 14., pal.ink_muted))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, ev: &gpui::MouseDownEvent, _window, cx| {
-                                    let x: f32 = ev.position.x.into();
-                                    let y: f32 = ev.position.y.into();
-                                    let options = build_metric_dropdown_options(
-                                        &mm_list,
-                                        &bot_id_list,
-                                        i,
-                                        &custom_key_list,
-                                        allow_custom,
-                                        lang,
-                                    );
-                                    this.open_dropdown(x, y, options);
-                                    cx.stop_propagation();
-                                    cx.notify();
-                                }),
-                            ),
-                        t_en(lang, "从列表选择指标", "Choose from metric list"),
-                    ))
-                    .into_any_element()
-            };
-            let op_label = op_labels
-                .iter()
-                .find(|(k, _, _)| p.op.op_matches(k))
-                .map(|(_, zh, en)| if lang == UiLanguage::En { *en } else { *zh })
-                .unwrap_or(">");
-            let bot_id_op = bot_id.to_string();
-            let op_select = self
-                .select_control(
-                    SharedString::from(format!("{pred_prefix}op")),
-                    op_label,
-                    move || {
-                        op_labels
-                            .iter()
-                            .map(|(value, zh, en)| {
-                                let op = match *value {
-                                    "gte" => CompareOp::Gte,
-                                    "lt" => CompareOp::Lt,
-                                    "lte" => CompareOp::Lte,
-                                    "eq" => CompareOp::Eq,
-                                    "ne" => CompareOp::Ne,
-                                    "is_new" => CompareOp::IsNew,
-                                    "changed" => CompareOp::Changed,
-                                    _ => CompareOp::Gt,
-                                };
-                                let bot_id_cb = bot_id_op.clone();
-                                crate::state::DropdownOption {
-                                    value: (*value).to_string(),
-                                    label: if lang == UiLanguage::En { *en } else { *zh }
-                                        .to_string(),
-                                    on_select: std::rc::Rc::new(move |this: &mut AppState, cx| {
-                                        if let Some(d) = this.edit_draft.as_mut() {
-                                            if d.bot_id == bot_id_cb {
-                                                if let Some(s) = d.spec.as_mut() {
-                                                    if let Some(p) = s.judge.predicates.get_mut(i) {
-                                                        p.op = op;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        cx.notify();
-                                    }),
-                                }
-                            })
-                            .collect()
-                    },
-                    cx,
-                )
-                .h(px(30.))
-                .py(px(0.));
-            let sev_label = sev_labels
-                .iter()
-                .find(|(k, _, _)| *k == p.severity.as_str())
-                .map(|(_, zh, en)| if lang == UiLanguage::En { *en } else { *zh })
-                .unwrap_or("Medium");
-            let bot_id_sev = bot_id.to_string();
-            let sev_select = self
-                .select_control(
-                    SharedString::from(format!("{pred_prefix}sev")),
-                    sev_label,
-                    move || {
-                        sev_labels
-                            .iter()
-                            .map(|(value, zh, en)| {
-                                let severity = Severity::parse(value);
-                                let bot_id_cb = bot_id_sev.clone();
-                                crate::state::DropdownOption {
-                                    value: (*value).to_string(),
-                                    label: if lang == UiLanguage::En { *en } else { *zh }
-                                        .to_string(),
-                                    on_select: std::rc::Rc::new(move |this: &mut AppState, cx| {
-                                        if let Some(d) = this.edit_draft.as_mut() {
-                                            if d.bot_id == bot_id_cb {
-                                                if let Some(s) = d.spec.as_mut() {
-                                                    if let Some(p) = s.judge.predicates.get_mut(i) {
-                                                        p.severity = severity;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        cx.notify();
-                                    }),
-                                }
-                            })
-                            .collect()
-                    },
-                    cx,
-                )
-                .h(px(30.))
-                .py(px(0.));
-            let no_threshold = matches!(p.op, CompareOp::IsNew | CompareOp::Changed);
-            let value_input = self.input_widget(
-                &format!("{pred_prefix}value"),
-                &p.value.to_string(),
-                "0",
-                false,
-                28.,
-                window,
-                cx,
-            );
-            let windows_input = self.input_widget(
-                &format!("{pred_prefix}windows"),
-                &p.require_windows.to_string(),
-                "1",
-                false,
-                28.,
-                window,
-                cx,
-            );
-            let bot_id_del = bot_id.to_string();
-            let mut card = div()
-                .flex()
-                .flex_col()
-                .gap(px(6.))
-                .p(px(8.))
-                .mb(px(8.))
-                .rounded(px(8.))
-                .border_1()
-                .border_color(pal.hairline)
-                .bg(pal.well_bg)
-                .child(
-                    div()
-                        .flex()
-                        .items_end()
-                        .gap(px(6.))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .flex()
-                                .flex_col()
-                                .gap(px(3.))
-                                .child(
-                                    div()
-                                        .text_size(px(11.))
-                                        .text_color(pal.ink_muted)
-                                        .child(t(lang, "指标")),
-                                )
-                                .child(metric_control),
-                        )
-                        .child(
-                            div()
-                                .w(px(76.))
-                                .flex()
-                                .flex_col()
-                                .gap(px(3.))
-                                .child(
-                                    div()
-                                        .text_size(px(11.))
-                                        .text_color(pal.ink_muted)
-                                        .child(t_en(lang, "条件", "Condition")),
-                                )
-                                .child(op_select),
-                        )
-                        .child(
-                            ui::icon_button(
-                                SharedString::from(format!("{pred_prefix}del")),
-                                "trash",
-                                13.,
-                                pal,
-                                Some(pal.ink_muted),
-                            )
-                            .h(px(30.))
-                            .on_click(cx.listener(move |this, _ev, _window, cx| {
-                                this.sync_edit_draft_from_inputs(&bot_id_del, cx);
-                                if let Some(d) = this.edit_draft.as_mut() {
-                                    if d.bot_id == bot_id_del {
-                                        if let Some(s) = d.spec.as_mut() {
-                                            if i < s.judge.predicates.len() {
-                                                s.judge.predicates.remove(i);
-                                            }
-                                        }
-                                    }
-                                }
-                                this.remove_inputs_with_prefix(&format!(
-                                    "insp:{bot_id_del}:pred:"
-                                ));
-                                cx.notify();
+                        div().id(SharedString::from(format!("{pp}metric_list"))).w(px(28.)).h(px(30.)).flex_shrink_0().rounded(px(7.))
+                            .border_1().border_color(pal.hairline_strong).bg(pal.canvas_bg).flex().items_center().justify_center().cursor_pointer()
+                            .hover(move |s| s.border_color(pal.ink_muted)).child(icons::icon("chevronDown", 14., pal.ink_muted))
+                            .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                this.open_dropdown(ev.position.x.into(), ev.position.y.into(), build_metric_dropdown_options(&mm, &bid, i, &ck2, allow_custom, lang));
+                                cx.stop_propagation(); cx.notify();
                             })),
-                        ),
-                );
-            let secondary = div()
-                .flex()
-                .gap(px(6.))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .flex()
-                        .flex_col()
-                        .gap(px(3.))
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(pal.ink_muted)
-                                .child(t(lang, "阈值")),
-                        )
-                        .child(div().when(no_threshold, |d| d.opacity(0.45)).child(value_input)),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .flex()
-                        .flex_col()
-                        .gap(px(3.))
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(pal.ink_muted)
-                                .child(t(lang, "级别")),
-                        )
-                        .child(sev_select),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .flex()
-                        .flex_col()
-                        .gap(px(3.))
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(pal.ink_muted)
-                                .child(t_en(lang, "连续次数", "Consecutive")),
-                        )
-                        .child(windows_input),
-                );
-            card = card.child(secondary);
-            section = section.child(card);
+                        t_en(lang, "从列表选择指标", "Choose from metric list"),
+                    )).into_any_element()
+            };
+            let op_lbl = OPS.iter().find(|(k, _, _)| p.op.op_matches(k)).map(|(_, z, e)| if lang == UiLanguage::En { *e } else { *z }).unwrap_or(">");
+            let bid_op = bot_id.to_string();
+            let op_sel = self.select_control(SharedString::from(format!("{pp}op")), op_lbl, move || OPS.iter().map(|&(v, z, e)| {
+                let op = match v { "gte" => CompareOp::Gte, "lt" => CompareOp::Lt, "lte" => CompareOp::Lte, "eq" => CompareOp::Eq, "ne" => CompareOp::Ne, "is_new" => CompareOp::IsNew, "changed" => CompareOp::Changed, _ => CompareOp::Gt };
+                let bid = bid_op.clone();
+                dd_opt(v, if lang == UiLanguage::En { e } else { z }, move |this, cx| { if let Some(p) = edit_pred_mut(this, &bid, i) { p.op = op; } cx.notify(); })
+            }).collect(), cx).h(px(30.)).py(px(0.));
+            let sev_lbl = SEVS.iter().find(|(k, _, _)| *k == p.severity.as_str()).map(|(_, z, e)| if lang == UiLanguage::En { *e } else { *z }).unwrap_or("Medium");
+            let bid_sv = bot_id.to_string();
+            let sev_sel = self.select_control(SharedString::from(format!("{pp}sev")), sev_lbl, move || SEVS.iter().map(|&(v, z, e)| {
+                let (sev, bid) = (Severity::parse(v), bid_sv.clone());
+                dd_opt(v, if lang == UiLanguage::En { e } else { z }, move |this, cx| { if let Some(p) = edit_pred_mut(this, &bid, i) { p.severity = sev; } cx.notify(); })
+            }).collect(), cx).h(px(30.)).py(px(0.));
+            let no_th = matches!(p.op, CompareOp::IsNew | CompareOp::Changed);
+            let val_in = self.input_widget(&format!("{pp}value"), &p.value.to_string(), "0", false, 28., window, cx);
+            let win_in = self.input_widget(&format!("{pp}windows"), &p.require_windows.to_string(), "1", false, 28., window, cx);
+            let bid_del = bot_id.to_string();
+            sec = sec.child(ui::vstack(6.).p(px(8.)).mb(px(8.)).rounded(px(8.)).border_1().border_color(pal.hairline).bg(pal.well_bg)
+                .child(div().flex().items_end().gap(px(6.))
+                    .child(mini_field(t(lang, "指标"), pal, metric_ctrl))
+                    .child(mini_field(t_en(lang, "条件", "Condition"), pal, op_sel).flex_none().w(px(76.)))
+                    .child(ui::icon_button(SharedString::from(format!("{pp}del")), "trash", 13., pal, Some(pal.ink_muted)).h(px(30.))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.sync_edit_draft_from_inputs(&bid_del, cx);
+                            if let Some(s) = edit_draft_mut(this, &bid_del).and_then(|d| d.spec.as_mut()) { if i < s.judge.predicates.len() { s.judge.predicates.remove(i); } }
+                            this.remove_inputs_with_prefix(&format!("insp:{bid_del}:pred:")); cx.notify();
+                        }))))
+                .child(ui::hstack(6.)
+                    .child(mini_field(t(lang, "阈值"), pal, div().when(no_th, |d| d.opacity(0.45)).child(val_in)))
+                    .child(mini_field(t(lang, "级别"), pal, sev_sel))
+                    .child(mini_field(t_en(lang, "连续次数", "Consecutive"), pal, win_in))));
         }
-        section.into_any_element()
+        sec.into_any_element()
     }
 }
 
-fn bot_uses_agent(bot: &BotRecord, spec: &BotSpec) -> bool {
-    normalize_bot_type(&bot.bot_type) == "agent_task"
-        || spec.sources.iter().any(|s| s.adapter == "agent")
-}
-
-trait CompareOpExt {
-    fn op_matches(&self, raw: &str) -> bool;
-}
+trait CompareOpExt { fn op_matches(&self, raw: &str) -> bool; }
 impl CompareOpExt for CompareOp {
     fn op_matches(&self, raw: &str) -> bool {
-        matches!(
-            (self, raw),
-            (CompareOp::Gt, "gt")
-                | (CompareOp::Gte, "gte")
-                | (CompareOp::Lt, "lt")
-                | (CompareOp::Lte, "lte")
-                | (CompareOp::Eq, "eq")
-                | (CompareOp::Ne, "ne")
-                | (CompareOp::IsNew, "is_new")
-                | (CompareOp::Changed, "changed")
-        )
+        matches!((self, raw), (CompareOp::Gt, "gt") | (CompareOp::Gte, "gte") | (CompareOp::Lt, "lt") | (CompareOp::Lte, "lte") | (CompareOp::Eq, "eq") | (CompareOp::Ne, "ne") | (CompareOp::IsNew, "is_new") | (CompareOp::Changed, "changed"))
     }
 }
 
-fn set_source_params_from_inputs(
-    app: &AppState,
-    cx: &gpui::App,
-    src_prefix: &str,
-    kind: &str,
-    params: &mut serde_json::Value,
-    previous_params: Option<&serde_json::Value>,
-    _judge: &JudgeSpec,
-) {
-    let _ = previous_params;
+fn set_source_params_from_inputs(app: &AppState, cx: &gpui::App, sp: &str, kind: &str, params: &mut Value) {
     if let Some(fields) = fields_by_source(kind) {
-        for field in fields {
-            let key = format!("{src_prefix}param:{}", field.key);
-            if !app.inputs.contains_key(&key) {
-                continue;
-            }
+        for f in fields {
+            let key = format!("{sp}param:{}", f.key);
+            if !app.inputs.contains_key(&key) { continue; }
             let raw = app.input_value(&key, cx);
-            match field.kind {
+            let Some(obj) = params.as_object_mut() else { continue };
+            match f.kind {
                 FieldKind::Checkbox => {}
-                FieldKind::Number => {
-                    if let Some(obj) = params.as_object_mut() {
-                        if raw.trim().is_empty() {
-                            obj.remove(field.key);
-                        } else if let Ok(n) = raw.trim().parse::<f64>() {
-                            let clamped = crate::bot_fields::clamp_number(field, n);
-                            obj.insert(field.key.to_string(), serde_json::json!(clamped));
-                        } else {
-                            obj.remove(field.key);
-                        }
-                    }
-                }
-                FieldKind::Lines => {
-                    let lines: Vec<String> = raw
-                        .split('\n')
-                        .map(|v| v.trim().to_string())
-                        .filter(|v| !v.is_empty())
-                        .collect();
-                    if let Some(obj) = params.as_object_mut() {
-                        obj.insert(field.key.to_string(), serde_json::json!(lines));
-                    }
-                }
+                FieldKind::Number => match raw.trim().parse::<f64>().ok() {
+                    Some(n) if !raw.trim().is_empty() => { obj.insert(f.key.into(), json!(crate::bot_fields::clamp_number(f, n))); }
+                    _ => { obj.remove(f.key); }
+                },
+                FieldKind::Lines => { obj.insert(f.key.into(), json!(raw.split('\n').map(str::trim).filter(|v| !v.is_empty()).collect::<Vec<_>>())); }
                 FieldKind::Arguments => {
-                    let prev = params
-                        .get(field.key)
-                        .and_then(|v| v.as_array())
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|v| v.as_str().map(str::to_string))
-                                .collect::<Vec<_>>()
-                        });
-                    let prev_text = prev.as_ref().map(|a| a.join("\n"));
-                    let cmd = if field.key == "script_args" {
-                        params
-                            .get("script_command")
-                            .and_then(|v| v.as_str())
-                            .map(str::to_string)
-                    } else {
-                        None
-                    };
-                    let parsed = parse_arguments_text(
-                        &raw,
-                        prev.as_deref(),
-                        prev_text.as_deref(),
-                        cmd.as_deref(),
-                    );
-                    if let Some(obj) = params.as_object_mut() {
-                        obj.insert(
-                            field.key.to_string(),
-                            serde_json::to_value(parsed).unwrap_or(serde_json::Value::Null),
-                        );
-                    }
+                    let prev = json_str_arr(obj.get(f.key));
+                    let cmd = (f.key == "script_args").then(|| obj.get("script_command").and_then(Value::as_str)).flatten();
+                    obj.insert(f.key.into(), json!(parse_arguments_text(&raw, Some(&prev), Some(&prev.join("\n")), cmd)));
                 }
-                FieldKind::Text | FieldKind::Textarea | FieldKind::Password => {
-                    if let Some(obj) = params.as_object_mut() {
-                        obj.insert(
-                            field.key.to_string(),
-                            serde_json::Value::String(raw.trim().to_string()),
-                        );
-                    }
-                }
+                FieldKind::Text | FieldKind::Textarea | FieldKind::Password => { obj.insert(f.key.into(), Value::String(raw.trim().into())); }
             }
         }
     }
-    // CLI steps
-    let step_re = format!("{src_prefix}step:");
-    let step_keys: Vec<String> = app
-        .inputs
-        .keys()
-        .filter(|k| k.starts_with(&step_re))
-        .cloned()
-        .collect();
-    if !step_keys.is_empty() {
-        let mut max_idx = 0usize;
-        for k in &step_keys {
-            if let Some(rest) = k.strip_prefix(&step_re) {
-                if let Some(n) = rest.split(':').next().and_then(|n| n.parse::<usize>().ok()) {
-                    max_idx = max_idx.max(n + 1);
-                }
-            }
-        }
-        let prev_steps = params
-            .get("steps")
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default();
-        let mut steps = Vec::new();
-        for n in 0..max_idx {
-            let args_key = format!("{step_re}{n}:args");
-            let timeout_key = format!("{step_re}{n}:timeout");
-            if !app.inputs.contains_key(&args_key) && !app.inputs.contains_key(&timeout_key) {
-                if let Some(prev) = prev_steps.get(n) {
-                    steps.push(prev.clone());
-                }
-                continue;
-            }
-            let prev = prev_steps.get(n).cloned().unwrap_or(serde_json::json!({}));
-            let prev_steps_arr = prev_steps.get(n).and_then(|v| v.get("args")).and_then(|v| v.as_array()).map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(str::to_string))
-                    .collect::<Vec<_>>()
-            });
-            let prev_text = prev_steps_arr.as_ref().map(|a| a.join("\n"));
-            let args = if app.inputs.contains_key(&args_key) {
-                let raw = app.input_value(&args_key, cx);
-                parse_arguments_text(&raw, prev_steps_arr.as_deref(), prev_text.as_deref(), None)
-            } else {
-                prev.get("args")
-                    .and_then(|v| v.as_array())
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|v| v.as_str().map(str::to_string))
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            };
-            let timeout = if app.inputs.contains_key(&timeout_key) {
-                let raw = app.input_value(&timeout_key, cx);
-                raw.trim()
-                    .parse::<i64>()
-                    .ok()
-                    .map(|v| v.clamp(1, 86_400))
-            } else {
-                prev.get("timeout_seconds").and_then(|v| v.as_i64())
-            };
-            steps.push(serde_json::json!({
-                "tool_id": prev.get("tool_id").and_then(|v| v.as_str()).unwrap_or(""),
-                "args": args,
-                "timeout_seconds": timeout,
-                "accept_nonzero": prev.get("accept_nonzero").and_then(|v| v.as_bool()).unwrap_or(false),
-            }));
-        }
-        if let Some(obj) = params.as_object_mut() {
-            obj.insert("steps".to_string(), serde_json::Value::Array(steps));
-        }
-    }
+    let step_re = format!("{sp}step:");
+    let max_idx = app.inputs.keys().filter_map(|k| k.strip_prefix(&step_re)?.split(':').next()?.parse::<usize>().ok()).map(|n| n + 1).max().unwrap_or(0);
+    if max_idx == 0 { return; }
+    let prev_steps = params.get("steps").and_then(Value::as_array).cloned().unwrap_or_default();
+    let steps: Vec<Value> = (0..max_idx).filter_map(|n| {
+        let (ak, tk) = (format!("{step_re}{n}:args"), format!("{step_re}{n}:timeout"));
+        let prev = prev_steps.get(n).cloned().unwrap_or_else(|| json!({}));
+        if !app.inputs.contains_key(&ak) && !app.inputs.contains_key(&tk) { return prev_steps.get(n).cloned(); }
+        let pa = json_str_arr(prev.get("args"));
+        let args = if app.inputs.contains_key(&ak) { parse_arguments_text(&app.input_value(&ak, cx), Some(&pa), Some(&pa.join("\n")), None) } else { pa };
+        let timeout = if app.inputs.contains_key(&tk) { app.input_value(&tk, cx).trim().parse::<i64>().ok().map(|v| v.clamp(1, 86_400)) } else { prev.get("timeout_seconds").and_then(Value::as_i64) };
+        Some(json!({ "tool_id": prev.get("tool_id").and_then(Value::as_str).unwrap_or(""), "args": args, "timeout_seconds": timeout, "accept_nonzero": prev.get("accept_nonzero").and_then(Value::as_bool).unwrap_or(false) }))
+    }).collect();
+    if let Some(obj) = params.as_object_mut() { obj.insert("steps".into(), Value::Array(steps)); }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn source_with_adapter(adapter: &str) -> SourceSpec {
-        SourceSpec {
-            adapter: adapter.to_string(),
-            ..Default::default()
-        }
-    }
-
+    fn source_with_adapter(adapter: &str) -> SourceSpec { SourceSpec { adapter: adapter.into(), ..Default::default() } }
     fn predicate_with_metric(metric: &str) -> Predicate {
-        Predicate {
-            metric: metric.to_string(),
-            op: CompareOp::Gt,
-            value: 0.0,
-            severity: Severity::High,
-            require_windows: 1,
-            title_template: String::new(),
-        }
+        Predicate { metric: metric.into(), op: CompareOp::Gt, value: 0.0, severity: Severity::High, require_windows: 1, title_template: String::new() }
     }
 
     #[test]
@@ -2289,72 +661,36 @@ mod tests {
         assert!(!supports_custom_metrics(&[]));
         assert!(!supports_custom_metrics(&[source_with_adapter("http-probe")]));
         assert!(supports_custom_metrics(&[source_with_adapter("cli")]));
-        assert!(supports_custom_metrics(&[
-            source_with_adapter("http-probe"),
-            source_with_adapter("cli"),
-        ]));
+        assert!(supports_custom_metrics(&[source_with_adapter("http-probe"), source_with_adapter("cli")]));
     }
 
     #[test]
     fn collect_predicate_metrics_merges_builtin_observed_and_saved_without_duplicates() {
-        let mut spec = BotSpec {
-            sources: vec![source_with_adapter("cli")],
-            ..Default::default()
-        };
+        let mut spec = BotSpec { sources: vec![source_with_adapter("cli")], ..Default::default() };
         spec.judge.predicates = vec![
-            predicate_with_metric("disk_pct"),
-            predicate_with_metric("queue_len"),
-            predicate_with_metric(CUSTOM_METRIC_SENTINEL),
-            predicate_with_metric("  "),
+            predicate_with_metric("disk_pct"), predicate_with_metric("queue_len"),
+            predicate_with_metric(CUSTOM_METRIC_SENTINEL), predicate_with_metric("  "),
             predicate_with_metric("failed"),
         ];
-        let latest_obs = vec![serde_json::json!({
-            "payload": {
-                "custom_metrics": ["disk_pct", "api.p99", "", "exit_code"]
-            }
-        })];
-
+        let latest_obs = vec![json!({ "payload": { "custom_metrics": ["disk_pct", "api.p99", "", "exit_code"] } })];
         let metrics = collect_predicate_metrics(&spec, &latest_obs, UiLanguage::Zh);
         let keys: Vec<&str> = metrics.iter().map(|(k, _)| k.as_str()).collect();
-        assert_eq!(
-            keys,
-            vec!["failed", "exit_code", "duration_ms", "disk_pct", "api.p99", "queue_len"]
-        );
+        assert_eq!(keys, vec!["failed", "exit_code", "duration_ms", "disk_pct", "api.p99", "queue_len"]);
         assert_eq!(metrics[3].1, "自定义 · disk_pct");
         assert_eq!(metrics[4].1, "自定义 · api.p99");
         assert_eq!(metrics[5].1, "自定义 · queue_len");
-
-        let en_metrics = collect_predicate_metrics(&spec, &latest_obs, UiLanguage::En);
-        assert_eq!(en_metrics[3].1, "Custom · disk_pct");
+        assert_eq!(collect_predicate_metrics(&spec, &latest_obs, UiLanguage::En)[3].1, "Custom · disk_pct");
     }
 
     #[test]
     fn resolve_predicate_metric_ignores_stale_custom_input_and_tracks_incomplete() {
-        assert_eq!(
-            resolve_predicate_metric("failed", Some("old_custom")),
-            ("failed".to_string(), false)
-        );
-        assert_eq!(
-            resolve_predicate_metric(CUSTOM_METRIC_SENTINEL, Some(" disk_pct ")),
-            ("disk_pct".to_string(), true)
-        );
-        assert_eq!(
-            resolve_predicate_metric(CUSTOM_METRIC_SENTINEL, Some("   ")),
-            (CUSTOM_METRIC_SENTINEL.to_string(), false)
-        );
-        assert_eq!(
-            resolve_predicate_metric(CUSTOM_METRIC_SENTINEL, None),
-            (CUSTOM_METRIC_SENTINEL.to_string(), false)
-        );
-        assert_eq!(
-            resolve_predicate_metric("", Some("latency_p95")),
-            ("latency_p95".to_string(), true)
-        );
-
+        assert_eq!(resolve_predicate_metric("failed", Some("old_custom")), ("failed".into(), false));
+        assert_eq!(resolve_predicate_metric(CUSTOM_METRIC_SENTINEL, Some(" disk_pct ")), ("disk_pct".into(), true));
+        assert_eq!(resolve_predicate_metric(CUSTOM_METRIC_SENTINEL, Some("   ")), (CUSTOM_METRIC_SENTINEL.into(), false));
+        assert_eq!(resolve_predicate_metric(CUSTOM_METRIC_SENTINEL, None), (CUSTOM_METRIC_SENTINEL.into(), false));
+        assert_eq!(resolve_predicate_metric("", Some("latency_p95")), ("latency_p95".into(), true));
         assert!(!has_incomplete_predicate_metric(&[predicate_with_metric("failed")]));
-        assert!(has_incomplete_predicate_metric(&[predicate_with_metric(
-            CUSTOM_METRIC_SENTINEL
-        )]));
+        assert!(has_incomplete_predicate_metric(&[predicate_with_metric(CUSTOM_METRIC_SENTINEL)]));
         assert!(has_incomplete_predicate_metric(&[predicate_with_metric("  ")]));
     }
 }

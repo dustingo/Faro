@@ -30,16 +30,6 @@ pub fn vstack(gap: f32) -> Div { div().flex().flex_col().gap(px(gap)) }
 pub fn row_between(gap: f32) -> Div { div().flex().items_center().justify_between().gap(px(gap)) }
 pub fn divider(p: &Palette) -> Div { div().h(px(1.)).w_full().bg(p.hairline) }
 
-pub fn card_box(p: &Palette) -> Div {
-    div().rounded(px(12.)).border_1().border_color(p.hairline).bg(p.sheet_bg)
-}
-
-pub fn section_card(title: impl Into<SharedString>, p: &Palette, body: impl IntoElement) -> Div {
-    card_box(p).p(px(16.)).flex().flex_col().gap(px(10.))
-        .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(p.ink).child(title.into()))
-        .child(body)
-}
-
 pub fn status_dot(size: f32, color: Rgba) -> Div {
     div().size(px(size)).rounded(px(size * 0.5)).flex_shrink_0().bg(color)
 }
@@ -137,46 +127,6 @@ pub fn switch_row(
             .child(div().absolute().left(px(if on { 16.0 } else { 2.0 })).top(px(2.))
                 .size(px(14.)).rounded(px(7.))
                 .bg(if on { p.canvas_bg } else { p.ink_secondary })))
-}
-
-pub fn segmented_bar(
-    id_prefix: &'static str,
-    items: &[(impl Into<SharedString> + Clone, bool)],
-    p: &Palette,
-) -> Div {
-    let mut bar = hstack(2.).p(px(2.)).rounded(px(8.)).bg(p.well_bg).border_1().border_color(p.hairline);
-    for (i, (label, active)) in items.iter().enumerate() {
-        bar = bar.child(
-            div().id((id_prefix, i)).px(px(10.)).py(px(4.)).rounded(px(6.))
-                .text_size(px(12.5)).cursor_pointer().whitespace_nowrap()
-                .bg(if *active { p.sheet_bg } else { theme::clear() })
-                .text_color(if *active { p.ink } else { p.ink_secondary })
-                .font_weight(if *active { FontWeight::MEDIUM } else { FontWeight::NORMAL })
-                .child(label.clone().into()),
-        );
-    }
-    bar
-}
-
-pub fn modal_shell(
-    id: impl Into<ElementId>,
-    title: impl Into<SharedString>,
-    width: f32,
-    p: &Palette,
-    body: AnyElement,
-    footer: Option<AnyElement>,
-) -> AnyElement {
-    let mut card = div().w(px(width)).max_w(relative(0.92)).rounded(px(14.))
-        .border_1().border_color(p.sheet_border).bg(p.sheet_elevated).shadow_lg()
-        .overflow_hidden().occlude()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .child(row_between(8.).px(px(18.)).py(px(13.)).border_b_1().border_color(p.hairline)
-            .child(div().text_size(px(14.5)).font_weight(FontWeight::SEMIBOLD).text_color(p.ink).child(title.into())))
-        .child(div().p(px(18.)).child(body));
-    if let Some(f) = footer {
-        card = card.child(hstack(8.).justify_end().px(px(18.)).py(px(12.)).border_t_1().border_color(p.hairline).child(f));
-    }
-    animate_modal_card(id, card.into_any_element())
 }
 
 pub fn checkbox_control(
@@ -285,26 +235,6 @@ impl AppState {
     ) -> AnyElement {
         let entity = self.single_input(key, default_value, placeholder, masked, window, cx);
         render_input_ref(&InputRef::Single(entity), theme::palette(self.theme), height)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn input_field(
-        &mut self, label: impl Into<SharedString>, key: &str, default_value: &str,
-        placeholder: &str, masked: bool, window: &mut Window, cx: &mut Context<Self>,
-    ) -> Div {
-        let pal = *theme::palette(self.theme);
-        let control = self.input_widget(key, default_value, placeholder, masked, 34., window, cx);
-        field_wrap(label, &pal, control)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn textarea_field(
-        &mut self, label: impl Into<SharedString>, key: &str, default_value: &str,
-        placeholder: &str, rows: usize, window: &mut Window, cx: &mut Context<Self>,
-    ) -> Div {
-        let pal = *theme::palette(self.theme);
-        let control = self.textarea_widget(key, default_value, placeholder, rows, window, cx);
-        field_wrap(label, &pal, control)
     }
 
     pub fn textarea_widget(
