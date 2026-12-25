@@ -220,7 +220,7 @@ impl Database {
         }
         let conn = Connection::open(&path).with_context(|| format!("failed to open sqlite db {}", path.display()))?;
         conn.busy_timeout(Duration::from_secs(5))?;
-        conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA secure_delete=OFF; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA mmap_size=268435456; PRAGMA cache_size=-16000;")?;
+        conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA secure_delete=OFF; PRAGMA synchronous=NORMAL; PRAGMA mmap_size=0; PRAGMA cache_size=-4000;")?;
         let db = Self { db_path: path, conn: Arc::new(Mutex::new(conn)) };
         db.init_schema()?;
         crate::privacy::enforce_private_file(&db.db_path);
