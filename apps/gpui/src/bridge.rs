@@ -27,6 +27,7 @@ pub struct BootstrapPayload {
     pub latest_runs: HashMap<String, BotRunRecord>,
     pub status: StatusSummary,
     pub overview_stats: OverviewStats,
+    pub storage_stats: faro_core::StorageStats,
     pub scheduler: SchedulerState,
     pub running_bot_ids: Vec<String>,
     pub reports_dir: String,
@@ -72,6 +73,7 @@ pub struct RunSchedulePayload {
 pub struct SettingsSavedPayload {
     pub settings: AppSettings,
     pub scheduler: SchedulerState,
+    pub storage_stats: faro_core::StorageStats,
 }
 
 #[derive(Debug, Clone)]
@@ -146,6 +148,7 @@ pub enum BridgeEvent {
     SchedulesUpdated(Result<Vec<ScheduleRecord>, String>),
     ScheduleExecuted(Result<RunSchedulePayload, String>),
     SettingsSaved(Result<SettingsSavedPayload, String>),
+    StorageCompacted(Result<faro_core::MaintenanceReport, String>),
     MemoryLoaded { bot_id: String, result: Result<Option<BotMemoryRecord>, String> },
     MemoryCleared { bot_id: String, result: Result<bool, String> },
     ConsultResult { request_id: u64, result: Result<String, String> },
@@ -278,6 +281,7 @@ impl Bridge {
                 let overview_stats = db
                     .overview_stats(today, OVERVIEW_TREND_DAYS)
                     .map_err(|e| e.to_string())?;
+                let storage_stats = db.storage_stats().unwrap_or_default();
                 let sched_state = current_scheduler_state(&db, scheduler.is_running())
                     .map_err(|e| e.to_string())?;
                 Ok(BootstrapPayload {
@@ -287,6 +291,7 @@ impl Bridge {
                     latest_runs,
                     status,
                     overview_stats,
+                    storage_stats,
                     scheduler: sched_state,
                     running_bot_ids: scheduler.running_bot_ids(),
                     reports_dir: paths.reports_dir.display().to_string(),
@@ -870,22 +875,30 @@ impl Bridge {
                 let now_iso = format_local_sec(local_now());
                 db.save_settings(&settings, &now_iso)
                     .map_err(|e| e.to_string())?;
-                if settings.max_runs_per_bot > 0 {
-                    if let Ok(bots) = db.list_bots() {
-                        for b in bots {
-                            let _ = db.prune_bot_runs(&b.id, settings.max_runs_per_bot);
-                        }
-                    }
-                }
+                let _ = faro_core::run_storage_maintenance(&db, paths, &settings, false);
+                let storage_stats = db.storage_stats().unwrap_or_default();
                 scheduler.wake();
                 let sched_state = current_scheduler_state(&db, scheduler.is_running())
                     .map_err(|e| e.to_string())?;
                 Ok(SettingsSavedPayload {
                     settings,
                     scheduler: sched_state,
+                    storage_stats,
                 })
             },
             BridgeEvent::SettingsSaved,
+        );
+    }
+
+    pub fn compact_storage(&self) {
+        self.spawn_db_task(
+            move |paths| {
+                let db = Database::open(&paths.db_path).map_err(|e| e.to_string())?;
+                let settings = db.get_settings().map_err(|e| e.to_string())?;
+                faro_core::run_storage_maintenance(&db, paths, &settings, true)
+                    .map_err(|e| format!("{e:#}"))
+            },
+            BridgeEvent::StorageCompacted,
         );
     }
 

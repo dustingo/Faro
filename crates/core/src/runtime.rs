@@ -1303,7 +1303,13 @@ pub async fn run(
                 crate::memory::write_memory_file(&paths.data_dir, &bot.id, mem_md);
             }
         }
-        let _ = db.prune_observations(&format_local_sec(now - Duration::days(8)));
+        let retention_days = db.get_settings().map(|s| s.retention_days).unwrap_or(30);
+        let obs_days = if retention_days > 0 {
+            i64::from(retention_days)
+        } else {
+            30
+        };
+        let _ = db.prune_observations(&format_local_sec(now - Duration::days(obs_days)));
     }
 
     Ok(BotRunRecord {

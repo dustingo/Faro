@@ -20,6 +20,18 @@ fn random_runtime_id() -> String {
     format!("runtime_{:08x}", (nanos ^ (nanos >> 16)) as u32)
 }
 
+pub fn format_bytes(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else if bytes < 1024 * 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else {
+        format!("{:.2} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+    }
+}
+
 pub(crate) fn normalize_settings_section(raw: &str) -> &'static str {
     match raw {
         "runtime" => "runtime",
@@ -56,6 +68,14 @@ impl AppState {
             .parse::<i64>()
             .map(|v| if v >= 0 { v as usize } else { base.max_runs_per_bot })
             .unwrap_or(base.max_runs_per_bot);
+        let retention_days = read("settings:retention-days", &base.retention_days.to_string())
+            .parse::<i64>()
+            .map(|v| if v >= 0 { v.min(3650) as u32 } else { base.retention_days })
+            .unwrap_or(base.retention_days);
+        let max_db_size_mb = read("settings:max-db-mb", &base.max_db_size_mb.to_string())
+            .parse::<i64>()
+            .map(|v| if v >= 0 { v.min(102_400) as u32 } else { base.max_db_size_mb })
+            .unwrap_or(base.max_db_size_mb);
         let catch_up = read(
             "settings:catch-up",
             &base.schedule_catch_up_hours.to_string(),
@@ -102,6 +122,8 @@ impl AppState {
         next.egress_proxy_url = proxy;
         next.http_timeout_seconds = timeout;
         next.max_runs_per_bot = max_runs;
+        next.retention_days = retention_days;
+        next.max_db_size_mb = max_db_size_mb;
         next.schedule_catch_up_hours = catch_up;
         next.agent_runtimes = agent_runtimes;
         next.delivery_targets = delivery_targets;
@@ -1098,6 +1120,25 @@ impl AppState {
             .child(ui::field_wrap(
                 t_en(
                     lang,
+                    "历史数据保留天数（默认 30，0 不限制）",
+                    "Data retention days (default 30, 0 = unlimited)",
+                ),
+                &pal,
+                self.settings_input(
+                    "settings:retention-days",
+                    &draft.retention_days.to_string(),
+                    "30",
+                    false,
+                    38.,
+                    window,
+                    cx,
+                    String::new(),
+                    &pal,
+                ),
+            ))
+            .child(ui::field_wrap(
+                t_en(
+                    lang,
                     "每个 Bot 自动保留历史条数（0 不限制）",
                     "History runs kept per Bot (0 = unlimited)",
                 ),
@@ -1106,6 +1147,25 @@ impl AppState {
                     "settings:max-runs",
                     &draft.max_runs_per_bot.to_string(),
                     "30",
+                    false,
+                    38.,
+                    window,
+                    cx,
+                    String::new(),
+                    &pal,
+                ),
+            ))
+            .child(ui::field_wrap(
+                t_en(
+                    lang,
+                    "数据库体积上限（MB，默认 256，0 不限制）",
+                    "Database size limit (MB, default 256, 0 = unlimited)",
+                ),
+                &pal,
+                self.settings_input(
+                    "settings:max-db-mb",
+                    &draft.max_db_size_mb.to_string(),
+                    "256",
                     false,
                     38.,
                     window,
@@ -1198,7 +1258,76 @@ impl AppState {
                     String::new(),
                     &pal,
                 ),
-            ));
+            ))
+            .child({
+                let stats = &self.storage_stats;
+                let size_str = format_bytes(stats.db_bytes);
+                let sub = if stats.freelist_bytes >= 64 * 1024 {
+                    if lang == crate::i18n::UiLanguage::En {
+                        format!(
+                            "{size_str} · {} reclaimable",
+                            format_bytes(stats.freelist_bytes)
+                        )
+                    } else {
+                        format!(
+                            "{size_str} · 可回收 {}",
+                            format_bytes(stats.freelist_bytes)
+                        )
+                    }
+                } else if lang == crate::i18n::UiLanguage::En {
+                    format!(
+                        "{size_str} · {} runs · {} obs",
+                        stats.runs_total, stats.observations_total
+                    )
+                } else {
+                    format!(
+                        "{size_str} · {} 条运行 · {} 条采集",
+                        stats.runs_total, stats.observations_total
+                    )
+                };
+                let busy = self.compacting_storage;
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .pt(px(8.))
+                    .mt(px(4.))
+                    .border_t_1()
+                    .border_color(pal.hairline)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .text_color(pal.ink)
+                                    .child(t_en(lang, "本地数据库", "Local database")),
+                            )
+                            .child(ui::hint_text(sub, &pal)),
+                    )
+                    .child(
+                        ui::button(
+                            "settings-compact-db",
+                            if busy {
+                                t_en(lang, "清理压缩中…", "Compacting…")
+                            } else {
+                                t_en(lang, "立即清理并压缩", "Clean & Compact")
+                            },
+                            &pal,
+                            ui::BtnKind::Normal,
+                            busy,
+                        )
+                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                            if !this.compacting_storage {
+                                this.compacting_storage = true;
+                                this.bridge.compact_storage();
+                                cx.notify();
+                            }
+                        })),
+                    )
+            });
         scroll_content = scroll_content.child(data_group);
             }
             "network" => {

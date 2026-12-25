@@ -302,6 +302,8 @@ pub struct AppState {
     pub latest_runs: HashMap<String, BotRunRecord>,
     pub entries: Vec<RunEntry>,
     pub overview_stats: Option<faro_core::db::OverviewStats>,
+    pub storage_stats: faro_core::StorageStats,
+    pub compacting_storage: bool,
     pub overview_refresh_requested_day: Option<String>,
     pub data_rev: u64,
     pub attention_cache: Option<(u64, UiLanguage, Rc<Vec<AttentionItem>>)>,
@@ -493,6 +495,8 @@ impl AppState {
             latest_runs: HashMap::new(),
             entries: Vec::new(),
             overview_stats: None,
+            storage_stats: faro_core::StorageStats::default(),
+            compacting_storage: false,
             overview_refresh_requested_day: None,
             data_rev: 1,
             attention_cache: None,
@@ -1330,6 +1334,7 @@ impl AppState {
                     self.settings_draft = None;
                     self.settings_dirty = false;
                     self.scheduler = Some(payload.scheduler);
+                    self.storage_stats = payload.storage_stats;
                     self.bridge.bootstrap();
                     self.bridge.refresh_entries();
                     self.toast(crate::i18n::t(self.language, "全局设置已保存"));
@@ -1339,6 +1344,37 @@ impl AppState {
                     crate::i18n::t_en(self.language, "保存失败", "Save failed")
                 )),
             },
+            BridgeEvent::StorageCompacted(result) => {
+                self.compacting_storage = false;
+                match result {
+                    Ok(report) => {
+                        let freed = report.before.db_bytes.saturating_sub(report.after.db_bytes);
+                        let pruned_total = report.pruned_runs
+                            + report.pruned_observations
+                            + report.pruned_findings
+                            + report.pruned_deliveries
+                            + report.pruned_files;
+                        self.storage_stats = report.after;
+                        self.bridge.refresh_entries();
+                        let msg = if self.language == UiLanguage::En {
+                            format!(
+                                "Cleaned {pruned_total} expired item(s), freed {}",
+                                crate::views::settings::format_bytes(freed)
+                            )
+                        } else {
+                            format!(
+                                "已清理 {pruned_total} 项过期数据，释放 {}",
+                                crate::views::settings::format_bytes(freed)
+                            )
+                        };
+                        self.toast(msg);
+                    }
+                    Err(err) => self.toast(format!(
+                        "{}：{err}",
+                        crate::i18n::t_en(self.language, "压缩失败", "Compact failed")
+                    )),
+                }
+            }
             BridgeEvent::MemoryLoaded { bot_id, result } => {
                 effects.sync_tray = false;
                 if let Ok(mem) = result {
@@ -1511,6 +1547,7 @@ impl AppState {
         self.latest_runs = merge_bootstrap_runs(&self.latest_runs, boot.latest_runs, &bot_ids);
         self.status = Some(boot.status);
         self.overview_stats = Some(boot.overview_stats);
+        self.storage_stats = boot.storage_stats;
         self.scheduler = Some(boot.scheduler);
         self.reports_dir = boot.reports_dir;
         self.sync_running_bots(&boot.running_bot_ids);

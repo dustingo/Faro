@@ -133,6 +133,12 @@ pub(crate) async fn run_locked_bot(
             if settings.max_runs_per_bot > 0 {
                 let _ = db.prune_bot_runs(bot_id, settings.max_runs_per_bot);
             }
+            if settings.retention_days > 0 {
+                let cutoff = crate::config::format_local_sec(
+                    local_now() - chrono::Duration::days(i64::from(settings.retention_days)),
+                );
+                let _ = db.prune_bot_runs_older_than(&cutoff);
+            }
         }
     }
     Ok(rec)

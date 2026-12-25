@@ -26,7 +26,9 @@ pub use chain::{
     ChainEvent, MAX_CHAIN_DEPTH,
 };
 pub use config::{AppSettings, RuntimePaths};
-pub use db::Database;
+pub use db::{
+    prune_companion_dirs, run_storage_maintenance, Database, MaintenanceReport, StorageStats,
+};
 pub use memory::{
     build_agent_instruction, build_agent_memory_instruction, parse_agent_memory_output,
     ChainTriggerContext, ParsedAgentMemory,

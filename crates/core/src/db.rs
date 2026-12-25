@@ -268,6 +268,28 @@ END;
 pub const RUN_INDEX_LIMIT: i64 = 1000;
 pub const OVERVIEW_TREND_DAYS: usize = 14;
 pub const OVERVIEW_BOT_PULSE_RUNS: usize = 12;
+pub const MAX_DIGEST_SEARCH_BYTES: usize = 64 * 1024;
+const FALLBACK_OBSERVATION_RETENTION_DAYS: u32 = 30;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StorageStats {
+    pub db_bytes: u64,
+    pub freelist_bytes: u64,
+    pub runs_total: usize,
+    pub observations_total: usize,
+    pub findings_total: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MaintenanceReport {
+    pub pruned_runs: usize,
+    pub pruned_observations: usize,
+    pub pruned_findings: usize,
+    pub pruned_deliveries: usize,
+    pub pruned_files: usize,
+    pub before: StorageStats,
+    pub after: StorageStats,
+}
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StatusCounts {
@@ -432,8 +454,59 @@ impl Database {
 
     pub fn maintenance_checkpoint(&self) -> Result<()> {
         let conn = self.connect()?;
-        conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE); PRAGMA optimize;")?;
+        conn.execute_batch(
+            "PRAGMA incremental_vacuum(200); PRAGMA wal_checkpoint(TRUNCATE); PRAGMA optimize;",
+        )?;
         Ok(())
+    }
+
+    pub fn storage_stats(&self) -> Result<StorageStats> {
+        let mut db_bytes = std::fs::metadata(&self.db_path)
+            .map(|m| m.len())
+            .unwrap_or(0);
+        for suffix in ["-wal", "-shm"] {
+            let mut sidecar = self.db_path.as_os_str().to_os_string();
+            sidecar.push(suffix);
+            db_bytes += std::fs::metadata(PathBuf::from(sidecar))
+                .map(|m| m.len())
+                .unwrap_or(0);
+        }
+        let conn = self.connect()?;
+        let page_size: u64 = conn
+            .query_row("PRAGMA page_size;", [], |r| r.get::<_, i64>(0))?
+            .max(0) as u64;
+        let freelist_count: u64 = conn
+            .query_row("PRAGMA freelist_count;", [], |r| r.get::<_, i64>(0))?
+            .max(0) as u64;
+        let runs_total: usize = conn
+            .query_row("SELECT COUNT(*) FROM bot_runs", [], |r| r.get::<_, i64>(0))?
+            .max(0) as usize;
+        let observations_total: usize = conn
+            .query_row("SELECT COUNT(*) FROM observations", [], |r| {
+                r.get::<_, i64>(0)
+            })?
+            .max(0) as usize;
+        let findings_total: usize = conn
+            .query_row("SELECT COUNT(*) FROM findings", [], |r| r.get::<_, i64>(0))?
+            .max(0) as usize;
+        Ok(StorageStats {
+            db_bytes,
+            freelist_bytes: page_size.saturating_mul(freelist_count),
+            runs_total,
+            observations_total,
+            findings_total,
+        })
+    }
+
+    /// Reclaim all unused SQLite pages and truncate the WAL file.
+    pub fn compact_storage(&self) -> Result<StorageStats> {
+        {
+            let conn = self.connect()?;
+            conn.execute_batch(
+                "PRAGMA wal_checkpoint(TRUNCATE); VACUUM; PRAGMA wal_checkpoint(TRUNCATE); PRAGMA optimize;",
+            )?;
+        }
+        self.storage_stats()
     }
 
     fn init_schema(&self) -> Result<()> {
@@ -532,6 +605,11 @@ impl Database {
         Self::migrate_avatar_ids_v4(&tx)?;
         Self::migrate_bot_run_daily_stats_v1(&tx)?;
         tx.commit()?;
+        // Switch existing databases to incremental auto_vacuum outside any transaction.
+        let mode: i64 = conn.query_row("PRAGMA auto_vacuum;", [], |r| r.get(0))?;
+        if mode != 2 {
+            conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;")?;
+        }
         Ok(())
     }
 
@@ -2325,6 +2403,164 @@ impl Database {
         )?;
         Ok(changed)
     }
+
+    /// Retention: drop non-starred runs older than `older_than_iso`, always preserving
+    /// the single most recent run per Bot. Daily summary counters remain intact.
+    pub fn prune_bot_runs_older_than(&self, older_than_iso: &str) -> Result<usize> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction()?;
+        let affected_bots: Vec<String> = {
+            let mut stmt = tx.prepare_cached(
+                "SELECT DISTINCT bot_id FROM bot_runs
+                 WHERE starred = 0 AND finished_at < ?1
+                   AND id NOT IN (SELECT MAX(id) FROM bot_runs GROUP BY bot_id)",
+            )?;
+            let rows = stmt.query_map(params![older_than_iso], |r| r.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        if affected_bots.is_empty() {
+            return Ok(0);
+        }
+        let session_paths = {
+            let mut stmt = tx.prepare_cached(
+                "SELECT digest_json FROM bot_runs
+                 WHERE starred = 0 AND finished_at < ?1
+                   AND id NOT IN (SELECT MAX(id) FROM bot_runs GROUP BY bot_id)
+                   AND instr(digest_json, 'pi-session-') > 0",
+            )?;
+            let rows = stmt
+                .query_map(params![older_than_iso], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            collect_pi_sessions_for_query(rows)
+        };
+        let changed = tx.execute(
+            "DELETE FROM bot_runs
+             WHERE starred = 0 AND finished_at < ?1
+               AND id NOT IN (SELECT MAX(id) FROM bot_runs GROUP BY bot_id)",
+            params![older_than_iso],
+        )?;
+        if changed > 0 {
+            for bot_id in &affected_bots {
+                Self::sync_bot_last_run_from_history(&tx, bot_id)?;
+            }
+        }
+        tx.commit()?;
+        if changed > 0 {
+            remove_pi_session_files(session_paths);
+        }
+        Ok(changed)
+    }
+
+    /// Retention: drop findings not seen since `older_than_iso` (and their delivery ledger rows).
+    pub fn prune_findings_older_than(&self, older_than_iso: &str) -> Result<usize> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM finding_deliveries
+             WHERE finding_id IN (SELECT id FROM findings WHERE last_seen_at < ?1)",
+            params![older_than_iso],
+        )?;
+        let changed = tx.execute(
+            "DELETE FROM findings WHERE last_seen_at < ?1",
+            params![older_than_iso],
+        )?;
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    /// Retention: drop delivery ledger records sent before `older_than_iso`.
+    pub fn prune_deliveries_older_than(&self, older_than_iso: &str) -> Result<usize> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction()?;
+        let a = tx.execute(
+            "DELETE FROM finding_deliveries WHERE sent_at < ?1",
+            params![older_than_iso],
+        )?;
+        let b = tx.execute(
+            "DELETE FROM deliveries WHERE sent_at < ?1",
+            params![older_than_iso],
+        )?;
+        tx.commit()?;
+        Ok(a + b)
+    }
+
+    /// Enforce a soft database file-size budget by deleting oldest non-starred runs
+    /// (always preserving the latest run per Bot) in small batches and reclaiming pages.
+    pub fn prune_runs_to_db_budget(&self, max_db_bytes: u64) -> Result<usize> {
+        if max_db_bytes == 0 {
+            return Ok(0);
+        }
+        {
+            let conn = self.connect()?;
+            conn.execute_batch("PRAGMA incremental_vacuum; PRAGMA wal_checkpoint(TRUNCATE);")?;
+        }
+        if self.storage_stats()?.db_bytes <= max_db_bytes {
+            return Ok(0);
+        }
+        let mut total_deleted = 0usize;
+        for _ in 0..20 {
+            let (deleted, session_paths) = {
+                let mut conn = self.connect()?;
+                let tx = conn.transaction()?;
+                let target_rows: Vec<(i64, String, String)> = {
+                    let mut stmt = tx.prepare_cached(
+                        "SELECT id, bot_id,
+                                CASE WHEN instr(digest_json, 'pi-session-') > 0 THEN digest_json ELSE '' END
+                         FROM bot_runs
+                         WHERE starred = 0
+                           AND id NOT IN (SELECT MAX(id) FROM bot_runs GROUP BY bot_id)
+                         ORDER BY id ASC
+                         LIMIT 50",
+                    )?;
+                    let rows = stmt.query_map([], |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                        ))
+                    })?;
+                    rows.collect::<rusqlite::Result<Vec<_>>>()?
+                };
+                if target_rows.is_empty() {
+                    break;
+                }
+                let mut affected_bots: HashSet<String> = HashSet::new();
+                let mut digests: Vec<String> = Vec::new();
+                for (_, bot_id, digest) in &target_rows {
+                    affected_bots.insert(bot_id.clone());
+                    if !digest.is_empty() {
+                        digests.push(digest.clone());
+                    }
+                }
+                let mut changed = 0usize;
+                for (id, _, _) in &target_rows {
+                    changed += tx.execute("DELETE FROM bot_runs WHERE id = ?1", params![id])?;
+                }
+                if changed > 0 {
+                    for bot_id in &affected_bots {
+                        Self::sync_bot_last_run_from_history(&tx, bot_id)?;
+                    }
+                }
+                tx.commit()?;
+                (changed, collect_pi_sessions_for_query(digests))
+            };
+            if deleted == 0 {
+                break;
+            }
+            remove_pi_session_files(session_paths);
+            total_deleted += deleted;
+            {
+                let conn = self.connect()?;
+                conn.execute_batch(
+                    "PRAGMA incremental_vacuum(500); PRAGMA wal_checkpoint(TRUNCATE);",
+                )?;
+            }
+            if self.storage_stats()?.db_bytes <= max_db_bytes {
+                break;
+            }
+        }
+        Ok(total_deleted)
+    }
 }
 
 fn normalize_bot_type(raw: &str) -> String {
@@ -2514,23 +2750,169 @@ fn slim_digest_json(raw_json: &str) -> String {
 }
 
 fn collect_json_text(value: &Value, out: &mut String) {
+    if out.len() >= MAX_DIGEST_SEARCH_BYTES {
+        return;
+    }
     match value {
         Value::String(s) => {
-            out.push_str(s);
-            out.push('\n');
+            let remaining = MAX_DIGEST_SEARCH_BYTES.saturating_sub(out.len());
+            if remaining == 0 {
+                return;
+            }
+            if s.len() <= remaining {
+                out.push_str(s);
+                if out.len() < MAX_DIGEST_SEARCH_BYTES {
+                    out.push('\n');
+                }
+            } else {
+                let mut end = remaining;
+                while end > 0 && !s.is_char_boundary(end) {
+                    end -= 1;
+                }
+                out.push_str(&s[..end]);
+            }
         }
         Value::Array(items) => {
             for item in items {
+                if out.len() >= MAX_DIGEST_SEARCH_BYTES {
+                    break;
+                }
                 collect_json_text(item, out);
             }
         }
         Value::Object(map) => {
-            for v in map.values() {
+            for (k, v) in map {
+                if out.len() >= MAX_DIGEST_SEARCH_BYTES {
+                    break;
+                }
+                if matches!(
+                    k.as_str(),
+                    "fingerprint" | "session" | "tool_events" | "next_memory" | "_slim"
+                ) {
+                    continue;
+                }
                 collect_json_text(v, out);
             }
         }
         _ => {}
     }
+}
+
+/// Remove expired date-named subdirectories under `<data_dir>/runs/<bot_id>/<YYYY-MM-DD>`
+/// and expired date-named `.md` files under `<reports_dir>/<bot_id>/<YYYY-MM-DD>.md`.
+/// Non-date entries such as `memory.md` are never touched.
+pub fn prune_companion_dirs(paths: &crate::config::RuntimePaths, older_than_date: &str) -> usize {
+    let mut removed = 0usize;
+    let runs_root = paths.data_dir.join("runs");
+    if let Ok(bot_dirs) = std::fs::read_dir(&runs_root) {
+        for bot_entry in bot_dirs.flatten() {
+            let bot_path = bot_entry.path();
+            if !bot_path.is_dir() {
+                continue;
+            }
+            if let Ok(day_entries) = std::fs::read_dir(&bot_path) {
+                for entry in day_entries.flatten() {
+                    let path = entry.path();
+                    if !path.is_dir() {
+                        continue;
+                    }
+                    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                        continue;
+                    };
+                    if crate::config::validate_date_str(name).is_ok() && name < older_than_date {
+                        if std::fs::remove_dir_all(&path).is_ok() {
+                            removed += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(bot_dirs) = std::fs::read_dir(&paths.reports_dir) {
+        for bot_entry in bot_dirs.flatten() {
+            let bot_path = bot_entry.path();
+            if !bot_path.is_dir() {
+                continue;
+            }
+            if let Ok(files) = std::fs::read_dir(&bot_path) {
+                for entry in files.flatten() {
+                    let path = entry.path();
+                    if !path.is_file() || path.extension().and_then(|e| e.to_str()) != Some("md") {
+                        continue;
+                    }
+                    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                        continue;
+                    };
+                    if crate::config::validate_date_str(stem).is_ok() && stem < older_than_date {
+                        if std::fs::remove_file(&path).is_ok() {
+                            removed += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    removed
+}
+
+/// Execute full retention pruning (per-Bot count cap, age TTL for runs/observations/findings/deliveries
+/// and companion files, and soft DB size budget) followed by incremental or full space reclamation.
+pub fn run_storage_maintenance(
+    db: &Database,
+    paths: &crate::config::RuntimePaths,
+    settings: &AppSettings,
+    full_vacuum: bool,
+) -> Result<MaintenanceReport> {
+    let before = db.storage_stats()?;
+    let now = crate::config::local_now();
+    let mut pruned_runs = 0usize;
+    if settings.max_runs_per_bot > 0 {
+        for bot in db.list_bots()? {
+            pruned_runs += db.prune_bot_runs(&bot.id, settings.max_runs_per_bot)?;
+        }
+    }
+    let obs_days = if settings.retention_days > 0 {
+        settings.retention_days
+    } else {
+        FALLBACK_OBSERVATION_RETENTION_DAYS
+    };
+    let obs_cutoff = crate::config::format_local_sec(now - chrono::Duration::days(i64::from(obs_days)));
+    let pruned_observations = db.prune_observations(&obs_cutoff)?;
+
+    let mut pruned_findings = 0usize;
+    let mut pruned_deliveries = 0usize;
+    let mut pruned_files = 0usize;
+    if settings.retention_days > 0 {
+        let cutoff_dt = now - chrono::Duration::days(i64::from(settings.retention_days));
+        let cutoff_iso = crate::config::format_local_sec(cutoff_dt);
+        let cutoff_date = crate::config::local_today_str(cutoff_dt);
+        pruned_runs += db.prune_bot_runs_older_than(&cutoff_iso)?;
+        pruned_findings = db.prune_findings_older_than(&cutoff_iso)?;
+        pruned_deliveries = db.prune_deliveries_older_than(&cutoff_iso)?;
+        pruned_files = prune_companion_dirs(paths, &cutoff_date);
+    }
+
+    if settings.max_db_size_mb > 0 {
+        pruned_runs +=
+            db.prune_runs_to_db_budget(u64::from(settings.max_db_size_mb) * 1024 * 1024)?;
+    }
+
+    let after = if full_vacuum {
+        db.compact_storage()?
+    } else {
+        db.maintenance_checkpoint()?;
+        db.storage_stats()?
+    };
+
+    Ok(MaintenanceReport {
+        pruned_runs,
+        pruned_observations,
+        pruned_findings,
+        pruned_deliveries,
+        pruned_files,
+        before,
+        after,
+    })
 }
 
 fn digest_search_text(raw_json: &str) -> String {
@@ -3195,6 +3577,197 @@ mod tests {
         assert_eq!(stats.totals.failed, 0);
         assert_eq!(stats.by_bot.len(), 1);
         assert_eq!(stats.by_bot["alive"].total_runs, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn auto_vacuum_migrates_existing_db_to_incremental() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let db_path = tmp.path().join("legacy_no_av.db");
+        {
+            let conn = Connection::open(&db_path)?;
+            conn.execute_batch(
+                "CREATE TABLE dummy (id INTEGER PRIMARY KEY, val TEXT);",
+            )?;
+            let mode: i64 = conn.query_row("PRAGMA auto_vacuum;", [], |r| r.get(0))?;
+            assert_eq!(mode, 0);
+        }
+        let db = Database::open(&db_path)?;
+        let conn = db.connect()?;
+        let mode: i64 = conn.query_row("PRAGMA auto_vacuum;", [], |r| r.get(0))?;
+        assert_eq!(mode, 2, "expected INCREMENTAL auto_vacuum (2)");
+        Ok(())
+    }
+
+    #[test]
+    fn prune_bot_runs_older_than_preserves_starred_and_latest_per_bot() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let db = Database::open(tmp.path().join("ttl.db"))?;
+        let out = BotRunOutput {
+            kind: "observation".into(),
+            title: "t".into(),
+            summary: "s".into(),
+            item_count: 0,
+            markdown: "ok".into(),
+            payload: serde_json::json!({}),
+        };
+        db.upsert_bot("b1", "B1", "", "cli_task", true, &BotConfig::default(), "2026-11-01T00:00:00+08:00")?;
+        db.upsert_bot("b2", "B2", "", "cli_task", true, &BotConfig::default(), "2026-11-01T00:00:00+08:00")?;
+
+        // b1: 2 old (1 starred, 1 plain) + 1 fresh
+        let _b1_old_plain = db.save_bot_run("b1", None, "manual", "2026-11-01T09:00:00+08:00", "2026-11-01T09:00:00+08:00", "ok", "2026-11-01", "2026-11-01", "2026-11-01", 0, 0, false, &out, &[], None)?;
+        let b1_old_star = db.save_bot_run("b1", None, "manual", "2026-11-02T09:00:00+08:00", "2026-11-02T09:00:00+08:00", "ok", "2026-11-02", "2026-11-02", "2026-11-02", 0, 0, false, &out, &[], None)?;
+        db.mark_run("b1", b1_old_star, None, Some(true))?;
+        let _b1_fresh = db.save_bot_run("b1", None, "manual", "2026-12-20T09:00:00+08:00", "2026-12-20T09:00:00+08:00", "ok", "2026-12-20", "2026-12-20", "2026-12-20", 0, 0, false, &out, &[], None)?;
+
+        // b2: only 1 very old non-starred run -> must remain as latest for b2
+        let b2_only = db.save_bot_run("b2", None, "manual", "2026-10-01T09:00:00+08:00", "2026-10-01T09:00:00+08:00", "ok", "2026-10-01", "2026-10-01", "2026-10-01", 0, 0, false, &out, &[], None)?;
+
+        let pruned = db.prune_bot_runs_older_than("2026-11-25T00:00:00+08:00")?;
+        assert_eq!(pruned, 1);
+        assert_eq!(db.list_bot_runs("b1", 10)?.len(), 2);
+        assert!(db.get_bot_run("b1", b1_old_star)?.is_some());
+        assert_eq!(db.list_bot_runs("b2", 10)?.len(), 1);
+        assert!(db.get_bot_run("b2", b2_only)?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn prune_findings_and_deliveries_older_than_respects_cutoff() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let db = Database::open(tmp.path().join("fd.db"))?;
+        let f_old = Finding {
+            id: "f_old".into(),
+            bot_id: "b1".into(),
+            kind: "k".into(),
+            subject: "s1".into(),
+            severity: Severity::High,
+            title: "old".into(),
+            summary: "".into(),
+            url: None,
+            attributes: serde_json::json!({}),
+            confidence: 1.0,
+            provenance: Provenance::Rule,
+            state: "new".into(),
+            fingerprint: "fp1".into(),
+            first_seen_at: "2026-10-01T00:00:00+08:00".into(),
+            last_seen_at: "2026-10-01T00:00:00+08:00".into(),
+        };
+        let f_new = Finding {
+            id: "f_new".into(),
+            last_seen_at: "2026-12-20T00:00:00+08:00".into(),
+            fingerprint: "fp2".into(),
+            ..f_old.clone()
+        };
+        db.upsert_findings(&[f_old, f_new])?;
+        db.record_finding_delivery("f_old", "slack", "fp1", "2026-10-01T00:00:00+08:00")?;
+        db.record_finding_delivery("f_new", "slack", "fp_stale", "2026-10-02T00:00:00+08:00")?;
+        db.record_finding_delivery("f_new", "slack", "fp2", "2026-12-20T00:00:00+08:00")?;
+        db.record_delivery("2026-10-01", "file", "sent", "h1", "p1", None, "2026-10-01T00:00:00+08:00")?;
+        db.record_delivery("2026-12-20", "file", "sent", "h2", "p2", None, "2026-12-20T00:00:00+08:00")?;
+
+        let pruned_f = db.prune_findings_older_than("2026-11-25T00:00:00+08:00")?;
+        assert_eq!(pruned_f, 1);
+        assert_eq!(db.list_findings("b1", 10)?.len(), 1);
+        assert_eq!(db.list_findings("b1", 10)?[0].id, "f_new");
+
+        let pruned_d = db.prune_deliveries_older_than("2026-11-25T00:00:00+08:00")?;
+        assert_eq!(pruned_d, 2); // fp_stale + old deliveries row
+        assert!(db.finding_delivery_seen("f_new", "slack", "fp2")?);
+        assert!(db.has_sent_delivery("2026-12-20", "file")?);
+        assert!(!db.has_sent_delivery("2026-10-01", "file")?);
+        Ok(())
+    }
+
+    #[test]
+    fn digest_search_skips_noise_keys_and_enforces_size_cap() {
+        let big = "中文测试内容".repeat(20_000);
+        let output = BotRunOutput {
+            kind: "observation".into(),
+            title: "title_marker".into(),
+            summary: "summary_marker".into(),
+            item_count: 1,
+            markdown: big,
+            payload: serde_json::json!({
+                "fingerprint": "SHOULD_NOT_INDEX_FP",
+                "session": { "id": "SHOULD_NOT_INDEX_SESS" },
+                "tool_events": [{ "cmd": "SHOULD_NOT_INDEX_TOOL" }],
+                "next_memory": "SHOULD_NOT_INDEX_MEM",
+                "observations": [{ "payload": { "text": "visible_text_marker" } }],
+            }),
+        };
+        let indexed = digest_search_for_output(&output);
+        assert!(indexed.len() <= MAX_DIGEST_SEARCH_BYTES);
+        assert!(indexed.contains("title_marker"));
+        assert!(!indexed.contains("SHOULD_NOT_INDEX_FP"));
+        assert!(!indexed.contains("SHOULD_NOT_INDEX_SESS"));
+        assert!(!indexed.contains("SHOULD_NOT_INDEX_TOOL"));
+        assert!(!indexed.contains("SHOULD_NOT_INDEX_MEM"));
+    }
+
+    #[test]
+    fn prune_companion_dirs_only_removes_expired_date_entries() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let paths = crate::config::RuntimePaths::from_data_dir(tmp.path());
+        let bot_runs_dir = paths.data_dir.join("runs").join("b1");
+        std::fs::create_dir_all(bot_runs_dir.join("2026-10-01"))?;
+        std::fs::create_dir_all(bot_runs_dir.join("2026-12-20"))?;
+        std::fs::create_dir_all(bot_runs_dir.join("custom_dir"))?;
+        std::fs::write(bot_runs_dir.join("memory.md"), "keep")?;
+
+        let bot_reports_dir = paths.reports_dir.join("b1");
+        std::fs::create_dir_all(&bot_reports_dir)?;
+        std::fs::write(bot_reports_dir.join("2026-10-01.md"), "old")?;
+        std::fs::write(bot_reports_dir.join("2026-12-20.md"), "new")?;
+        std::fs::write(bot_reports_dir.join("notes.md"), "keep")?;
+
+        let removed = prune_companion_dirs(&paths, "2026-11-25");
+        assert_eq!(removed, 2);
+        assert!(!bot_runs_dir.join("2026-10-01").exists());
+        assert!(bot_runs_dir.join("2026-12-20").exists());
+        assert!(bot_runs_dir.join("custom_dir").exists());
+        assert!(bot_runs_dir.join("memory.md").exists());
+        assert!(!bot_reports_dir.join("2026-10-01.md").exists());
+        assert!(bot_reports_dir.join("2026-12-20.md").exists());
+        assert!(bot_reports_dir.join("notes.md").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn run_storage_maintenance_enforces_db_budget_and_reclaims_space() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let paths = crate::config::RuntimePaths::from_data_dir(tmp.path());
+        let db = Database::open(&paths.db_path)?;
+        db.upsert_bot("heavy", "Heavy", "", "cli_task", true, &BotConfig::default(), "2026-12-01T00:00:00+08:00")?;
+        let now = crate::config::local_now();
+        let ts = crate::config::format_local_sec(now);
+        let day = crate::config::local_today_str(now);
+        for i in 0..8 {
+            let text = format!("payload-{i}-{}", "x".repeat(40_000));
+            let out = BotRunOutput {
+                kind: "observation".into(),
+                title: format!("r{i}"),
+                summary: "big".into(),
+                item_count: 0,
+                markdown: text,
+                payload: serde_json::json!({}),
+            };
+            db.save_bot_run("heavy", None, "manual", &ts, &ts, "ok", &day, &ts, &ts, 0, 0, false, &out, &[], None)?;
+        }
+        let settings = AppSettings {
+            max_runs_per_bot: 0,
+            retention_days: 30,
+            max_db_size_mb: 1,
+            ..AppSettings::default()
+        };
+        let report = run_storage_maintenance(&db, &paths, &settings, true)?;
+        assert!(report.after.db_bytes > 0);
+        // Either maintenance already pruned down below 1 MB, or a 1-byte budget finishes the rest.
+        let pruned_budget = db.prune_runs_to_db_budget(1)?;
+        assert_eq!(report.pruned_runs + pruned_budget, 7);
+        assert_eq!(db.list_bot_runs("heavy", 20)?.len(), 1);
+        let compacted = db.compact_storage()?;
+        assert_eq!(compacted.freelist_bytes, 0);
         Ok(())
     }
 }

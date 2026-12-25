@@ -217,6 +217,15 @@ enum ConfigAction {
         egress_proxy: Option<String>,
         #[arg(long)]
         allow_private_network: Option<bool>,
+        /// 历史数据保留天数（默认 30，0=不限制）
+        #[arg(long)]
+        retention_days: Option<u32>,
+        /// 每个 Bot 自动保留历史条数（0=不限制）
+        #[arg(long)]
+        max_runs: Option<usize>,
+        /// 数据库体积软上限（MB，默认 256，0=不限制）
+        #[arg(long)]
+        max_db_mb: Option<u32>,
     },
 }
 
@@ -712,6 +721,9 @@ async fn main() -> Result<()> {
                 notify_channels,
                 egress_proxy,
                 allow_private_network,
+                retention_days,
+                max_runs,
+                max_db_mb,
             } => {
                 let mut settings = db.get_settings()?;
                 if let Some(v) = schedule_enabled {
@@ -746,25 +758,39 @@ async fn main() -> Result<()> {
                 if let Some(v) = allow_private_network {
                     settings.allow_private_network = v;
                 }
+                if let Some(v) = retention_days {
+                    settings.retention_days = v;
+                }
+                if let Some(v) = max_runs {
+                    settings.max_runs_per_bot = v;
+                }
+                if let Some(v) = max_db_mb {
+                    settings.max_db_size_mb = v;
+                }
                 let now_iso = format_local_sec(local_now());
                 db.save_settings(&settings, &now_iso)?;
+                let _ = faro_core::run_storage_maintenance(&db, &paths, &settings, false);
                 println!("配置已保存至 {}", paths.db_path.display());
             }
         },
         Commands::Status { json } => {
             let status = db.status_summary()?;
             let sched = current_scheduler_state(&db, false)?;
+            let storage = db.storage_stats()?;
             if json {
                 let out = serde_json::json!({
                     "status": status,
                     "scheduler": sched,
+                    "storage": storage,
                 });
                 println!("{}", faro_core::privacy::display_json(&out)?);
             } else {
                 println!("DB 路径: {}", status.db_path);
                 println!(
-                    "Bots 总数: {} | 运行记录: {}",
-                    status.bots_total, status.runs_total
+                    "Bots 总数: {} | 运行记录: {} | DB 体积: {:.2} MB",
+                    status.bots_total,
+                    status.runs_total,
+                    storage.db_bytes as f64 / (1024.0 * 1024.0)
                 );
                 println!(
                     "内置定时: {} {:02}:{:02} ({}) | 上次执行日期: {} | 下次触发: {}",

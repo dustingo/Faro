@@ -208,6 +208,14 @@ pub struct AppSettings {
     pub allow_private_network: bool,
     /// Maximum run history records kept per Bot (`0` = unlimited).
     pub max_runs_per_bot: usize,
+    /// Age retention window in days for runs, observations, findings, deliveries, and
+    /// companion run/report files (default `30`; `0` disables age pruning for runs/findings/deliveries/files
+    /// while observations still cap at 30 days).
+    #[serde(default = "default_retention_days")]
+    pub retention_days: u32,
+    /// Soft total SQLite database size limit in MB (default `256`; `0` = unlimited).
+    #[serde(default = "default_max_db_size_mb")]
+    pub max_db_size_mb: u32,
     /// Prevent idle system sleep while any Bot is actively running (allows screen lock & display off).
     #[serde(default = "default_true")]
     pub keep_awake_while_running: bool,
@@ -227,6 +235,14 @@ fn default_catch_up_hours() -> u32 {
     6
 }
 
+fn default_retention_days() -> u32 {
+    30
+}
+
+fn default_max_db_size_mb() -> u32 {
+    256
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
@@ -244,6 +260,8 @@ impl Default for AppSettings {
             http_timeout_seconds: 20,
             allow_private_network: false,
             max_runs_per_bot: 30,
+            retention_days: default_retention_days(),
+            max_db_size_mb: default_max_db_size_mb(),
             keep_awake_while_running: true,
             keep_awake_on_ac_watch: false,
             schedule_catch_up_hours: 6,

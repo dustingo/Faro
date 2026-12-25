@@ -669,7 +669,8 @@ pub async fn run_scheduler_loop_with_callbacks<F>(
                 }
             }
             if last_maintenance.elapsed() >= std::time::Duration::from_secs(86_400) {
-                let _ = db.maintenance_checkpoint();
+                let settings = db.get_settings().unwrap_or_default();
+                let _ = crate::db::run_storage_maintenance(&db, &paths, &settings, false);
                 last_maintenance = std::time::Instant::now();
             }
         }
