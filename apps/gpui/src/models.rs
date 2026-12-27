@@ -180,7 +180,12 @@ impl TerminalLayout {
 pub struct ChainRelayState { pub from_bot_id: String, pub to_bot_id: String, pub phase: String, pub reason: String, pub item_count: usize, pub ts: i64 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct NodePulseState { pub phase: String, pub ts: i64 }
+pub struct NodePulseState {
+    pub phase: String,
+    pub ts: i64,
+    #[serde(default)]
+    pub settled: bool,
+}
 
 #[derive(Debug, Clone)]
 pub enum ContextAction {
@@ -192,7 +197,8 @@ pub enum ContextAction {
     AskDeleteRun { bot_id: String, run_id: i64 }, ViewRunSnapshot { bot_id: String, run_id: i64 },
     CopyRunMarkdown { bot_id: String, run_id: i64 }, ToggleRunRead { bot_id: String, run_id: i64 },
     AskClearRuns(String), RunSchedule(String), EditSchedule(String),
-    ToggleSchedule { schedule_id: String, enabled: bool }, AskDeleteSchedule(String), None,
+    ToggleSchedule { schedule_id: String, enabled: bool }, AskDeleteSchedule(String),
+    OpenBotBuilder, OpenCreateBot, OpenImportBots, ImportStarterTemplate(String), None,
 }
 
 #[derive(Debug, Clone)]

@@ -14,8 +14,40 @@ use crate::models::*;
 use crate::state::{is_slim_run, AppState};
 use crate::theme::{self, Palette};
 use crate::ui;
-use crate::views::chain_stage::render_chain_stage;
+use crate::views::chain_stage::render_chain_banner;
 use crate::views::markdown_view::{markdown_view, render_plain_pre};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveFocusAction {
+    pub phase: String,
+    pub label: String,
+    pub summary: String,
+    pub detail: Option<String>,
+}
+
+fn compact_text_chars(raw: &str, max_chars: usize) -> String {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = collapsed.chars();
+    let truncated: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() { format!("{truncated}…") } else { truncated }
+}
+
+pub fn extract_live_focus_action(logs: &[RunProgressEvent], lang: UiLanguage) -> Option<LiveFocusAction> {
+    let ev = logs.iter().rev().find(|e| !e.message.trim().is_empty())?;
+    let msg = compact_text_chars(&ev.message, 96);
+    if msg.is_empty() { return None; }
+    let detail = ev.detail.as_deref()
+        .map(|d| compact_text_chars(d, 72))
+        .filter(|d| !d.is_empty() && d != &msg);
+    let label = match ev.phase.as_str() {
+        "tool" => t_en(lang, "调用工具", "Tool"),
+        "output" => t_en(lang, "生成输出", "Output"),
+        "session" => t_en(lang, "会话就绪", "Session"),
+        "error" => t_en(lang, "异常输出", "Error"),
+        _ => t_en(lang, "正在执行", "Active"),
+    };
+    Some(LiveFocusAction { phase: ev.phase.clone(), label, summary: msg, detail })
+}
 
 fn content_wrap(child: impl IntoElement) -> gpui::Div {
     ui::vstack(0.).w_full().max_w(px(1080.)).mx_auto().px(px(32.)).pt(px(26.)).pb(px(40.)).child(child)
@@ -53,24 +85,28 @@ fn empty_state(
 }
 
 pub fn render_bot_content(
-    app: &mut AppState, bot: &BotRecord, _window: &mut Window, cx: &mut Context<AppState>,
+    app: &mut AppState, bot: &BotRecord, window: &mut Window, cx: &mut Context<AppState>,
 ) -> AnyElement {
+    let viewport_w = window.viewport_size().width.as_f32();
     let (pal, lang, kind, run, spec) = (*theme::palette(app.theme), app.language, normalize_bot_type(&bot.bot_type), app.current_run_for(bot), spec_of(bot));
+    let chain_banner = render_chain_banner(app, bot, viewport_w, cx);
     if app.running_bots.contains(&bot.id) && app.selected_snapshot.is_none() {
-        return render_progress(app, bot, &pal, cx);
+        return render_progress(app, bot, chain_banner, &pal, cx);
     }
     let has_enabled = spec.sources.iter().any(|s| s.enabled);
     if run.is_none() && kind == "custom" && !has_enabled {
-        return empty_state(app, bot, t_en(lang, "还没有配置任务", "No task configured yet"),
+        let empty = empty_state(app, bot, t_en(lang, "还没有配置任务", "No task configured yet"),
             t_en(lang, "编辑 Bot 并启用任务后，就可以开始运行。", "Edit this Bot and enable a source to start running."),
             t(lang, "等待数据源接入"), false, &pal, cx);
+        return ui::vstack(0.).w_full().child(content_wrap(ui::vstack(0.).w_full().child(chain_banner)).pb(px(0.))).child(empty).into_any_element();
     }
     let Some(run) = run else {
         let can_try = bot.enabled && has_enabled;
         let msg = if can_try { t_en(lang, "试跑一次以验证任务，结果和运行历史会保存在这里。", "Run once to verify this Bot. Results and history will appear here.") }
             else { t_en(lang, "启用此 Bot 后即可开始运行。", "Enable this Bot to start running.") };
-        return empty_state(app, bot, t_en(lang, "工作台已就绪", "Workspace ready"), msg,
+        let empty = empty_state(app, bot, t_en(lang, "工作台已就绪", "Workspace ready"), msg,
             if bot.enabled { t(lang, "待命") } else { t(lang, "Bot 当前已暂停") }, can_try, &pal, cx);
+        return ui::vstack(0.).w_full().child(content_wrap(ui::vstack(0.).w_full().child(chain_banner)).pb(px(0.))).child(empty).into_any_element();
     };
     let is_historical = app.selected_snapshot.as_ref().is_some_and(|s| s.bot_id == bot.id && app.latest_runs.get(&bot.id).map(|r| r.id) != Some(s.id));
     let trigger_text = format!("{} · {}", match run.trigger_type.as_str() {
@@ -112,7 +148,7 @@ pub fn render_bot_content(
         );
     }
 
-    let mut column = ui::vstack(0.).w_full().child(heading);
+    let mut column = ui::vstack(0.).w_full().child(chain_banner).child(heading);
     if let (Some(pbid), Some(prid)) = (run.parent_bot_id.clone(), run.parent_run_id) {
         let pname = app.bots.iter().find(|b| b.id == pbid).map(|b| b.name.clone()).unwrap_or_else(|| pbid.clone());
         let text = if lang == UiLanguage::En { format!("↳ Triggered by {pname} #{prid}") } else { format!("↳ 由「{pname}」#{prid} 协同触发") };
@@ -194,14 +230,24 @@ pub fn render_bot_content(
 
     for el in prose { column = column.child(el); }
     if let Some(f) = findings_el { column = column.child(f); }
-    if app.execution_details_open { column = column.child(render_execution_details(app, bot, &run, &trigger_text, &pal, cx)); }
-    content_wrap(column).into_any_element()
+    if app.execution_details_open { column = column.child(render_execution_details(app, &run, &trigger_text, &pal, cx)); }
+    let settled_col = if !is_historical && app.recent_completions.get(&bot.id) == Some(&run.id) {
+        ui::animate_one_shot_settle(
+            SharedString::from(format!("run-settle-{}-{}", bot.id, run.id)),
+            column.into_any_element(),
+            4.0,
+            app.reduced_motion,
+        )
+    } else {
+        column.into_any_element()
+    };
+    content_wrap(settled_col).into_any_element()
 }
 
-fn render_progress(app: &mut AppState, bot: &BotRecord, pal: &Palette, cx: &mut Context<AppState>) -> AnyElement {
+fn render_progress(app: &mut AppState, bot: &BotRecord, chain_banner: AnyElement, pal: &Palette, cx: &mut Context<AppState>) -> AnyElement {
     let lang = app.language;
     let logs = app.run_logs.get(&bot.id).cloned().unwrap_or_default();
-    let latest_msg = logs.last().map(|e| e.message.clone()).unwrap_or_else(|| t(lang, "等待执行输出…"));
+    let focus_action = extract_live_focus_action(&logs, lang);
     let step_idx = progress_step_index(&logs);
     let elapsed = app.running_started_at.get(&bot.id).copied().map(format_elapsed_seconds).unwrap_or_else(|| "0s".into());
     let stream_collapsed = app.live_stream_collapsed.contains(&bot.id);
@@ -212,6 +258,39 @@ fn render_progress(app: &mut AppState, bot: &BotRecord, pal: &Palette, cx: &mut 
     for (i, label) in [t_en(lang, "开始执行", "Start"), t_en(lang, "处理任务", "Process"), t(lang, "生成结果")].into_iter().enumerate() {
         steps = steps.child(div().text_color(if i <= step_idx { pal.sky } else { pal.ink_muted }).child(label));
     }
+
+    let (focus_icon, focus_fg, focus_bg) = match focus_action.as_ref().map(|a| a.phase.as_str()) {
+        Some("tool") => ("activity", pal.sky, pal.sky_tint),
+        Some("output") => ("fileText", pal.ok, pal.ok_tint),
+        Some("session") => ("spark", pal.ok, pal.ok_tint),
+        Some("error") => ("alertTriangle", pal.crit, pal.crit_tint),
+        _ => ("clock", pal.ink_secondary, pal.pill_bg),
+    };
+    let focus_label = focus_action.as_ref().map(|a| a.label.clone()).unwrap_or_else(|| t_en(lang, "正在执行", "Active"));
+    let focus_summary = focus_action.as_ref().map(|a| a.summary.clone()).unwrap_or_else(|| t(lang, "等待执行输出…"));
+    let focus_detail = focus_action.as_ref().and_then(|a| a.detail.clone());
+    let focus_bar = ui::row_between(12.).mt(px(12.)).px(px(12.)).py(px(10.)).rounded(px(10.))
+        .border_1().border_color(if can_takeover { gpui::Rgba { a: 0.35, ..pal.sky } } else { pal.hairline })
+        .bg(pal.canvas_bg)
+        .child(ui::hstack(10.).flex_1().min_w(px(0.))
+            .child(div().size(px(28.)).rounded(px(8.)).bg(focus_bg).flex().items_center().justify_center().flex_shrink_0()
+                .child(icons::icon(focus_icon, 14., focus_fg)))
+            .child(ui::vstack(2.).flex_1().min_w(px(0.))
+                .child(ui::hstack(6.).min_w(px(0.))
+                    .child(ui::badge_pill(focus_label, focus_bg, focus_fg).text_size(px(10.5)))
+                    .child(div().flex_1().min_w(px(0.)).truncate().text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(pal.ink).child(focus_summary)))
+                .when_some(focus_detail, |el, d| {
+                    el.child(div().truncate().font_family(theme::mono_font()).text_size(px(11.5)).text_color(pal.ink_muted).child(d))
+                })))
+        .when(can_takeover, |el| {
+            el.child(ui::with_tooltip(
+                ui::button("btn-takeover-terminal", t_en(lang, "转入终端接管", "Take over in terminal"), pal, ui::BtnKind::Primary, false)
+                    .h(px(32.)).px(px(13.)).flex_shrink_0()
+                    .child(icons::icon("external", 13., pal.primary_fg))
+                    .on_click(cx.listener(move |this, _, _, cx| this.take_over_running_bot(&bid_takeover, cx))),
+                t_en(lang, "停止后台运行，并携带当前会话无缝转入右侧交互终端", "Stop the background run and resume this exact session in the interactive terminal"),
+            ))
+        });
 
     let stream_panel = (!stream_collapsed).then(|| {
         let mut log_rows = ui::vstack(4.).w_full();
@@ -242,37 +321,41 @@ fn render_progress(app: &mut AppState, bot: &BotRecord, pal: &Palette, cx: &mut 
                 .child(log_rows).overflow_y_scrollbar().id("bot-run-log")).into_any_element()
     });
 
-    let mut header_actions = ui::hstack(8.).ml_auto();
-    if can_takeover {
-        header_actions = header_actions.child(ui::with_tooltip(
-            ui::button("btn-takeover-terminal", t_en(lang, "转入终端接管", "Take over in terminal"), pal, ui::BtnKind::Primary, false)
-                .on_click(cx.listener(move |this, _, _, cx| this.take_over_running_bot(&bid_takeover, cx))),
-            t_en(lang, "停止后台运行，并携带当前会话无缝转入右侧交互终端", "Stop the background run and resume this exact session in the interactive terminal"),
-        ));
-    }
-    header_actions = header_actions.child(
-        ui::button("btn-toggle-live-stream", if stream_collapsed { t_en(lang, "展开实时流", "Show live stream") } else { t_en(lang, "收起实时流", "Hide stream") }, pal, ui::BtnKind::Normal, false)
+    let header_actions = ui::hstack(8.).ml_auto().child(
+        ui::button("btn-toggle-live-stream", if stream_collapsed { t_en(lang, "展开实时流", "Show live stream") } else { t_en(lang, "收起实时流", "Hide stream") }, pal, ui::BtnKind::Ghost, false)
+            .h(px(28.)).px(px(10.))
             .on_click(cx.listener(move |this, _, _, cx| {
                 if !this.live_stream_collapsed.remove(&bid_toggle) { this.live_stream_collapsed.insert(bid_toggle.clone()); }
                 cx.notify();
             })),
     );
 
+    let progress_fill: AnyElement = if app.reduced_motion {
+        let pct = match step_idx { 0 => 0.25, 1 => 0.62, _ => 0.88 };
+        div().absolute().top_0().bottom_0().left(relative(0.)).w(relative(pct)).rounded(px(2.))
+            .bg(linear_gradient(90., linear_color_stop(pal.sky, 0.), linear_color_stop(pal.ok, 1.)))
+            .into_any_element()
+    } else {
+        div().absolute().top_0().bottom_0().w(relative(0.38)).rounded(px(2.))
+            .bg(linear_gradient(90., linear_color_stop(pal.sky, 0.), linear_color_stop(pal.ok, 1.)))
+            .with_animation(SharedString::from(format!("bot-run-progress-{}", bot.id)),
+                Animation::new(Duration::from_millis(1600)).repeat().with_easing(ease_in_out),
+                move |el, t| el.left(relative(-0.38 + t * 1.38)))
+            .into_any_element()
+    };
+
     content_wrap(
-        ui::vstack(0.).mt(px(28.)).p(px(20.)).rounded(px(12.)).border_1().border_color(pal.hairline_strong).bg(pal.well_bg)
-            .child(ui::hstack(8.)
-                .child(ui::spinner(SharedString::from(format!("bot-run-spinner-{}", bot.id)), 14., pal.hairline_strong, pal.sky))
-                .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(pal.ink).child(progress_phase_label(lang, step_idx)))
-                .child(ui::mono_pill(elapsed, pal, None))
-                .child(header_actions))
-            .child(div().mt(px(6.)).font_family(theme::mono_font()).text_size(px(11.5)).text_color(pal.ink_muted).truncate().child(latest_msg))
-            .child(div().mt(px(12.)).h(px(4.)).w_full().rounded(px(2.)).bg(pal.hairline).overflow_hidden().relative()
-                .child(div().absolute().top_0().bottom_0().w(relative(0.38)).rounded(px(2.))
-                    .bg(linear_gradient(90., linear_color_stop(pal.sky, 0.), linear_color_stop(pal.ok, 1.)))
-                    .with_animation(SharedString::from(format!("bot-run-progress-{}", bot.id)),
-                        Animation::new(Duration::from_millis(1600)).repeat().with_easing(ease_in_out),
-                        move |el, t| el.left(relative(-0.38 + t * 1.38)))))
-            .child(steps).when_some(stream_panel, |el, p| el.child(p)),
+        ui::vstack(0.).w_full().child(chain_banner).child(
+            ui::vstack(0.).mt(px(6.)).p(px(20.)).rounded(px(12.)).border_1().border_color(pal.hairline_strong).bg(pal.well_bg)
+                .child(ui::hstack(8.)
+                    .child(ui::spinner_opt(SharedString::from(format!("bot-run-spinner-{}", bot.id)), 14., pal.hairline_strong, pal.sky, app.reduced_motion))
+                    .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(pal.ink).child(progress_phase_label(lang, step_idx)))
+                    .child(ui::mono_pill(elapsed, pal, None))
+                    .child(header_actions))
+                .child(focus_bar)
+                .child(div().mt(px(12.)).h(px(4.)).w_full().rounded(px(2.)).bg(pal.hairline).overflow_hidden().relative().child(progress_fill))
+                .child(steps).when_some(stream_panel, |el, p| el.child(p)),
+        ),
     ).into_any_element()
 }
 
@@ -352,7 +435,7 @@ fn render_script_output(
 }
 
 fn render_execution_details(
-    app: &mut AppState, bot: &BotRecord, run: &BotRunRecord, trigger_text: &str, pal: &Palette, cx: &mut Context<AppState>,
+    app: &mut AppState, run: &BotRunRecord, trigger_text: &str, pal: &Palette, cx: &mut Context<AppState>,
 ) -> AnyElement {
     let lang = app.language;
     let mut section = ui::vstack(0.).w_full().mt(px(18.)).pt(px(14.)).border_t_1().border_color(pal.hairline)
@@ -368,7 +451,6 @@ fn render_execution_details(
         let same = delta == "unchanged";
         section = section.child(div().mb(px(8.)).child(ui::mono_pill(if same { t(lang, "无变化静默") } else { t(lang, "有新增变化") }, pal, Some(if same { pal.ink_secondary } else { pal.sky }))));
     }
-    section = section.child(render_chain_stage(app, bot, cx));
     if run.output.kind == "observation" && !is_slim_run(run) {
         let observations = run.output.payload.get("observations").and_then(|v| v.as_array()).cloned().unwrap_or_default();
         if !observations.is_empty() {
@@ -398,4 +480,35 @@ fn render_execution_details(
         }
     }
     section.into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ev(phase: &str, msg: &str, detail: Option<&str>) -> RunProgressEvent {
+        RunProgressEvent { bot_id: "b1".into(), phase: phase.into(), message: msg.into(), detail: detail.map(str::to_string), ts: "12:00:00".into() }
+    }
+
+    #[test]
+    fn extract_live_focus_action_skips_empty_and_truncates_utf8_safely() {
+        let logs = vec![
+            ev("tool", "git   status\n--short", Some("repo check")),
+            ev("info", "   \n  ", None),
+        ];
+        let focus = extract_live_focus_action(&logs, UiLanguage::Zh).unwrap();
+        assert_eq!(focus.phase, "tool");
+        assert_eq!(focus.label, "调用工具");
+        assert_eq!(focus.summary, "git status --short");
+        assert_eq!(focus.detail.as_deref(), Some("repo check"));
+
+        let long_cn = "检查".repeat(80);
+        let focus_long = extract_live_focus_action(&[ev("output", &long_cn, Some(&long_cn))], UiLanguage::En).unwrap();
+        assert_eq!(focus_long.label, "Output");
+        assert!(focus_long.summary.ends_with('…'));
+        assert!(focus_long.summary.chars().count() <= 97);
+        assert!(focus_long.detail.is_some());
+
+        assert!(extract_live_focus_action(&[ev("info", "   ", None)], UiLanguage::Zh).is_none());
+    }
 }

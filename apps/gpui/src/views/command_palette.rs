@@ -16,7 +16,7 @@ use crate::ui;
 
 #[derive(Clone)]
 enum PaletteChoice {
-    Inbox, Overview, BotBuilder, NewBot, ImportBots, Automations, Settings,
+    Inbox, Overview, BotBuilder, NewBot, ImportBots, ImportTemplate(String), Automations, Settings,
     ShowBot(String), EditBot(String), ScheduleBot(String), RunBot(String),
 }
 
@@ -25,12 +25,16 @@ fn base_choices(app: &AppState, query: &str) -> Vec<(String, PaletteChoice, Stri
     let mut out = vec![
         (t_en(lang, "收件箱", "Inbox"), PaletteChoice::Inbox, "⌘I".into()),
         (t_en(lang, "数据概览", "Overview"), PaletteChoice::Overview, "⌘4".into()),
-        (t_en(lang, "用 AI 创建 Bot", "Build Bot with AI"), PaletteChoice::BotBuilder, String::new()),
+        (t_en(lang, "用 AI 一句话搭建", "Build Bot with AI"), PaletteChoice::BotBuilder, String::new()),
         (t(lang, "新建 Bot"), PaletteChoice::NewBot, "⌘N".into()),
         (t_en(lang, "导入 Bot 配置", "Import Bot config"), PaletteChoice::ImportBots, String::new()),
         (t(lang, "定时计划"), PaletteChoice::Automations, String::new()),
         (t_en(lang, "全局设置", "Settings"), PaletteChoice::Settings, "⌘,".into()),
     ];
+    for tpl in crate::templates::STARTER_TEMPLATES {
+        let lbl = if lang == UiLanguage::En { tpl.menu_en } else { tpl.menu_zh };
+        out.push((lbl.into(), PaletteChoice::ImportTemplate(tpl.id.into()), String::new()));
+    }
     for b in &app.bots { out.push((b.name.clone(), PaletteChoice::ShowBot(b.id.clone()), String::new())); }
     if let Some(bot) = app.active_bot() {
         out.extend([
@@ -91,6 +95,7 @@ impl AppState {
             PaletteChoice::BotBuilder => self.open_bot_builder(cx),
             PaletteChoice::NewBot => self.open_create_bot_modal_request(cx),
             PaletteChoice::ImportBots => self.open_import_bots_modal(cx),
+            PaletteChoice::ImportTemplate(id) => self.import_starter_template(&id, cx),
             PaletteChoice::Automations => self.navigate(CenterMode::Automations, cx),
             PaletteChoice::Settings => self.navigate(CenterMode::Settings, cx),
             PaletteChoice::ShowBot(id) => self.show_bot(&id, None, cx),
@@ -157,7 +162,7 @@ impl AppState {
             .child(div().px(px(14.)).pt(px(12.)).pb(px(8.)).child(input_el))
             .child(ui::divider(&pal)).child(list.overflow_y_scrollbar().id("palette-list"));
         Some(div().absolute().inset_0().bg(pal.backdrop_bg).flex().items_center().justify_center()
-            .child(ui::animate_modal_card("modal-anim-palette", panel.into_any_element()))
+            .child(ui::animate_modal_card("modal-anim-palette", panel.into_any_element(), self.reduced_motion))
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.close_command_palette(cx))).into_any_element())
     }
 }

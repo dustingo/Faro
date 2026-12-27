@@ -7,7 +7,7 @@ use gpui::{
     div, px, size, AnyElement, Context, FontWeight, InteractiveElement, IntoElement, MouseButton,
     ParentElement, Rgba, SharedString, StatefulInteractiveElement, Styled, Window,
 };
-use gpui_component::scroll::Scrollbar;
+use gpui_component::scroll::{ScrollableElement, Scrollbar};
 use gpui_component::v_virtual_list;
 
 use crate::i18n::{t, t_en, UiLanguage};
@@ -69,6 +69,7 @@ pub struct InboxDerived {
     pub rows: Rc<Vec<RunListRow>>,
     pub item_sizes: Rc<Vec<gpui::Size<gpui::Pixels>>>,
     pub names: Rc<HashMap<String, String>>,
+    pub avatars: Rc<HashMap<String, String>>,
     pub unread_in_scope: usize,
 }
 
@@ -101,7 +102,8 @@ pub fn inbox_derived(app: &mut AppState) -> Rc<InboxDerived> {
     let rows = Rc::new(build_inbox_rows(&filtered, RunRowsSection::Inbox));
     let item_sizes = make_row_sizes(&rows);
     let names = Rc::new(app.bots.iter().map(|b| (b.id.clone(), b.name.clone())).collect());
-    let derived = Rc::new(InboxDerived { rev: app.data_rev, lang: app.language, filter, bot_filter, filtered, rows, item_sizes, names, unread_in_scope });
+    let avatars = Rc::new(app.bots.iter().map(|b| (b.id.clone(), b.config.avatar.clone())).collect());
+    let derived = Rc::new(InboxDerived { rev: app.data_rev, lang: app.language, filter, bot_filter, filtered, rows, item_sizes, names, avatars, unread_in_scope });
     app.inbox_cache = Some(derived.clone());
     derived
 }
@@ -169,9 +171,10 @@ pub fn render_inbox(app: &mut AppState, _window: &mut Window, cx: &mut Context<A
                 .h(px(30.)).px(px(10.))
                 .on_click(cx.listener(|this, _, _, _| this.bridge.bootstrap()))));
 
+    let show_tools = !(app.bots.is_empty() && app.entries.is_empty());
     let rows = render_run_rows_cached(app, &filtered, RunRowsSection::Inbox, None, &pal, cx, Some(&derived));
     ui::vstack(0.).size_full().min_h(px(0.)).max_w(px(1080.)).mx_auto().px(px(32.)).pt(px(22.)).pb(px(18.))
-        .child(tools).child(rows).into_any_element()
+        .when(show_tools, |el| el.child(tools)).child(rows).into_any_element()
 }
 
 pub fn render_run_rows(app: &mut AppState, items: &[RunEntry], section: RunRowsSection, selected: Option<i64>, pal: &Palette, cx: &mut Context<AppState>) -> AnyElement {
@@ -184,6 +187,11 @@ fn render_run_rows_cached(
 ) -> AnyElement {
     let lang = app.language;
     if items.is_empty() {
+        if section == RunRowsSection::Inbox && app.bots.is_empty() {
+            return div().flex_1().min_h(px(0.)).w_full().overflow_y_scrollbar().id("inbox-onboarding-scroll")
+                .child(div().w_full().py(px(12.)).child(crate::templates::render_empty_onboarding(app, pal, cx)))
+                .into_any_element();
+        }
         return ui::vstack(8.).py(px(56.)).w_full().items_center().justify_center()
             .child(div().size(px(42.)).rounded(px(14.)).bg(pal.pill_bg).flex().items_center().justify_center().mb(px(2.))
                 .child(icons::icon("inbox", 19., pal.ink_muted)))
@@ -193,13 +201,14 @@ fn render_run_rows_cached(
                 .child(t_en(lang, "创建 Bot 并点击「立即运行」，结果会出现在这里。", "Create a Bot and click Run now — reports will appear here.")))
             .into_any_element();
     }
-    let (rows_rc, item_sizes, names) = match cached {
-        Some(c) => (c.rows.clone(), c.item_sizes.clone(), c.names.clone()),
+    let (rows_rc, item_sizes, names, avatars) = match cached {
+        Some(c) => (c.rows.clone(), c.item_sizes.clone(), c.names.clone(), c.avatars.clone()),
         None => {
             let rows_data = build_inbox_rows(items, section);
             let sizes = make_row_sizes(&rows_data);
             let names = Rc::new(app.bots.iter().map(|b| (b.id.clone(), b.name.clone())).collect());
-            (Rc::new(rows_data), sizes, names)
+            let avatars = Rc::new(app.bots.iter().map(|b| (b.id.clone(), b.config.avatar.clone())).collect());
+            (Rc::new(rows_data), sizes, names, avatars)
         }
     };
     let (scroll_handle, list_id, pal_c) = match section {
@@ -241,9 +250,17 @@ fn render_run_rows_cached(
                         .child(div().px(px(7.)).py(px(2.)).rounded(px(6.)).bg(status_bg).text_size(px(11.5)).font_weight(FontWeight::MEDIUM).text_color(status_fg).child(run_status_label(lang, &row.status)))
                         .child(sub_meta);
 
+                    let leading_slot = if is_hist {
+                        div().size(px(36.)).rounded(px(11.)).flex().items_center().justify_center().flex_shrink_0().bg(status_bg)
+                            .child(icons::icon(status_icon, 16., status_fg)).into_any_element()
+                    } else {
+                        let av_id = avatars.get(&row.bot_id).filter(|s| !s.is_empty()).map(String::as_str);
+                        ui::avatar_with_status(av_id, 36., &row.status, pal_c.well_bg, &pal_c)
+                    };
+
                     let open_btn = ui::hstack(12.).id(SharedString::from(format!("run-open-{}-{run_id}", row.bot_id)))
                         .flex_1().min_w(px(0.)).h_full().cursor_pointer()
-                        .child(div().size(px(36.)).rounded(px(11.)).flex().items_center().justify_center().flex_shrink_0().bg(status_bg).child(icons::icon(status_icon, 16., status_fg)))
+                        .child(leading_slot)
                         .child(ui::vstack(5.).flex_1().min_w(px(0.))
                             .child(ui::hstack(7.).min_w(px(0.))
                                 .child(ui::status_dot(6., if is_unread { pal_c.sky } else { theme::clear() }))

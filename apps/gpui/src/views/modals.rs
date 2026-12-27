@@ -24,9 +24,9 @@ fn dd_opt(v: &str, label: String, cb: impl Fn(&mut AppState, &mut Context<AppSta
 fn json_str_arr(v: Option<&Value>) -> Vec<String> {
     v.and_then(Value::as_array).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default()
 }
-fn modal_backdrop(id: &'static str, sheet: gpui::Stateful<gpui::Div>, pal: &Palette, on_close: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut gpui::App) + 'static) -> AnyElement {
+fn modal_backdrop(id: &'static str, sheet: gpui::Stateful<gpui::Div>, pal: &Palette, reduced_motion: bool, on_close: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut gpui::App) + 'static) -> AnyElement {
     div().absolute().inset_0().bg(pal.backdrop_bg).flex().items_center().justify_center()
-        .child(ui::animate_modal_card(id, sheet.into_any_element()))
+        .child(ui::animate_modal_card(id, sheet.into_any_element(), reduced_motion))
         .on_mouse_down(MouseButton::Left, on_close)
         .into_any_element()
 }
@@ -209,10 +209,12 @@ impl AppState {
         let ai = draft.mode == CreateMode::Ai;
         let adapter = if ai { "agent" } else { "cli" };
         let interval = if ai { 86400 } else { 3600 };
+        let existing_avatars: Vec<&str> = self.bots.iter().map(|b| b.config.avatar.as_str()).collect();
+        let default_avatar = crate::avatars::next_default_avatar_id(&existing_avatars).to_string();
         let mut config = BotConfig {
             execution,
             params: if ai { json!({ "instruction": "" }) } else { json!({ "script_command": "", "script_args": [], "max_output_chars": 20000 }) },
-            avatar: crate::avatars::CREW_AVATARS.first().map(|a| a.id.into()).unwrap_or_default(),
+            avatar: default_avatar,
             inherit_agent_runtime: false, notify_enabled: false, notify_channels: vec!["file".into()], ..Default::default()
         };
         let mut spec = empty_spec();
@@ -328,7 +330,7 @@ impl AppState {
         Some(div().absolute().inset_0().bg(pal.backdrop_bg).flex().items_center().justify_center().occlude()
             .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _, cx| this.handle_drag_mouse_move(ev, cx)))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.finish_active_drag(cx)))
-            .child(ui::animate_modal_card("modal-anim-create", sheet.into_any_element()))
+            .child(ui::animate_modal_card("modal-anim-create", sheet.into_any_element(), self.reduced_motion))
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| if this.create_draft.as_ref().is_none_or(|d| !d.pending) { this.close_create_bot(cx); }))
             .into_any_element())
     }
@@ -373,7 +375,7 @@ impl AppState {
                     .on_click(cx.listener(|this, _, _, cx| { this.confirm_dialog = None; cx.notify(); })))
                 .child(ui::button("confirm-ok", dialog.confirm_label, &pal, if dialog.danger { ui::BtnKind::Danger } else { ui::BtnKind::Primary }, false).min_h(px(38.)).px(px(18.)).rounded(px(13.))
                     .on_click(cx.listener(|this, _, w, cx| this.confirm_ok(w, cx)))));
-        Some(modal_backdrop("modal-anim-confirm", sheet, &pal, cx.listener(|this, _, _, cx| { this.confirm_dialog = None; cx.notify(); })))
+        Some(modal_backdrop("modal-anim-confirm", sheet, &pal, self.reduced_motion, cx.listener(|this, _, _, cx| { this.confirm_dialog = None; cx.notify(); })))
     }
 
     pub fn open_import_bots_modal(&mut self, cx: &mut Context<Self>) {
@@ -413,7 +415,7 @@ impl AppState {
                 .child(ui::button("import-cancel", t(lang, "取消"), &pal, ui::BtnKind::Normal, state.pending).on_click(cx.listener(|this, _, _, cx| this.close_import_bots_modal(cx))))
                 .child(ui::button("import-submit", if state.pending { t_en(lang, "导入中…", "Importing…") } else { t_en(lang, "导入配置", "Import") }, &pal, ui::BtnKind::Primary, state.pending)
                     .on_click(cx.listener(|this, _, _, cx| this.submit_import_bots(cx)))));
-        Some(modal_backdrop("modal-anim-import", sheet, &pal, cx.listener(|this, _, _, cx| this.close_import_bots_modal(cx))))
+        Some(modal_backdrop("modal-anim-import", sheet, &pal, self.reduced_motion, cx.listener(|this, _, _, cx| this.close_import_bots_modal(cx))))
     }
 
     pub fn render_history_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -433,7 +435,7 @@ impl AppState {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(modal_header(format!("{} · {}", t(lang, "运行历史"), records.len()), "history-close", &pal, Some(latest_btn), cx.listener(|this, _, _, cx| { this.history_modal_open = false; cx.notify(); })).flex_shrink_0())
             .child(ui::vstack(0.).id("history-body").flex_1().min_h(px(0.)).w_full().overflow_hidden().px(px(12.)).pt(px(10.)).pb(px(12.)).child(rows));
-        Some(modal_backdrop("modal-anim-history", sheet, &pal, cx.listener(|this, _, _, cx| { this.history_modal_open = false; cx.notify(); })))
+        Some(modal_backdrop("modal-anim-history", sheet, &pal, self.reduced_motion, cx.listener(|this, _, _, cx| { this.history_modal_open = false; cx.notify(); })))
     }
 }
 

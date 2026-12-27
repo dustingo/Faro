@@ -230,7 +230,7 @@ impl AppState {
             if probing {
                 show_search = false;
                 body = body.child(ui::vstack(10.).px(px(10.)).pt(px(12.)).pb(px(8.))
-                    .child(ui::hstack(10.).child(ui::spinner("mp-probing-spin", 16., pal.hairline_strong, pal.sky))
+                    .child(ui::hstack(10.).child(ui::spinner_opt("mp-probing-spin", 16., pal.hairline_strong, pal.sky, self.reduced_motion))
                         .child(ui::vstack(0.).child(div().text_size(px(13.5)).font_weight(FontWeight::MEDIUM).text_color(pal.ink).child(t_en(lang, "正在探测本机 Agent CLI…", "Scanning local Agent CLIs…")))
                             .child(div().text_size(px(12.)).text_color(pal.ink_muted).child(t_en(lang, "读取已安装工具与可用模型目录", "Checking installed CLIs and model catalogs")))))
                     .child(ui::vstack(6.).child(Skeleton::new().h(px(44.)).rounded(px(10.))).child(Skeleton::new().secondary().h(px(44.)).rounded(px(10.))).child(Skeleton::new().secondary().h(px(44.)).rounded(px(10.)))));
@@ -378,12 +378,17 @@ impl AppState {
             let (bl, bt, bb) = picker.anchor_bounds.map_or(((vw - w) * 0.5, vh - 116.0, vh - 32.0), |b| (b.origin.x.as_f32(), b.origin.y.as_f32(), b.origin.y.as_f32() + b.size.height.as_f32()));
             let above = bt > (vh - bb);
             let avail_h = (if above { bt } else { vh - bb } - 16.0).max(160.0);
-            base.bg(theme::clear()).child(div().absolute().left(px(bl.min(vw - w - 8.0).max(8.0)))
+            let anchored_el = div().absolute().left(px(bl.min(vw - w - 8.0).max(8.0)))
                 .when(above, |el| el.bottom(px((vh - bt + 6.0).max(8.0))))
                 .when(!above, |el| el.top(px((bb + 6.0).max(8.0))))
-                .child(panel.max_h(px(avail_h)))
-                .with_animation(SharedString::from("mp-popover-in"), Animation::new(Duration::from_millis(150)).with_easing(ease_out_quint()),
-                    move |el, t| el.opacity(t).mt(px((1.0 - t) * if above { 6.0 } else { -6.0 }))))
+                .child(panel.max_h(px(avail_h)));
+            let popover = if self.reduced_motion {
+                anchored_el.into_any_element()
+            } else {
+                anchored_el.with_animation(SharedString::from("mp-popover-in"), Animation::new(Duration::from_millis(150)).with_easing(ease_out_quint()),
+                    move |el, t| el.opacity(t).mt(px((1.0 - t) * if above { 6.0 } else { -6.0 }))).into_any_element()
+            };
+            base.bg(theme::clear()).child(popover)
         } else {
             base.flex().items_center().justify_center().bg(pal.backdrop_bg).child(panel)
         };

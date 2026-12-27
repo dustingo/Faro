@@ -239,7 +239,7 @@ fn build_status_card(pal: &Palette, lang: UiLanguage, totals: &DayStats, recent_
             .child(div().font_family(theme::mono_font()).text_size(px(11.5)).text_color(pal.ink_secondary).child(share)))
 }
 
-fn render_bot_card(pulse: &BotPulse, pal: &Palette, lang: UiLanguage, width: f32, cx: &mut Context<AppState>) -> AnyElement {
+fn render_bot_card(pulse: &BotPulse, pal: &Palette, lang: UiLanguage, width: f32, reduced_motion: bool, cx: &mut Context<AppState>) -> AnyElement {
     let (pill_label, pill_fg, pill_bg) = if pulse.running { (t_en(lang, "运行中", "Running"), pal.sky, pal.sky_tint) }
         else if !pulse.bot.enabled { (t_en(lang, "已暂停", "Paused"), pal.ink_muted, pal.pill_bg) }
         else if let Some(s) = pulse.latest_status.as_deref() { let (fg, bg) = status_colors(s, pal); (run_status_label(lang, s), fg, bg) }
@@ -264,7 +264,10 @@ fn render_bot_card(pulse: &BotPulse, pal: &Palette, lang: UiLanguage, width: f32
                 .child(div().truncate().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(pal.ink).child(pulse.bot.name.clone()))
                 .child(div().text_size(px(11.5)).text_color(pal.ink_muted).child(subtitle)))
             .child(ui::hstack(5.).px(px(8.)).py(px(3.)).rounded(px(7.)).bg(pill_bg).flex_shrink_0()
-                .when(pulse.running, |el| el.child(ui::status_dot(6., pill_fg)))
+                .when(pulse.running, |el| el.child(ui::spinner_opt(
+                    SharedString::from(format!("overview-bot-spin-{}", pulse.bot.id)),
+                    11., Rgba { a: 0.22, ..pill_fg }, pill_fg, reduced_motion,
+                )))
                 .child(div().text_size(px(11.5)).font_weight(FontWeight::MEDIUM).text_color(pill_fg).child(pill_label))))
         .child(dots)
         .child(ui::row_between(8.).child(div().text_size(px(11.5)).text_color(pal.ink_muted).child(stats_text)).when_some(focus_badge, |el, b| el.child(b)))
@@ -288,13 +291,7 @@ pub fn render_overview(app: &mut AppState, window: &mut Window, cx: &mut Context
             .on_click(cx.listener(|this, _, _, _| this.bridge.bootstrap())));
     let page = ui::vstack(16.).w_full().max_w(px(1080.)).mx_auto().px(px(32.)).pt(px(22.)).pb(px(30.)).child(header);
     if total == 0 && app.bots.is_empty() {
-        return page.child(ui::vstack(10.).w_full().mt(px(12.)).p(px(40.)).rounded(px(18.)).border_1().border_color(pal.hairline).bg(pal.well_bg).items_center()
-            .child(div().size(px(52.)).rounded(px(16.)).bg(pal.sky_tint).flex().items_center().justify_center().child(icons::icon("barChart", 24., pal.sky)))
-            .child(div().text_size(px(17.)).font_weight(FontWeight::SEMIBOLD).text_color(pal.ink).child(t_en(lang, "让自动化开始运转", "Put your automations to work")))
-            .child(div().max_w(px(360.)).text_center().text_size(px(13.)).line_height(px(20.)).text_color(pal.ink_muted)
-                .child(t_en(lang, "创建第一个 Bot 后，这里会出现运行趋势、状态分布和每个 Bot 的健康度。", "Create your first Bot and run trends, status mix, and per-Bot health will appear here.")))
-            .child(ui::button("overview-create-bot", t_en(lang, "新建第一个 Bot", "Create first Bot"), &pal, ui::BtnKind::Primary, false).h(px(36.)).px(px(14.)).mt(px(4.))
-                .on_click(cx.listener(|this, _, _, cx| this.open_create_bot_modal_request(cx))))).into_any_element();
+        return page.child(crate::templates::render_empty_onboarding(app, &pal, cx)).into_any_element();
     }
     let success_val = totals.success_pct().map(|p| format!("{p}%")).unwrap_or_else(|| "—".into());
     let kpis = div().flex().flex_wrap().gap(px(12.)).w_full()
@@ -313,7 +310,7 @@ pub fn render_overview(app: &mut AppState, window: &mut Window, cx: &mut Context
     let card_w = ((inner_w - gap * (cols - 1.0)) / cols).floor().max(220.0);
     let mut cards = div().flex().flex_wrap().gap(px(gap)).w_full();
     if data.pulses.is_empty() { cards = cards.child(div().w_full().py(px(24.)).text_center().text_size(px(13.)).text_color(pal.ink_muted).child(t_en(lang, "还没有 Bot", "No Bots yet"))); }
-    else { for p in &data.pulses { cards = cards.child(render_bot_card(p, &pal, lang, card_w, cx)); } }
+    else { for p in &data.pulses { cards = cards.child(render_bot_card(p, &pal, lang, card_w, app.reduced_motion, cx)); } }
     page.child(kpis).child(charts).child(ui::vstack(10.).w_full()
         .child(ui::vstack(2.)
             .child(div().text_size(px(14.5)).font_weight(FontWeight::SEMIBOLD).text_color(pal.ink).child(t_en(lang, "Bot 脉搏", "Bot pulse")))

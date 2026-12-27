@@ -70,10 +70,11 @@ pub fn button(
         BtnKind::Ghost => (clear, clear, p.ink_secondary, p.hover_bg),
         BtnKind::Normal => (clear, p.hairline_strong, p.ink, p.hover_bg),
     };
+    let label: SharedString = label.into();
     let el = div().id(id).h(px(34.)).px(px(13.)).rounded(px(11.)).border_1()
         .border_color(border).bg(bg).text_color(fg).text_size(px(13.))
         .font_weight(FontWeight::MEDIUM).flex().items_center().justify_center()
-        .gap(px(6.)).whitespace_nowrap().child(label.into())
+        .gap(px(6.)).whitespace_nowrap().when(!label.is_empty(), |el| el.child(label))
         .hover(move |s| s.bg(hover_bg));
     if disabled { el.opacity(0.5) } else { el.cursor_pointer() }
 }
@@ -199,6 +200,17 @@ pub fn spinner(id: impl Into<ElementId>, size_px: f32, track: Rgba, arc: Rgba) -
     ).into_any_element()
 }
 
+pub fn spinner_opt(id: impl Into<ElementId>, size_px: f32, track: Rgba, arc: Rgba, reduced_motion: bool) -> AnyElement {
+    if reduced_motion {
+        let stroke = (size_px * 0.14).clamp(1.35, 1.9);
+        return div().size(px(size_px)).rounded(px(size_px * 0.5)).flex_shrink_0()
+            .border(px(stroke)).border_color(track).flex().items_center().justify_center()
+            .child(div().size(px((size_px * 0.36).max(3.5))).rounded(px(size_px * 0.25)).bg(arc))
+            .into_any_element();
+    }
+    spinner(id, size_px, track, arc)
+}
+
 pub fn avatar(avatar_id: Option<&str>, size_px: f32) -> AnyElement {
     let crew = crate::avatars::resolve_crew_avatar(avatar_id);
     let radius = size_px * 0.28;
@@ -209,6 +221,38 @@ pub fn avatar(avatar_id: Option<&str>, size_px: f32) -> AnyElement {
             .bg(theme::rgba_from_hex(crew.bg_hex, theme::clear()))
             .flex_shrink_0().into_any_element()
     }
+}
+
+pub fn avatar_with_status(avatar_id: Option<&str>, size_px: f32, status: &str, ring_bg: Rgba, pal: &Palette) -> AnyElement {
+    let (badge_bg, icon_name) = match status {
+        "ok" => (pal.ok, "check"),
+        "partial" => (pal.amber, "alertTriangle"),
+        "skipped" => (pal.ink_muted, "minus"),
+        _ => (pal.crit, "x"),
+    };
+    let icon_fg = if pal.is_light { rgba_of(255, 255, 255, 1.0) } else { pal.canvas_bg };
+    let outer = (size_px * 0.44).clamp(14.0, 17.0);
+    let inner = (outer - 3.0).max(10.0);
+    let icon_sz = (inner * 0.72).clamp(7.5, 9.5);
+    div().relative().size(px(size_px)).flex_shrink_0()
+        .child(avatar(avatar_id, size_px))
+        .child(div().absolute().right(px(-2.)).bottom(px(-2.)).size(px(outer)).rounded(px(outer * 0.5))
+            .bg(ring_bg).flex().items_center().justify_center()
+            .child(div().size(px(inner)).rounded(px(inner * 0.5)).bg(badge_bg)
+                .flex().items_center().justify_center()
+                .child(icons::icon(icon_name, icon_sz, icon_fg))))
+        .into_any_element()
+}
+
+pub fn animate_one_shot_settle(id: impl Into<ElementId>, el: AnyElement, y_offset: f32, reduced_motion: bool) -> AnyElement {
+    if reduced_motion {
+        return el;
+    }
+    div().child(el).with_animation(
+        id,
+        Animation::new(Duration::from_millis(200)).with_easing(gpui::ease_out_quint()),
+        move |d, t| d.opacity(0.45 + 0.55 * t).mt(px(y_offset * (1.0 - t))),
+    ).into_any_element()
 }
 
 pub fn render_input_ref(input: &InputRef, pal: &Palette, height: f32) -> AnyElement {
@@ -341,7 +385,10 @@ impl AppState {
     }
 }
 
-pub fn animate_modal_card(id: impl Into<ElementId>, card: AnyElement) -> AnyElement {
+pub fn animate_modal_card(id: impl Into<ElementId>, card: AnyElement, reduced_motion: bool) -> AnyElement {
+    if reduced_motion {
+        return card;
+    }
     div().child(card).with_animation(id, Animation::new(Duration::from_millis(160)), |el, t| {
         let e = 1.0 - (1.0 - t).powi(3);
         el.opacity(0.2 + 0.8 * e).mt(px(8.0 * (1.0 - e)))

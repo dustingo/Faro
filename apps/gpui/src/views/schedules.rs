@@ -254,7 +254,7 @@ pub fn render_schedule_modal(app: &mut AppState, window: &mut Window, cx: &mut C
         .child(header).child(body.overflow_y_scrollbar().id("sched-body")).child(footer);
 
     Some(div().absolute().inset_0().bg(pal.backdrop_bg).flex().items_center().justify_center()
-        .child(ui::animate_modal_card("modal-anim-schedule", sheet.into_any_element()))
+        .child(ui::animate_modal_card("modal-anim-schedule", sheet.into_any_element(), app.reduced_motion))
         .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { this.schedule_modal = None; cx.notify(); }))
         .into_any_element())
 }

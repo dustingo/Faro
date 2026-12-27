@@ -97,6 +97,23 @@ pub fn avatar_render_image(id: &str) -> Option<Arc<RenderImage>> {
     AVATAR_IMAGES.get(id).cloned()
 }
 
+pub fn next_default_avatar_id(existing_avatars: &[&str]) -> &'static str {
+    let mut counts = [0usize; 8];
+    for raw in existing_avatars {
+        let resolved = resolve_crew_avatar(Some(*raw));
+        if let Some(idx) = CREW_AVATARS.iter().position(|a| a.id == resolved.id) {
+            counts[idx] += 1;
+        }
+    }
+    let min_idx = counts
+        .iter()
+        .enumerate()
+        .min_by_key(|&(idx, count)| (*count, idx))
+        .map(|(idx, _)| idx)
+        .unwrap_or(0);
+    CREW_AVATARS[min_idx].id
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -114,5 +131,20 @@ mod tests {
         }
         assert_eq!(resolve_crew_avatar("teal-night").label, "分析师");
         assert_eq!(resolve_crew_avatar("unknown").id, "ink-blue");
+    }
+
+    #[test]
+    fn next_default_avatar_id_rotates_and_fills_gaps() {
+        let mut seen: Vec<&str> = Vec::new();
+        for expected in CREW_AVATARS.iter().map(|a| a.id) {
+            let next = next_default_avatar_id(&seen);
+            assert_eq!(next, expected);
+            seen.push(next);
+        }
+        // Wraps around once all 8 are used once.
+        assert_eq!(next_default_avatar_id(&seen), CREW_AVATARS[0].id);
+        // Removing one fills that gap first.
+        seen.retain(|&id| id != "teal-night");
+        assert_eq!(next_default_avatar_id(&seen), "teal-night");
     }
 }

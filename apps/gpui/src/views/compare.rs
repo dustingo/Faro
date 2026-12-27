@@ -285,7 +285,7 @@ impl AppState {
             .child(area.overflow_y_scrollbar().id("compare-body"));
 
         Some(div().absolute().inset_0().bg(pal.backdrop_bg).flex().items_center().justify_center()
-            .child(ui::animate_modal_card("modal-anim-compare", panel.into_any_element()))
+            .child(ui::animate_modal_card("modal-anim-compare", panel.into_any_element(), self.reduced_motion))
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.close_compare(cx))).into_any_element())
     }
 

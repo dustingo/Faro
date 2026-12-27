@@ -366,7 +366,7 @@ impl AppState {
             .child(div().size_full().when(!dock.has_output && dock.status != TerminalStatus::Exited, |el| el.opacity(0.0)).child(terminal));
         if waiting {
             follow_body = follow_body.child(ui::hstack(8.).absolute().top(px(16.)).left(px(20.)).text_size(px(13.)).text_color(pal.ink_secondary)
-                .child(ui::spinner(SharedString::from(format!("terminal-wait-spin-{run_id}")), 12., pal.hairline_strong, pal.sky)).child(status_text));
+                .child(ui::spinner_opt(SharedString::from(format!("terminal-wait-spin-{run_id}")), 12., pal.hairline_strong, pal.sky, self.reduced_motion)).child(status_text));
         } else if self.terminal_display_offset(run_id) > 0 {
             follow_body = follow_body.child(ui::hstack(6.).id("terminal-jump-bottom").absolute().bottom(px(20.)).right(px(26.)).px(px(11.)).py(px(6.))
                 .rounded(px(999.)).border_1().border_color(pal.hairline_strong).bg(pal.sheet_elevated).shadow_md().cursor_pointer()

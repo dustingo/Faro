@@ -59,7 +59,10 @@ impl AppState {
         window.focus(&self.focus_handle, cx);
         window.on_window_should_close(cx, |_, _| { crate::tray::hide_windows(); false });
         let sub = cx.observe_window_visibility(window, |this, vis, _, cx| {
-            if matches!(vis, WindowVisibility::Visible) { this.sync_tray(cx); }
+            if matches!(vis, WindowVisibility::Visible) {
+                this.reduced_motion = crate::tray::prefers_reduced_motion();
+                this.sync_tray(cx);
+            }
             cx.notify();
         });
         self.subscriptions_push(sub);
@@ -69,11 +72,12 @@ impl AppState {
 
     fn no_modal_open(&self) -> bool {
         self.create_draft.is_none() && self.schedule_modal.is_none() && self.confirm_dialog.is_none()
-            && self.compare.is_none() && self.palette.is_none()
+            && self.compare.is_none() && self.palette.is_none() && self.avatar_picker.is_none()
     }
 
     pub fn handle_global_escape(&mut self, cx: &mut Context<Self>) {
         if self.palette.is_some() { self.close_command_palette(cx); return; }
+        if self.avatar_picker.take().is_some() { self.pending_focus_root = true; cx.notify(); return; }
         if self.context_menu.take().is_some() { self.dropdown = None; self.pending_focus_root = true; cx.notify(); return; }
         if self.dropdown.take().is_some() { self.pending_focus_root = true; cx.notify(); return; }
         if self.confirm_dialog.take().is_some() { self.pending_focus_root = true; cx.notify(); return; }
@@ -152,35 +156,48 @@ impl AppState {
                     .on_click(cx.listener(|this, _, _, cx| this.retry_launch_bootstrap(cx)))),
             LaunchPhase::Intro { min_intro_done, error: None } => {
                 let show_status = *min_intro_done && self.loading;
-                let brand = ui::vstack(14.).relative().items_center().child(render_launch_icon(pal, true))
+                let brand = ui::vstack(14.).relative().items_center().child(render_launch_icon(pal, !self.reduced_motion))
                     .child(div().text_size(px(26.)).font_weight(FontWeight::SEMIBOLD).text_color(pal.ink).child("Faro"))
-                    .when(show_status, |this| this.child(
-                        div().absolute().top(px(140.)).left(px(-140.)).right(px(-140.)).flex().justify_center().child(
-                            div().text_size(px(12.)).text_color(pal.ink_muted).whitespace_nowrap()
-                                .child(t_en(lang, "正在准备工作台…", "Preparing workspace…"))
-                                .with_animation(SharedString::from("launch-status-in"), Animation::new(Duration::from_millis(200)).with_easing(ease_out_quint()),
-                                    |el, t| el.opacity(t).relative().top(px(4.0 * (1.0 - t))))
-                        ),
-                    ))
-                    .with_animation(SharedString::from("launch-brand-in"), Animation::new(Duration::from_millis(540)).with_easing(ease_out_quint()),
-                        |el, t| el.opacity(0.45 + 0.55 * t).relative().top(px(10.0 * (1.0 - t))));
-                base().bg(pal.canvas_bg).flex().flex_col().items_center().justify_center().child(brand)
+                    .when(show_status, |this| {
+                        let status_txt = div().text_size(px(12.)).text_color(pal.ink_muted).whitespace_nowrap()
+                            .child(t_en(lang, "正在准备工作台…", "Preparing workspace…"));
+                        let status_el = if self.reduced_motion {
+                            status_txt.into_any_element()
+                        } else {
+                            status_txt.with_animation(SharedString::from("launch-status-in"), Animation::new(Duration::from_millis(200)).with_easing(ease_out_quint()),
+                                |el, t| el.opacity(t).relative().top(px(4.0 * (1.0 - t)))).into_any_element()
+                        };
+                        this.child(
+                            div().absolute().top(px(140.)).left(px(-140.)).right(px(-140.)).flex().justify_center().child(status_el),
+                        )
+                    });
+                let brand_el = if self.reduced_motion {
+                    brand.into_any_element()
+                } else {
+                    brand.with_animation(SharedString::from("launch-brand-in"), Animation::new(Duration::from_millis(540)).with_easing(ease_out_quint()),
+                        |el, t| el.opacity(0.45 + 0.55 * t).relative().top(px(10.0 * (1.0 - t)))).into_any_element()
+                };
+                base().bg(pal.canvas_bg).flex().flex_col().items_center().justify_center().child(brand_el)
             }
             LaunchPhase::Revealing => {
-                let (canvas_bg, ink) = (pal.canvas_bg, pal.ink);
-                base().child(div().absolute().inset_0().flex().items_center().justify_center().with_animation(
-                    SharedString::from("launch-reveal"), Animation::new(Duration::from_millis(760)),
-                    move |el, t| {
-                        let ms = t * 760.0;
-                        let brand_t = ease_in_out((ms / 320.0).clamp(0.0, 1.0));
-                        let bg_t = ease_in_out(((ms - 80.0) / 680.0).clamp(0.0, 1.0));
-                        el.bg(Rgba { a: 1.0 - bg_t, ..canvas_bg }).child(
-                            ui::vstack(14.).relative().top(px(-10.0 * brand_t)).items_center().opacity(1.0 - brand_t)
-                                .child(render_launch_icon(pal, false))
-                                .child(div().text_size(px(26.)).font_weight(FontWeight::SEMIBOLD).text_color(ink).child("Faro")),
-                        )
-                    },
-                ))
+                if self.reduced_motion {
+                    base().bg(Rgba { a: 0.0, ..pal.canvas_bg })
+                } else {
+                    let (canvas_bg, ink) = (pal.canvas_bg, pal.ink);
+                    base().child(div().absolute().inset_0().flex().items_center().justify_center().with_animation(
+                        SharedString::from("launch-reveal"), Animation::new(Duration::from_millis(760)),
+                        move |el, t| {
+                            let ms = t * 760.0;
+                            let brand_t = ease_in_out((ms / 320.0).clamp(0.0, 1.0));
+                            let bg_t = ease_in_out(((ms - 80.0) / 680.0).clamp(0.0, 1.0));
+                            el.bg(Rgba { a: 1.0 - bg_t, ..canvas_bg }).child(
+                                ui::vstack(14.).relative().top(px(-10.0 * brand_t)).items_center().opacity(1.0 - brand_t)
+                                    .child(render_launch_icon(pal, false))
+                                    .child(div().text_size(px(26.)).font_weight(FontWeight::SEMIBOLD).text_color(ink).child("Faro")),
+                            )
+                        },
+                    ))
+                }
             }
             LaunchPhase::Done => return None,
         };
@@ -199,10 +216,10 @@ impl AppState {
             CenterMode::BotBuilder => views::bot_builder::render_bot_builder(self, window, cx),
             CenterMode::Bot { bot_id } => match self.bots.iter().find(|b| &b.id == bot_id).or_else(|| self.bots.first()).cloned() {
                 Some(bot) => views::timeline::render_bot_content(self, &bot, window, cx),
-                None => div().flex().items_center().justify_center().w_full().py(px(80.))
-                    .text_size(px(13.)).text_color(theme::palette(self.theme).ink_muted)
-                    .child(t_en(self.language, "点击左上角 + 新建第一个 Bot。", "Click + in the upper-left corner to create your first Bot."))
-                    .into_any_element(),
+                None => {
+                    let pal = *theme::palette(self.theme);
+                    div().w_full().py(px(32.)).px(px(24.)).child(crate::templates::render_empty_onboarding(self, &pal, cx)).into_any_element()
+                }
             },
             CenterMode::Automations => views::schedules::render_center_automations(self, window, cx),
             CenterMode::Settings => div().into_any_element(),
@@ -291,6 +308,7 @@ impl Render for AppState {
             self.render_command_palette(window, cx),
             self.render_history_modal(window, cx),
             self.render_import_bots_modal(window, cx),
+            self.render_avatar_picker_overlay(window, cx),
             self.render_context_menu(window, cx),
         ];
         let dropdown_overlay = self.render_dropdown_overlay(window, cx);

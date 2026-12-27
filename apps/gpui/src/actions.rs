@@ -77,8 +77,33 @@ impl AppState {
                 let verb = if enabled { t_en(self.language, "已启用", "Enabled") } else { t_en(self.language, "已暂停", "Paused") };
                 self.toast(format!("{verb}「{name}」"));
             }
+            Some(BotUpdateContext::AvatarChange { bot_id }) => {
+                if let Some(d) = self.edit_draft.as_mut().filter(|d| d.bot_id == bot_id) {
+                    d.avatar = updated.config.avatar;
+                }
+                self.toast(t_en(self.language, "已更换守塔员形象", "Crew avatar updated"));
+            }
             None => {}
         }
+    }
+
+    pub fn change_bot_avatar(&mut self, bot_id: &str, avatar_id: &str, cx: &mut Context<Self>) {
+        self.avatar_picker = None;
+        let Some(bot) = self.bots.iter().find(|b| b.id == bot_id).cloned() else { cx.notify(); return };
+        let resolved = crate::avatars::resolve_crew_avatar(Some(avatar_id)).id.to_string();
+        if bot.config.avatar == resolved { cx.notify(); return }
+        if let Some(d) = self.edit_draft.as_mut().filter(|d| d.bot_id == bot_id) {
+            d.avatar = resolved.clone();
+        }
+        let mut config = bot.config.clone();
+        config.avatar = resolved;
+        let spec = spec_of(&bot);
+        self.pending_bot_update = Some(BotUpdateContext::AvatarChange { bot_id: bot.id.clone() });
+        self.bridge.update_bot(CreateBotRequest {
+            id: bot.id, name: bot.name, description: bot.description,
+            bot_type: normalize_bot_type(&bot.bot_type).into(), enabled: bot.enabled, config, spec: Some(spec),
+        });
+        cx.notify();
     }
 
     pub fn handle_bot_update_error(&mut self, err: String) {
@@ -88,21 +113,34 @@ impl AppState {
             Some(BotUpdateContext::CreateEditSave) => if let Some(d) = self.create_draft.as_mut() {
                 d.pending = false; d.error = format!("{prefix}：{err}");
             },
-            Some(BotUpdateContext::ToggleEnabled { .. }) => self.toast(format!("{}：{err}", t_en(self.language, "更新失败", "Update failed"))),
+            Some(BotUpdateContext::ToggleEnabled { .. }) | Some(BotUpdateContext::AvatarChange { .. }) => {
+                self.toast(format!("{}：{err}", t_en(self.language, "更新失败", "Update failed")));
+            }
             None => self.toast(err),
         }
     }
 
-    pub fn handle_bot_run_finished(&mut self, bot_id: &str, result: Result<crate::bridge::RunBotPayload, String>, _cx: &mut Context<Self>) {
+    pub fn handle_bot_run_finished(&mut self, bot_id: &str, result: Result<crate::bridge::RunBotPayload, String>, cx: &mut Context<Self>) {
         let active_same = self.active_bot().is_some_and(|b| b.id == bot_id);
         match result {
             Ok(res) => {
                 self.pin_active_terminal_snapshot();
                 self.bots = res.bots; self.status = Some(res.status); self.scheduler = Some(res.scheduler);
+                let run_id = res.run.id;
                 self.latest_runs.insert(bot_id.into(), res.run.clone());
                 self.record_hydrated_bot(bot_id);
+                if run_id > 0 {
+                    let bid = bot_id.to_string();
+                    self.recent_completions.insert(bid.clone(), run_id);
+                    delay(cx, 350, move |this, cx| {
+                        if this.recent_completions.get(&bid) == Some(&run_id) {
+                            this.recent_completions.remove(&bid);
+                            cx.notify();
+                        }
+                    });
+                }
                 if active_same && self.selected_snapshot.is_none() {
-                    if res.run.id > 0 { self.bridge.mark_run(bot_id.into(), res.run.id, Some(true), None); }
+                    if run_id > 0 { self.bridge.mark_run(bot_id.into(), run_id, Some(true), None); }
                     self.expanded_finding_id = None;
                 }
                 self.bridge.refresh_entries();
@@ -113,6 +151,9 @@ impl AppState {
         self.mark_bot_stopped(bot_id);
         clear_pulse_if_phase(&mut self.node_pulse, bot_id, &["sending", "receiving"]);
         sweep_stale_chain_state(&mut self.active_relays, &mut self.node_pulse, &self.running_bots);
+        if self.running_bots.is_empty() && !self.active_relays.values().any(|r| matches!(r.phase.as_str(), "relaying" | "streaming")) {
+            self.chain_stage_collapsed_live.clear();
+        }
     }
 
     pub fn handle_progress_event(&mut self, mut ev: RunProgressEvent, _cx: &mut Context<Self>) {
@@ -140,8 +181,8 @@ impl AppState {
                     from_bot_id: ev.from_bot_id.clone(), to_bot_id: ev.to_bot_id.clone(),
                     phase: "relaying".into(), reason: ev.reason, item_count: ev.item_count, ts: now,
                 });
-                self.node_pulse.insert(ev.from_bot_id.clone(), NodePulseState { phase: "sending".into(), ts: now });
-                self.node_pulse.insert(ev.to_bot_id.clone(), NodePulseState { phase: "receiving".into(), ts: now });
+                self.node_pulse.insert(ev.from_bot_id.clone(), NodePulseState { phase: "sending".into(), ts: now, settled: false });
+                self.node_pulse.insert(ev.to_bot_id.clone(), NodePulseState { phase: "receiving".into(), ts: now, settled: false });
                 self.mark_bot_running(&ev.to_bot_id, Some(now));
                 self.run_logs.insert(ev.to_bot_id.clone(), Vec::new());
                 let (from_id, to_id) = (ev.from_bot_id, ev.to_bot_id);
@@ -185,7 +226,7 @@ impl AppState {
                         from_bot_id: ev.from_bot_id, to_bot_id: ev.to_bot_id.clone(),
                         phase: "done".into(), reason: ev.reason, item_count: ev.item_count, ts: now,
                     });
-                    self.node_pulse.insert(ev.to_bot_id.clone(), NodePulseState { phase: "done".into(), ts: now });
+                    self.node_pulse.insert(ev.to_bot_id.clone(), NodePulseState { phase: "done".into(), ts: now, settled: false });
                 }
                 if let Some(to_run_id) = ev.to_run_id.filter(|&id| id > 0) {
                     self.hydrating_runs.insert(ev.to_bot_id.clone(), to_run_id);
@@ -198,6 +239,14 @@ impl AppState {
                 self.touch_data();
                 self.bridge.bootstrap();
                 if !failed {
+                    let to_id_settle = ev.to_bot_id.clone();
+                    delay(cx, 350, move |this, cx| {
+                        if let Some(p) = this.node_pulse.get_mut(&to_id_settle).filter(|p| p.ts == now && p.phase == "done" && !p.settled) {
+                            p.settled = true;
+                            this.touch_data();
+                            cx.notify();
+                        }
+                    });
                     let to_id = ev.to_bot_id;
                     delay(cx, 4200, move |this, cx| {
                         let mut changed = false;
@@ -210,6 +259,18 @@ impl AppState {
             }
             "chain_completed" => {
                 sweep_stale_chain_state(&mut self.active_relays, &mut self.node_pulse, &self.running_bots);
+                let live_bots: HashSet<String> = self.running_bots.iter().cloned()
+                    .chain(self.active_relays.values().filter(|r| matches!(r.phase.as_str(), "relaying" | "streaming")).flat_map(|r| [r.from_bot_id.clone(), r.to_bot_id.clone()]))
+                    .collect();
+                if live_bots.is_empty() {
+                    self.chain_stage_collapsed_live.clear();
+                } else {
+                    self.chain_stage_collapsed_live.retain(|root_id| {
+                        self.bots.iter().find(|b| b.id == *root_id)
+                            .and_then(|root| crate::views::chain_stage::collect_chain_graph(&self.bots, root))
+                            .is_some_and(|g| g.levels.iter().flatten().any(|n| live_bots.contains(&n.id)))
+                    });
+                }
                 self.touch_data();
                 self.bridge.bootstrap();
             }
@@ -561,6 +622,10 @@ impl AppState {
                     danger: true, action: ConfirmAction::DeleteSchedule(id),
                 });
             }
+            ContextAction::OpenBotBuilder => self.open_bot_builder(cx),
+            ContextAction::OpenCreateBot => self.open_create_bot_modal_request(cx),
+            ContextAction::OpenImportBots => self.open_import_bots_modal(cx),
+            ContextAction::ImportStarterTemplate(id) => self.import_starter_template(&id, cx),
             ContextAction::None => {}
         }
         cx.notify();
@@ -779,8 +844,8 @@ mod chain_state_tests {
         let mut relays = HashMap::new();
         relays.insert("up->down".into(), ChainRelayState { from_bot_id: "up".into(), to_bot_id: "down".into(), phase: "relaying".into(), reason: "test".into(), item_count: 0, ts: 1 });
         let mut pulses = HashMap::new();
-        pulses.insert("up".into(), NodePulseState { phase: "sending".into(), ts: 1 });
-        pulses.insert("down".into(), NodePulseState { phase: "receiving".into(), ts: 1 });
+        pulses.insert("up".into(), NodePulseState { phase: "sending".into(), ts: 1, settled: false });
+        pulses.insert("down".into(), NodePulseState { phase: "receiving".into(), ts: 1, settled: false });
         sweep_stale_chain_state(&mut relays, &mut pulses, &HashSet::new());
         assert!(relays.is_empty() && pulses.is_empty());
     }
@@ -788,7 +853,7 @@ mod chain_state_tests {
     #[test]
     fn clear_pulse_if_phase_removes_sending_on_fast_downstream_finish() {
         let mut pulses = HashMap::new();
-        pulses.insert("up".into(), NodePulseState { phase: "sending".into(), ts: 100 });
+        pulses.insert("up".into(), NodePulseState { phase: "sending".into(), ts: 100, settled: false });
         clear_pulse_if_phase(&mut pulses, "up", &["sending"]);
         assert!(!pulses.contains_key("up"));
     }

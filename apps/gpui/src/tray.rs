@@ -166,6 +166,16 @@ mod platform {
             }
         }
     }
+    pub fn prefers_reduced_motion() -> bool {
+        use objc2::runtime::{AnyClass, AnyObject, Bool};
+        unsafe {
+            let Some(cls) = AnyClass::get(c"NSWorkspace") else { return false };
+            let ws: *mut AnyObject = msg_send![cls, sharedWorkspace];
+            if ws.is_null() { return false; }
+            let v: Bool = msg_send![ws, accessibilityDisplayShouldReduceMotion];
+            v.as_bool()
+        }
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -181,9 +191,10 @@ mod platform {
     pub fn hide_windows() {}
     pub fn show_windows() {}
     pub fn sync_window_appearance(_: crate::theme::ThemeKind) {}
+    pub fn prefers_reduced_motion() -> bool { false }
 }
 
-pub use platform::{hide_windows, show_windows, sync_window_appearance, TrayHandle};
+pub use platform::{hide_windows, prefers_reduced_motion, show_windows, sync_window_appearance, TrayHandle};
 
 pub fn update_menu(h: &TrayHandle, summary: &str, labels: &[String], ids: &[String], lang: UiLanguage) {
     h.update_menu(summary, labels, ids, lang);

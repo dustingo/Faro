@@ -109,6 +109,7 @@ const FALLBACK_OBSERVATION_RETENTION_DAYS: u32 = 30;
 struct DbFileIdentity { path: PathBuf, #[cfg(unix)] dev: u64, #[cfg(unix)] ino: u64 }
 
 static CONNECTION_CACHE: OnceLock<Mutex<HashMap<DbFileIdentity, Arc<Mutex<Connection>>>>> = OnceLock::new();
+static DB_OPEN_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 fn db_file_identity(path: &Path) -> Option<DbFileIdentity> {
     let canonical = std::fs::canonicalize(path).ok()?;
@@ -208,6 +209,13 @@ pub struct Database { db_path: PathBuf, conn: Arc<Mutex<Connection>> }
 impl Database {
     pub fn open(db_path: impl AsRef<Path>) -> Result<Self> {
         let path = db_path.as_ref().to_path_buf();
+        if let Some(ident) = db_file_identity(&path) {
+            if let Ok(g) = CONNECTION_CACHE.get_or_init(Default::default).lock() {
+                if let Some(c) = g.get(&ident) { return Ok(Self { db_path: path, conn: Arc::clone(c) }); }
+            }
+        }
+        // Serialize cold opens across startup threads (e.g. scheduler + bootstrap) so WAL/DDL never contend on a fresh DB.
+        let _open_guard = DB_OPEN_LOCK.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
         if let Some(ident) = db_file_identity(&path) {
             if let Ok(g) = CONNECTION_CACHE.get_or_init(Default::default).lock() {
                 if let Some(c) = g.get(&ident) { return Ok(Self { db_path: path, conn: Arc::clone(c) }); }
@@ -1923,6 +1931,36 @@ mod tests {
         assert_eq!(db.list_bot_runs("heavy", 20)?.len(), 1);
         let compacted = db.compact_storage()?;
         assert_eq!(compacted.freelist_bytes, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_cold_open_on_fresh_db_never_locks() -> Result<()> {
+        for round in 0..5 {
+            let tmp = tempfile::tempdir()?;
+            let db_path = tmp.path().join(format!("fresh-{round}.db"));
+            let barrier = Arc::new(std::sync::Barrier::new(8));
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    let p = db_path.clone();
+                    let b = Arc::clone(&barrier);
+                    std::thread::spawn(move || {
+                        b.wait();
+                        Database::open(&p)
+                    })
+                })
+                .collect();
+            let mut first_ptr = None;
+            for h in handles {
+                let db = h.join().expect("thread panicked")?;
+                let ptr = Arc::as_ptr(&db.conn);
+                if let Some(expected) = first_ptr {
+                    assert_eq!(ptr, expected, "all cold openers must share one pooled connection");
+                } else {
+                    first_ptr = Some(ptr);
+                }
+            }
+        }
         Ok(())
     }
 }

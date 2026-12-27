@@ -155,7 +155,7 @@ impl AppState {
         Some(div().absolute().inset_0().bg(pal.backdrop_bg).flex().items_center().justify_center().occlude()
             .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _, cx| this.handle_drag_mouse_move(ev, cx)))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.finish_active_drag(cx)))
-            .child(ui::animate_modal_card("modal-anim-settings", panel.into_any_element()))
+            .child(ui::animate_modal_card("modal-anim-settings", panel.into_any_element(), self.reduced_motion))
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { stash_if_dirty(this, cx); this.close_settings(); cx.notify(); }))
             .into_any_element())
     }

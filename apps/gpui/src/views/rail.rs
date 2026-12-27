@@ -93,14 +93,14 @@ pub fn render_rail(app: &mut AppState, window: &mut Window, cx: &mut Context<App
         } else {
             let (mut visited, mut children) = (HashSet::new(), Vec::new());
             for b in &groups.running_roots {
-                children.push(render_rail_node(app, data, bot_map, b, 0, true, &mut visited, &groups.children_by_parent, active_bot_id.as_deref(), &pal, lang, cx));
+                children.push(render_rail_node(app, data, bot_map, b, 0, true, true, &mut visited, &groups.children_by_parent, active_bot_id.as_deref(), &pal, lang, cx));
             }
             if !groups.running_roots.is_empty() && !groups.idle_roots.is_empty() {
                 children.push(div().h(px(1.)).w_full().my(px(6.)).bg(pal.hairline_strong).opacity(0.7).into_any_element());
             }
             for b in groups.idle_roots.iter().chain(app.bots.iter()) {
                 if !visited.contains(&b.id) {
-                    children.push(render_rail_node(app, data, bot_map, b, 0, true, &mut visited, &groups.children_by_parent, active_bot_id.as_deref(), &pal, lang, cx));
+                    children.push(render_rail_node(app, data, bot_map, b, 0, true, true, &mut visited, &groups.children_by_parent, active_bot_id.as_deref(), &pal, lang, cx));
                 }
             }
             ui::vstack(4.).children(children).into_any_element()
@@ -114,8 +114,33 @@ pub fn render_rail(app: &mut AppState, window: &mut Window, cx: &mut Context<App
         .child(ui::hstack(2.)
             .child(ui::with_tooltip(ui::icon_button("rail-import-bot", "import", 15., &pal, Some(pal.ink_secondary))
                 .on_click(cx.listener(|this, _, _, cx| this.open_import_bots_modal(cx))), t_en(lang, "导入 Bot 配置", "Import Bot config")))
-            .child(ui::with_tooltip(ui::icon_button("rail-new-bot", "plus", 19., &pal, Some(pal.ink_secondary))
-                .on_click(cx.listener(|this, _, _, cx| this.open_create_bot_modal_request(cx))), t_en(lang, "新建 Bot (⌘N)", "New Bot (⌘N)"))));
+            .child(ui::with_tooltip(
+                ui::icon_button("rail-new-bot", "plus", 19., &pal, Some(pal.ink_secondary))
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
+                        let (x, y): (f32, f32) = (ev.position.x.into(), ev.position.y.into());
+                        let lang = this.language;
+                        let mut items = vec![
+                            ContextMenuItem::action(t_en(lang, "用 AI 一句话搭建", "Build with AI"), "spark", ContextAction::OpenBotBuilder),
+                            ContextMenuItem::action(t_en(lang, "手动新建 Bot (⌘N)", "New Bot (⌘N)"), "plus", ContextAction::OpenCreateBot),
+                            ContextMenuItem::divider(),
+                        ];
+                        for tpl in crate::templates::STARTER_TEMPLATES {
+                            let label = if lang == UiLanguage::En { tpl.menu_en } else { tpl.menu_zh };
+                            items.push(ContextMenuItem::action(label, tpl.icon, ContextAction::ImportStarterTemplate(tpl.id.into())));
+                        }
+                        items.push(ContextMenuItem::divider());
+                        items.push(ContextMenuItem::action(t_en(lang, "导入 Bot 配置 (JSON)", "Import Bot config (JSON)"), "import", ContextAction::OpenImportBots));
+                        this.open_context_menu(ContextMenuState {
+                            x: x.max(8.0),
+                            y: y + 10.0,
+                            header_title: t_en(lang, "新建或一键导入模板", "Create or import template"),
+                            header_sub: t_en(lang, "只读安全 · 可随时编辑或删除", "Read-only safe · edit or remove anytime"),
+                            items,
+                        }, cx);
+                        cx.stop_propagation();
+                    })),
+                t_en(lang, "新建 Bot 或模板 (⌘N)", "New Bot or template (⌘N)"),
+            )));
 
     let hidden_dock = app.terminal_dock.as_ref().filter(|d| {
         if d.run_id == BUILDER_RUN_ID { !matches!(app.center, CenterMode::BotBuilder) } else { app.dock_visible_for_current().is_none() }
@@ -179,17 +204,29 @@ fn sample_polyline(pts: &[(f32, f32)], cum: &[f32], dist: f32) -> (f32, f32) {
     *pts.last().unwrap()
 }
 
-fn render_chain_elbow(bot_id: &str, is_last: bool, is_hi: bool, phase: &str, pal: &Palette) -> AnyElement {
+fn paint_dot(w: &mut gpui::Window, cx_p: f32, cy_p: f32, r: f32, color: Rgba) {
+    let mut pb = PathBuilder::fill();
+    let tau = std::f32::consts::TAU;
+    for i in 0..10usize {
+        let a = (i as f32 / 10.0) * tau;
+        let p = point(px(cx_p + r * a.cos()), px(cy_p + r * a.sin()));
+        if i == 0 { pb.move_to(p); } else { pb.line_to(p); }
+    }
+    pb.close();
+    if let Ok(path) = pb.build() { w.paint_path(path, color); }
+}
+
+fn render_chain_elbow(bot_id: &str, is_first: bool, is_last: bool, is_hi: bool, phase: &str, pal: &Palette, reduced_motion: bool) -> AnyElement {
     let (is_rel, is_str, is_done) = (phase == "relaying", phase == "streaming", phase == "done");
-    let track = if is_rel { with_alpha(pal.sky, 0.28) } else if is_str { with_alpha(pal.sky, 0.72) }
-        else if is_done { with_alpha(pal.ok, 0.85) } else if is_hi { with_alpha(pal.sky, 0.55) } else { pal.hairline_strong };
-    let arrow_base = if is_rel { with_alpha(pal.sky, 0.45) } else { track };
-    let (stroke_w, hs, sky) = (if is_rel || is_str || is_done { 1.65 } else { 1.4 }, pal.hairline_strong, pal.sky);
-    let paint = move |pulse_t: Option<f32>| canvas(|_, _, _| {}, move |b, _, w, _| {
-        let (x0, y_top, y_mid, x_tip) = (b.origin.x.as_f32() + 6.5, b.origin.y.as_f32() - 2.0, b.origin.y.as_f32() + b.size.height.as_f32() * 0.5, b.origin.x.as_f32() + b.size.width.as_f32() - 1.5);
-        let (aw, ah) = (4.2_f32, 2.6_f32);
-        let x_end = (x_tip - aw + 0.6).max(x0 + 2.0);
-        let r = 5.5_f32.min((x_end - x0) * 0.85).max(2.0);
+    let track = if is_rel { with_alpha(pal.sky, 0.30) } else if is_str { with_alpha(pal.sky, 0.62) }
+        else if is_done { with_alpha(pal.ok, 0.78) } else if is_hi { with_alpha(pal.sky, 0.45) } else { pal.hairline_strong };
+    let (stroke_w, hs, sky) = (if is_rel || is_str || is_done { 1.35 } else { 1.25 }, pal.hairline_strong, pal.sky);
+    let paint = move |pulse: Option<(f32, bool)>| canvas(|_, _, _| {}, move |b, _, w, _| {
+        let x0 = b.origin.x.as_f32() + 6.5;
+        let y_top = if is_first { b.origin.y.as_f32() + 2.0 } else { b.origin.y.as_f32() - 4.0 };
+        let y_mid = b.origin.y.as_f32() + b.size.height.as_f32() * 0.5;
+        let x_end = (b.origin.x.as_f32() + b.size.width.as_f32() - 3.5).max(x0 + 2.0);
+        let r = 6.0_f32.min((x_end - x0) * 0.85).max(2.0);
         let mut pts = vec![(x0, y_top), (x0, y_mid - r)];
         for s in 1..=8 {
             let u = s as f32 / 8.0;
@@ -201,47 +238,55 @@ fn render_chain_elbow(bot_id: &str, is_last: bool, is_hi: bool, phase: &str, pal
         for (i, &(x, y)) in pts.iter().enumerate() { if i == 0 { pb.move_to(point(px(x), px(y))); } else { pb.line_to(point(px(x), px(y))); } }
         if let Ok(path) = pb.build() { w.paint_path(path, track); }
         if !is_last {
-            let mut cp = PathBuilder::stroke(px(1.4));
+            let mut cp = PathBuilder::stroke(px(1.25));
             cp.move_to(point(px(x0), px(y_mid - r)));
             cp.line_to(point(px(x0), px(b.origin.y.as_f32() + b.size.height.as_f32() + 4.0)));
             if let Ok(path) = cp.build() { w.paint_path(path, hs); }
         }
-        let mut tip_boost = 0.0_f32;
-        if let Some(t) = pulse_t.filter(|t| *t < 0.72) {
-            let u = (t / 0.72).clamp(0.0, 1.0);
-            let mut cum = Vec::with_capacity(pts.len()); cum.push(0.0_f32);
-            for i in 1..pts.len() { cum.push(cum[i - 1] + (pts[i].0 - pts[i - 1].0).hypot(pts[i].1 - pts[i - 1].1)); }
-            let total = *cum.last().unwrap_or(&0.0);
-            if total > 1.0 {
-                let beam = (total * 0.42).max(10.0);
-                let head = (u * u * (3.0 - 2.0 * u)) * (total + beam);
-                let tail = head - beam;
-                for seg in 0..10 {
-                    let (d0, d1) = ((tail + seg as f32 / 10.0 * beam).clamp(0.0, total), (tail + (seg + 1) as f32 / 10.0 * beam).clamp(0.0, total));
-                    if d1 - d0 <= 0.15 { continue; }
-                    let frac = (seg as f32 + 0.5) / 10.0;
-                    let env = if frac < 0.82 { (frac / 0.82).powi(2) } else { 1.0 - 0.25 * ((frac - 0.82) / 0.18) };
-                    let (p0, p1) = (sample_polyline(&pts, &cum, d0), sample_polyline(&pts, &cum, d1));
-                    for (sw, a) in [(3.4, env * 0.24), (2.0, env * 0.96)] {
-                        let mut bp = PathBuilder::stroke(px(sw));
-                        bp.move_to(point(px(p0.0), px(p0.1))); bp.line_to(point(px(p1.0), px(p1.1)));
-                        if let Ok(path) = bp.build() { w.paint_path(path, with_alpha(sky, a)); }
+        if let Some((t, streaming)) = pulse {
+            let cutoff = if streaming { 0.88 } else { 0.78 };
+            if t < cutoff {
+                let u = (t / cutoff).clamp(0.0, 1.0);
+                let fade_in = (u / 0.12).clamp(0.0, 1.0);
+                let fade_out = ((1.0 - u) / 0.16).clamp(0.0, 1.0);
+                let env_global = fade_in * fade_out;
+                let mut cum = Vec::with_capacity(pts.len()); cum.push(0.0_f32);
+                for i in 1..pts.len() { cum.push(cum[i - 1] + (pts[i].0 - pts[i - 1].0).hypot(pts[i].1 - pts[i - 1].1)); }
+                let total = *cum.last().unwrap_or(&0.0);
+                if total > 1.0 && env_global > 0.02 {
+                    let beam = (total * if streaming { 0.40 } else { 0.34 }).clamp(8.0, 18.0);
+                    let (core_a, halo_a) = if streaming { (0.42_f32, 0.15_f32) } else { (0.92_f32, 0.30_f32) };
+                    let head = (u * u * (3.0 - 2.0 * u)) * total;
+                    let tail = (head - beam).max(0.0);
+                    let span = (head - tail).max(0.0);
+                    if span > 0.4 {
+                        for seg in 0..8 {
+                            let f0 = seg as f32 / 8.0;
+                            let f1 = (seg + 1) as f32 / 8.0;
+                            let (p0, p1) = (sample_polyline(&pts, &cum, tail + f0 * span), sample_polyline(&pts, &cum, tail + f1 * span));
+                            let a = env_global * core_a * ((f0 + f1) * 0.5).powi(2) * 0.55;
+                            let mut bp = PathBuilder::stroke(px(1.35));
+                            bp.move_to(point(px(p0.0), px(p0.1))); bp.line_to(point(px(p1.0), px(p1.1)));
+                            if let Ok(path) = bp.build() { w.paint_path(path, with_alpha(sky, a)); }
+                        }
                     }
+                    let hp = sample_polyline(&pts, &cum, head);
+                    paint_dot(w, hp.0, hp.1, 3.0, with_alpha(sky, halo_a * env_global));
+                    paint_dot(w, hp.0, hp.1, 1.6, with_alpha(sky, core_a * env_global));
                 }
-                let dist = (head - total).abs();
-                if dist < beam * 0.6 { tip_boost = (1.0 - dist / (beam * 0.6)).clamp(0.0, 1.0); }
             }
         }
-        let mut ap = PathBuilder::fill();
-        ap.move_to(point(px(x_tip), px(y_mid))); ap.line_to(point(px(x_tip - aw), px(y_mid - ah))); ap.line_to(point(px(x_tip - aw), px(y_mid + ah))); ap.close();
-        if let Ok(path) = ap.build() { w.paint_path(path, if tip_boost > 0.01 { with_alpha(sky, (0.45 + 0.55 * tip_boost).clamp(0.0, 1.0)) } else { arrow_base }); }
     }).size_full();
-    let box_el = div().w(px(18.)).min_h(px(56.)).h_full().flex_shrink_0();
-    if is_rel {
-        box_el.child(div().size_full().with_animation(SharedString::from(format!("rail-elbow-beam-{bot_id}")), Animation::new(Duration::from_millis(1100)).repeat(), move |el, t| el.child(paint(Some(t))))).into_any_element()
+    // Use absolute inset_0 so Taffy gives the canvas the exact stretched height of the row (avoiding 0-height collapse inside min_h + flex items_stretch).
+    let box_el = div().relative().w(px(18.)).min_h(px(56.)).flex_shrink_0();
+    let inner = if is_rel && !reduced_motion {
+        div().absolute().inset_0().child(div().size_full().with_animation(SharedString::from(format!("rail-elbow-beam-{bot_id}")), Animation::new(Duration::from_millis(1100)).repeat(), move |el, t| el.child(paint(Some((t, false)))))).into_any_element()
+    } else if is_str && !reduced_motion {
+        div().absolute().inset_0().child(div().size_full().with_animation(SharedString::from(format!("rail-elbow-stream-{bot_id}")), Animation::new(Duration::from_millis(2400)).repeat(), move |el, t| el.child(paint(Some((t, true)))))).into_any_element()
     } else {
-        box_el.child(paint(None)).into_any_element()
-    }
+        div().absolute().inset_0().child(paint(None)).into_any_element()
+    };
+    box_el.child(inner).into_any_element()
 }
 
 fn subtree_stats(bot_id: &str, app: &AppState, data: &RailNodeData, cbp: &HashMap<String, Vec<BotRecord>>, seen: &mut HashSet<String>) -> (usize, bool) {
@@ -266,7 +311,7 @@ fn mark_subtree_visited(children: &[BotRecord], cbp: &HashMap<String, Vec<BotRec
 #[allow(clippy::too_many_arguments)]
 fn render_rail_node(
     app: &AppState, data: &RailNodeData, bot_map: &HashMap<String, BotRecord>, bot: &BotRecord,
-    depth: usize, is_last_child: bool, visited: &mut HashSet<String>, cbp: &HashMap<String, Vec<BotRecord>>,
+    depth: usize, is_first_child: bool, is_last_child: bool, visited: &mut HashSet<String>, cbp: &HashMap<String, Vec<BotRecord>>,
     active_bot_id: Option<&str>, pal: &Palette, lang: UiLanguage, cx: &mut Context<AppState>,
 ) -> AnyElement {
     if !visited.insert(bot.id.clone()) { return div().into_any_element(); }
@@ -275,7 +320,8 @@ fn render_rail_node(
     let latest = app.latest_runs.get(&bot.id);
     let up_id = valid_chain_upstream(bot, bot_map);
     let relay_phase = up_id.as_ref().and_then(|up| data.relays.get(&format!("{up}->{}", bot.id))).map(|r| r.phase.as_str()).unwrap_or("");
-    let pulse_phase = app.node_pulse.get(&bot.id).map(|p| p.phase.as_str());
+    let pulse = app.node_pulse.get(&bot.id);
+    let pulse_phase = pulse.map(|p| p.phase.as_str());
     let is_relay_active = matches!(relay_phase, "relaying" | "streaming");
     let has_issue = cur_attn > 0 || matches!(bot.last_status.as_deref(), Some("failed" | "partial"));
     let state = if !bot.enabled && !is_run { "paused" } else if pulse_phase == Some("receiving") { "receiving" }
@@ -308,8 +354,13 @@ fn render_rail_node(
     let is_collapsed = !child_bots.is_empty() && app.collapsed_chains.contains(&bot.id) && !sub_active;
     let spin_color = if is_sky { pal.sky } else { pal.amber };
     let trail = if is_run || matches!(state, "sending" | "receiving") {
-        ui::spinner(SharedString::from(format!("rail-spin-{}", bot.id)), 13., with_alpha(spin_color, 0.18), spin_color)
-    } else if state == "done" { icons::icon("check", 12., pal.ok).into_any_element() }
+        ui::spinner_opt(SharedString::from(format!("rail-spin-{}", bot.id)), 13., with_alpha(spin_color, 0.18), spin_color, app.reduced_motion)
+    } else if state == "done" {
+        let chk = icons::icon("check", 12., pal.ok).into_any_element();
+        if let Some(p) = pulse.filter(|p| !p.settled) {
+            ui::animate_one_shot_settle(SharedString::from(format!("rail-done-{}-{}", bot.id, p.ts)), chk, 2.5, app.reduced_motion)
+        } else { chk }
+    }
     else if !is_run && hist_attn > 0 { div().px(px(5.)).rounded(px(6.)).bg(pal.crit_tint).text_size(px(11.)).text_color(pal.crit).child(hist_attn.to_string()).into_any_element() }
     else if state == "attention" { ui::status_dot(6., pal.crit).into_any_element() }
     else { div().into_any_element() };
@@ -340,13 +391,13 @@ fn render_rail_node(
         }));
 
     let mut row_els = Vec::new();
-    if let Some(up) = &up_id { row_els.push(render_chain_elbow(&bot.id, is_last_child, is_sel || active_bot_id == Some(up.as_str()), relay_phase, pal)); }
+    if let Some(up) = &up_id { row_els.push(render_chain_elbow(&bot.id, is_first_child, is_last_child, is_sel || active_bot_id == Some(up.as_str()), relay_phase, pal, app.reduced_motion)); }
     row_els.push(item.into_any_element());
     let children_el = if child_bots.is_empty() { div().into_any_element() }
         else if is_collapsed { mark_subtree_visited(&child_bots, cbp, visited); div().into_any_element() }
         else {
             let total = child_bots.len();
-            let els: Vec<_> = child_bots.iter().enumerate().map(|(i, c)| render_rail_node(app, data, bot_map, c, depth + 1, i + 1 == total, visited, cbp, active_bot_id, pal, lang, cx)).collect();
+            let els: Vec<_> = child_bots.iter().enumerate().map(|(i, c)| render_rail_node(app, data, bot_map, c, depth + 1, i == 0, i + 1 == total, visited, cbp, active_bot_id, pal, lang, cx)).collect();
             ui::vstack(4.).pl(px(if depth >= 2 { 6. } else { 10. })).children(els).into_any_element()
         };
     ui::vstack(0.).child(div().flex().items_stretch().children(row_els)).child(children_el).into_any_element()

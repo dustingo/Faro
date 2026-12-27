@@ -231,7 +231,7 @@ fn render_active_builder(
     if waiting {
         term_area = term_area.child(ui::hstack(8.).absolute().top(px(16.)).left(px(16.))
             .text_size(px(12.5)).text_color(pal.ink_secondary)
-            .child(ui::spinner("builder-wait-spin", 12., pal.hairline_strong, pal.ink_secondary))
+            .child(ui::spinner_opt("builder-wait-spin", 12., pal.hairline_strong, pal.ink_secondary, app.reduced_motion))
             .child(status_text));
     }
     div().size_full().flex().flex_col().overflow_hidden().child(header)
@@ -247,7 +247,7 @@ fn render_bundle_bar(app: &AppState, pal: &Palette, lang: UiLanguage, pty_live: 
         BuilderBundleStatus::Checking => Some(
             ui::hstack(7.).flex_shrink_0().h(px(34.)).px(px(14.)).bg(pal.pill_bg)
                 .border_b_1().border_color(pal.hairline).text_size(px(12.)).text_color(pal.ink_secondary)
-                .child(ui::spinner("builder-bundle-check", 11., pal.hairline_strong, pal.ink_secondary))
+                .child(ui::spinner_opt("builder-bundle-check", 11., pal.hairline_strong, pal.ink_secondary, app.reduced_motion))
                 .child(t_en(lang, "校验中…", "Validating…")).into_any_element(),
         ),
         BuilderBundleStatus::Error(err) => {

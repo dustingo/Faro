@@ -88,7 +88,10 @@ impl CompareState {
 }
 
 #[derive(Debug, Clone)]
-pub enum BotUpdateContext { InspectorSave, CreateEditSave, ToggleEnabled { bot_id: String, enabled: bool } }
+pub struct AvatarPickerState { pub bot_id: String, pub x: f32, pub y: f32 }
+
+#[derive(Debug, Clone)]
+pub enum BotUpdateContext { InspectorSave, CreateEditSave, ToggleEnabled { bot_id: String, enabled: bool }, AvatarChange { bot_id: String } }
 
 #[derive(Debug, Clone)]
 pub enum ScheduleActionContext { Upsert { name: String, no_weekdays: bool }, Toggle { enabled: bool }, Delete { name: String } }
@@ -140,9 +143,15 @@ pub enum UpdateInstallState {
 pub struct AppState {
     pub bridge: Bridge, pub paths: crate::models::RuntimePaths, pub prefs: GuiPrefs,
     pub theme: crate::theme::ThemeKind, pub language: UiLanguage, pub loading: bool,
+    pub reduced_motion: bool,
     pub launch_phase: LaunchPhase, pub center: CenterMode, pub last_non_settings_center: CenterMode,
     pub inspector_collapsed: bool, pub inspector_width: f32, pub follow_up_split_ratio: f32,
     pub active_drag: Option<ActiveDrag>, pub bots_expanded: bool,
+    pub avatar_picker: Option<AvatarPickerState>,
+    pub chain_stage_expanded: HashSet<String>,
+    pub chain_stage_collapsed_live: HashSet<String>,
+    pub recent_completions: HashMap<String, i64>,
+    pub pending_template_import: Option<(String, bool)>,
     pub bots: Vec<BotRecord>, pub schedules: Vec<ScheduleRecord>,
     pub settings: Option<AppSettings>, pub settings_draft: Option<AppSettings>,
     pub settings_dirty: bool, pub settings_section: String,
@@ -225,10 +234,17 @@ impl AppState {
         let terminal_canvas_view = cx.new(|_| crate::terminal::TerminalCanvasView::new(terminal_canvas_params.clone(), terminal_focus.clone(), terminal_ui.clone(), tb, weak));
         let state = Self {
             bridge, paths, prefs, theme, language, loading: true,
+            reduced_motion: crate::tray::prefers_reduced_motion(),
             launch_phase: LaunchPhase::Intro { min_intro_done: false, error: None },
             center: CenterMode::Inbox, last_non_settings_center: CenterMode::Inbox,
             inspector_collapsed: true, inspector_width, follow_up_split_ratio, active_drag: None,
-            bots_expanded: true, bots: Vec::new(), schedules: Vec::new(), settings: None,
+            bots_expanded: true,
+            avatar_picker: None,
+            chain_stage_expanded: HashSet::new(),
+            chain_stage_collapsed_live: HashSet::new(),
+            recent_completions: HashMap::new(),
+            pending_template_import: None,
+            bots: Vec::new(), schedules: Vec::new(), settings: None,
             settings_draft: None, settings_dirty: false, settings_section: "general".into(),
             status: None, scheduler: None, reports_dir: String::new(), latest_runs: HashMap::new(),
             entries: Vec::new(), overview_stats: None, storage_stats: Default::default(),
@@ -544,14 +560,34 @@ impl AppState {
             BridgeEvent::BotsImported(Ok(outcome)) => {
                 self.import_modal = None;
                 self.remove_inputs_with_prefix("import:");
-                self.bridge.bootstrap();
-                let (c, w) = (outcome.imported_bot_ids.len(), outcome.warnings.len());
-                let suffix = if w == 0 { String::new() } else if self.language == UiLanguage::En {
-                    format!(" ({w} warning(s) — check delivery targets)")
-                } else { format!("（{w} 条提示：请检查投递目标绑定）") };
-                self.toast(if self.language == UiLanguage::En { format!("Imported {c} Bot(s){suffix}") } else { format!("已导入 {c} 个 Bot{suffix}") });
+                let pending_tpl = self.pending_template_import.take();
+                if let (Some((title, ai_enabled)), Some(first_id)) = (pending_tpl, outcome.imported_bot_ids.first().cloned()) {
+                    self.selected_snapshot = None;
+                    self.inspector_collapsed = true;
+                    self.center = CenterMode::Bot { bot_id: first_id };
+                    self.toast(if ai_enabled {
+                        if self.language == UiLanguage::En {
+                            format!("Imported \"{title}\" — run the upstream Bot to see the chain live")
+                        } else {
+                            format!("已导入「{title}」，点「立即运行」体验脚本 → AI 联动")
+                        }
+                    } else if self.language == UiLanguage::En {
+                        format!("Imported \"{title}\" — upstream check is ready; downstream AI Bot paused (no local AI CLI detected)")
+                    } else {
+                        format!("已导入「{title}」：上游只读巡检已就绪，未检测到本机 AI CLI，下游 AI Bot 已暂存为暂停")
+                    });
+                    self.bridge.bootstrap();
+                } else {
+                    self.bridge.bootstrap();
+                    let (c, w) = (outcome.imported_bot_ids.len(), outcome.warnings.len());
+                    let suffix = if w == 0 { String::new() } else if self.language == UiLanguage::En {
+                        format!(" ({w} warning(s) — check delivery targets)")
+                    } else { format!("（{w} 条提示：请检查投递目标绑定）") };
+                    self.toast(if self.language == UiLanguage::En { format!("Imported {c} Bot(s){suffix}") } else { format!("已导入 {c} 个 Bot{suffix}") });
+                }
             }
             BridgeEvent::BotsImported(Err(err)) => {
+                self.pending_template_import = None;
                 if let Some(m) = self.import_modal.as_mut() { m.pending = false; m.error = err; }
                 else { self.toast(format!("{}：{err}", t_en(self.language, "导入失败", "Import failed"))); }
             }

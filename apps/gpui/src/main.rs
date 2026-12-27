@@ -9,7 +9,7 @@ mod launch_agent;
 #[allow(dead_code)] mod models;
 mod prefs; mod pty;
 #[allow(dead_code)] mod rail_sort;
-mod state; mod terminal; mod terminal_help;
+mod state; mod templates; mod terminal; mod terminal_help;
 #[allow(dead_code)] mod theme;
 mod tray; mod ui; mod views;
 #[cfg(test)] mod rearch_tests;

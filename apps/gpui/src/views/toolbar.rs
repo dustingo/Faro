@@ -4,10 +4,10 @@ use gpui::{
     ParentElement, StatefulInteractiveElement, Styled,
 };
 
-use crate::i18n::{t, t_en};
+use crate::i18n::{t, t_en, UiLanguage};
 use crate::icons;
 use crate::models::{bot_schedule_label, spec_of, CenterMode};
-use crate::state::AppState;
+use crate::state::{AppState, AvatarPickerState};
 use crate::theme;
 use crate::ui;
 
@@ -30,7 +30,29 @@ pub fn render_toolbar(app: &AppState, window: &mut gpui::Window, cx: &mut Contex
 
     let mut title_row = ui::hstack(10.).flex_1().min_w(px(0.));
     if let Some(b) = &bot {
-        title_row = title_row.child(ui::avatar((!b.config.avatar.is_empty()).then_some(b.config.avatar.as_str()), 30.));
+        let av_bid = b.id.clone();
+        let picker_open = app.avatar_picker.as_ref().is_some_and(|p| p.bot_id == b.id);
+        title_row = title_row.child(ui::with_tooltip(
+            div().id("toolbar-bot-avatar").p(px(2.)).rounded(px(10.)).flex().items_center().justify_center()
+                .flex_shrink_0().cursor_pointer().border_1()
+                .border_color(if picker_open { pal.sky } else { theme::clear() })
+                .bg(if picker_open { pal.active_bg } else { theme::clear() })
+                .hover(move |s| s.bg(pal.hover_bg))
+                .child(ui::avatar((!b.config.avatar.is_empty()).then_some(b.config.avatar.as_str()), 30.))
+                .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                    this.context_menu = None;
+                    this.dropdown = None;
+                    if this.avatar_picker.as_ref().is_some_and(|p| p.bot_id == av_bid) {
+                        this.avatar_picker = None;
+                    } else {
+                        let (x, y): (f32, f32) = (ev.position.x.into(), ev.position.y.into());
+                        this.avatar_picker = Some(AvatarPickerState { bot_id: av_bid.clone(), x: (x - 16.0).max(8.0), y: y + 18.0 });
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
+                })),
+            t_en(lang, "点击更换守塔员形象", "Click to change watch crew avatar"),
+        ));
     } else if matches!(eff, CenterMode::BotBuilder) {
         title_row = title_row.child(icons::icon("spark", 19., pal.sky));
     }
@@ -95,4 +117,46 @@ pub fn render_toolbar(app: &AppState, window: &mut gpui::Window, cx: &mut Contex
         bar = bar.child(actions);
     }
     bar.into_any_element()
+}
+
+impl AppState {
+    pub fn render_avatar_picker_overlay(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let picker = self.avatar_picker.clone()?;
+        let bot = self.bots.iter().find(|b| b.id == picker.bot_id)?.clone();
+        let (pal, lang, vp) = (*theme::palette(self.theme), self.language, window.viewport_size());
+        let selected = crate::views::inspector::resolve_avatar_id(&bot.config.avatar);
+        let popover_w = 296.0_f32;
+        let x = picker.x.clamp(8.0, (vp.width.as_f32() - popover_w - 8.0).max(8.0));
+        let y = picker.y.clamp(8.0, (vp.height.as_f32() - 210.0).max(8.0));
+        let mut grid = div().flex().flex_wrap().gap(px(6.));
+        for crew in crate::avatars::CREW_AVATARS {
+            let (bid, sid, active) = (bot.id.clone(), crew.id.to_string(), selected == crew.id);
+            let lbl = if lang == UiLanguage::En { crew.label_en } else { crew.label };
+            grid = grid.child(
+                div().id(gpui::SharedString::from(format!("tb-avatar-{sid}"))).w(px(63.)).py(px(7.)).px(px(4.))
+                    .rounded(px(10.)).border_1()
+                    .border_color(if active { pal.sky } else { pal.hairline })
+                    .bg(if active { pal.active_bg } else { pal.canvas_bg })
+                    .flex().flex_col().items_center().gap(px(4.)).cursor_pointer()
+                    .hover(move |s| s.bg(pal.hover_bg))
+                    .child(ui::avatar(Some(crew.id), 36.))
+                    .child(div().w_full().truncate().text_center().text_size(px(10.5))
+                        .text_color(if active { pal.ink } else { pal.ink_secondary }).child(lbl))
+                    .on_click(cx.listener(move |this, _, _, cx| this.change_bot_avatar(&bid, &sid, cx))),
+            );
+        }
+        let panel = ui::vstack(10.).id("avatar-picker-popover").absolute().left(px(x)).top(px(y)).w(px(popover_w))
+            .p(px(12.)).rounded(px(14.)).border_1().border_color(pal.sheet_border).bg(pal.sheet_elevated)
+            .shadow_lg().occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(ui::row_between(8.)
+                .child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(pal.ink)
+                    .child(t_en(lang, "选择守塔员形象", "Choose crew avatar")))
+                .child(ui::icon_button("avatar-picker-close", "x", 13., &pal, Some(pal.ink_muted))
+                    .on_click(cx.listener(|this, _, _, cx| { this.avatar_picker = None; cx.notify(); }))))
+            .child(grid);
+        Some(div().absolute().inset_0().occlude()
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { this.avatar_picker = None; cx.notify(); }))
+            .child(panel).into_any_element())
+    }
 }
