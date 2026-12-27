@@ -27,7 +27,7 @@ pub fn beijing_today_str(now: DateTime<FixedOffset>) -> String { local_today_str
 pub fn validate_safe_path_segment(label: &str, raw: &str) -> Result<()> {
     let trimmed = raw.trim();
     if trimmed.is_empty() { bail!("{label} 不能为空"); }
-    if trimmed != raw || matches!(trimmed, "." | "..") || trimmed.contains(['/', '\\']) || trimmed.chars().any(char::is_control) {
+    if trimmed != raw || trimmed == "." || trimmed.contains("..") || trimmed.contains(['/', '\\']) || trimmed.chars().any(char::is_control) {
         bail!("{label} '{raw}' 包含非法路径字符");
     }
     let mut comps = Path::new(trimmed).components();
@@ -262,6 +262,8 @@ mod tests {
         assert!(validate_safe_path_segment("Bot ID", "disk-check_1").is_ok());
         assert!(validate_safe_path_segment("Bot ID", "").is_err());
         assert!(validate_safe_path_segment("Bot ID", "..").is_err());
+        assert!(validate_safe_path_segment("Bot ID", "..a").is_err());
+        assert!(validate_safe_path_segment("Bot ID", "a..b").is_err());
         assert!(validate_safe_path_segment("Bot ID", "../evil").is_err());
         assert!(validate_safe_path_segment("Bot ID", "/tmp/evil").is_err());
         assert!(validate_safe_path_segment("Bot ID", "a\\b").is_err());
