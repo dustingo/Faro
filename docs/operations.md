@@ -12,9 +12,9 @@ shasum -a 256 -c Faro-0.3.0-beta.5-arm64.dmg.sha256
 
 确认校验结果为 `OK` 后，挂载 DMG，将 Faro 拖入「应用程序」。可从 [GitHub Releases](https://github.com/dustingo/Faro/releases) 下载最新 Beta 安装包；若当前安装包尚未完成 Apple 公证或系统拦截，可[从源码构建](../README.zh-CN.md#快速开始)。
 
-1. 新建工作区没有预装任务。点击「＋ → 脚本任务 → 填入本机示例」，确认命令为 `/usr/bin/printf`，手动创建并运行。应看到 `Hello from Faro` 和退出码 0。
-2. 在终端先登录所需 CLI。新建 AI 任务时，点模型选择框，选择 CLI 和具体模型。测试连接只验证一次短请求，可能产生费用。后台 AI 任务会自动透传本机 CLI 权限（无需人工确认），请仅对可信的提示词与工作目录启用自动运行。
-3. 追问会打开交互终端，继承 CLI 自身的权限及信任策略。授权前请确认 CLI 请求访问的目录范围。若默认模型被拒绝，显式选择账号支持的模型，再输入问题。切换模型不会自动重发原问题。
+1. 新建工作区默认干净无预塞数据。首次打开可直接在空态引导页（或左侧 `Bots` 旁的 `＋` 菜单）一键导入只读联动模板（如「本机健康巡检 → AI 诊断」）、打开「用 AI 一句话搭建」终端工作台，或点击「手动新建 → 脚本任务 → 填入本机示例」（`/usr/bin/printf`）立即试跑。
+2. 在终端先登录所需 CLI。新建 AI 任务时，点模型选择框，选择 CLI 和具体模型。测试连接只验证一次短请求，可能产生费用。后台 AI 任务会自动透传本机 CLI 权限（无需人工确认），请仅对可信的提示词与工作目录启用自动运行；长耗时任务可在执行环境中开启「无超时限制」或调高超时上限（最高 24 小时）。
+3. AI 任务运行期间可查看实时动作流，若当前 CLI 支持续接，点击「转入终端接管」即可停止后台运行并在右侧终端接手同一会话；对已完成结果追问同样会打开交互终端，继承 CLI 自身的权限及信任策略。授权前请确认 CLI 请求访问的目录范围。若默认模型被拒绝，显式选择账号支持的模型，再输入问题。切换模型不会自动重发原问题。
 4. 关闭窗口后托盘进程仍在运行；如需开机自动值守，可在「设置 → 通用」打开「登录 macOS 时自动启动」。应用启动时默认检查一次 GitHub Releases，检测到新版本后会在左侧栏底部轻提示（可在「设置 → 通用」关闭「启动时检查更新」）；若当前为公证版 `.app` 且位于可写目录（如 `/Applications`），可直接在「设置 → 通用 → 版本与更新」点击「立即更新并重启」，Faro 会自动走全局代理下载 `.app.zip`、校验 SHA-256 与代码签名/公证票据、安全退出并原地替换重启。手动升级、还原、卸载前，请先从托盘退出 Faro 并停止自行启动的 `faro daemon`。
 
 ## 升级前备份
@@ -46,17 +46,20 @@ FARO_DB="$restore/faro.db" ./target/release/faro --data-dir "$restore" schedules
 
 核对后退出旧实例，把原数据目录整体改名保留，再将已验证的恢复目录放回原位置。不要混用不同备份的 `-wal`、`-shm` 文件。若是自定义路径，同步核对实际数据库文件名。启动 GUI 前检查补跑窗口及启用的计划，避免恢复后重复对外写入。
 
-## 运行记录查询与配置导出/导入
+## 运行记录查询、存储保留与配置导出/导入
 
-除桌面端外，也可以通过 `faro-cli` 直接检索历史运行或跨设备分享 Bot 与联动链配置：
+除桌面端外，也可以通过 `faro-cli` 直接检索历史运行、调整本地存储预算，或跨设备分享 Bot 与联动链配置：
 
 ```bash
 # 查看最近运行记录（支持按 Bot / 状态筛选，--json 便于脚本消费）
 ./target/release/faro runs list --bot mac_disk_check --limit 20
 ./target/release/faro runs show 72 --json
 
+# 调整运行记录保留天数、单 Bot 保留上限与 SQLite 体积预算（默认 30 天 / 30 条 / 256 MB，收藏记录不清理）
+./target/release/faro config set --retention-days 30 --max-runs 30 --max-db-mb 256
+
 # 导出单个 Bot 或整条联动链（默认自动剥离明文密钥，保留 ${VAR} 与 op:// 引用）
-./target/release/faro bots export mac_disk_check --chain -o disk-chain.json
+./target/release/faro bots export mac_disk_check --with-chain -o disk-chain.json
 
 # 导入到当前或新工作区（冲突时可附加 --overwrite，或在桌面端左侧 Bots 栏点击导入图标）
 ./target/release/faro bots import disk-chain.json

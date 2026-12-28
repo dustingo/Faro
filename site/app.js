@@ -1,17 +1,35 @@
-const AVATAR_IDS = new Set([
-  "ink-blue",
-  "warm-terracotta",
-  "silver-lilac",
-  "teal-night",
-  "rose-noon",
-  "golden-hour",
-  "soft-sage",
-  "plum-dusk",
-]);
+const AVATAR_CATALOG = [
+  { id: "ink-blue", zh: "墨蓝领航", en: "Ink Blue" },
+  { id: "warm-terracotta", zh: "赤陶巡航", en: "Terracotta" },
+  { id: "silver-lilac", zh: "银紫观测", en: "Silver Lilac" },
+  { id: "teal-night", zh: "青夜守望", en: "Teal Night" },
+  { id: "rose-noon", zh: "暮粉通讯", en: "Rose Noon" },
+  { id: "golden-hour", zh: "暖金灯塔", en: "Golden Hour" },
+  { id: "soft-sage", zh: "柔绿记录", en: "Soft Sage" },
+  { id: "plum-dusk", zh: "梅紫值班", en: "Plum Dusk" },
+];
+
+const AVATAR_IDS = new Set(AVATAR_CATALOG.map((a) => a.id));
 
 function renderAvatarSvg(key) {
   const id = AVATAR_IDS.has(key) ? key : "ink-blue";
   return `<img src="assets/avatars/${id}.png" alt="" draggable="false" />`;
+}
+
+function cornerGlyphSvg(kind) {
+  const open =
+    '<svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">';
+  if (kind === "ok") return `${open}<path d="m5 12.5 4.2 4.2 9.8-9.8"/></svg>`;
+  if (kind === "warn") return `${open}<path d="M12 7v6"/><circle cx="12" cy="17" r="1"/></svg>`;
+  if (kind === "crit") return `${open}<path d="M6.5 6.5l11 11"/><path d="M17.5 6.5l-11 11"/></svg>`;
+  return `${open}<circle cx="12" cy="12" r="7"/></svg>`;
+}
+
+function renderAvatarWithStatus(avatarKey, kind) {
+  return `<span class="inbox-avatar-wrap">
+    <span class="inbox-avatar-pic">${renderAvatarSvg(avatarKey)}</span>
+    <span class="inbox-avatar-corner is-${kind}">${cornerGlyphSvg(kind)}</span>
+  </span>`;
 }
 
 const UI_TEXT = {
@@ -22,31 +40,31 @@ const UI_TEXT = {
     navInstall: "安装",
     navScreens: "界面一览",
     heroTitle: "让本地脚本和 AI 组队值守",
-    heroSub: "平时跑轻量脚本巡检，发现异常再自动拉起 AI 排查；数据概览看清 14 天运行脉搏，收件箱报告清晰易读，纯原生 Rust 桌面端静默值守。",
+    heroSub: "一句话用本机 AI 搭好巡检链，或一键套用联动模板；平时跑轻量脚本巡检，发现异常自动拉起 AI 排查，运行中随时切入终端接管，纯原生 Rust 桌面端静默值守。",
     heroDownload: "下载 macOS Beta (Apple Silicon)",
     heroCta: "前往 GitHub",
     appInbox: "收件箱",
     appOverview: "数据概览",
     appSettings: "设置",
     appChainTree: "含联动编排",
-    demoHint: "试试点选左侧「数据概览」与「收件箱」，或点击 Bot 节点体验联动、追问与历史对比。",
-    flowTitle: "把巡检、数据概览、追问和历史对比串起来",
+    demoHint: "试试点左侧「+」体验一句话搭建与模板，或点「收件箱」、Bot 顶栏头像与「立即运行」体验实时接管。",
+    flowTitle: "把巡检、数据概览、实时接管和历史对比串起来",
     flowSub: "切换下面三个场景，看看 Faro 怎么把单次脚本变成会协作的值守小队。",
-    flowTabChain: "多 Bot 联动编排",
-    flowTabSplit: "左右对照分屏追问",
+    flowTabChain: "30 秒搭建与联动编排",
+    flowTabSplit: "运行接管与分屏追问",
     flowTabNative: "数据概览与原生体验",
     clisTitle: "直接复用你本机装好的 AI CLI",
     clisBody: "不用再填一遍 API Key。Faro 直接拉起你终端里已经登录的本地 AI CLI，原有账号、工具、MCP 和 Skills 都能接着用。",
-    clisCommon: "常见支持：Claude Code、Codex、Gemini CLI、Cursor Agent、Pi 等。",
+    clisCommon: "常见支持：Claude Code、Codex、Gemini CLI、Antigravity、Pi、OpenCode、Cursor Agent 等。",
     clisRightTitle: "每个 Bot 各自选模型，互不打架",
     clisRightBody: "前置巡检跑不花钱的本地脚本，根因排查交给 Claude Code，日报整理交给 Codex；需要统一代理或环境变量，在全局设置里配一次就行。",
-    clisRightBody2: "对着历史记录继续追问时，随时可以换另一个本地 CLI 或模型接着聊。",
+    clisRightBody2: "长耗时任务支持开启「无超时限制」；运行中或跑完后，都能随时拉起终端接手或换另一个本地 CLI 接着聊。",
     archLeftTitle: "静默值守，只在真有事时打扰你",
     archLeftBody: "按你的计划自动在后台值班，关掉窗口也留在菜单栏继续跑，服务器无桌面环境也能常驻。",
     archLeftBody2: "支持飞书交互卡片、钉钉 ActionCard、企业微信彩色 Markdown、Slack Block Kit、Discord Embeds、Telegram、Bark、推推卡片与通用 Webhook；可按「仅异常告警」结合 AI 自主判定级别、按规则冷却与指纹去重防刷屏，也能切到「日报 / 巡检模式」每次运行稳定投递结果。",
     archRightTitle: "数据不出本机，零遥测",
     archRightBody: "没有云端中转，不收集任何遥测。所有运行记录、配置和历史会话都安安静静留在你自己的设备里。",
-    archRightBody2: "用到的密钥只在运行前注入内存，日志和导出内容自动打码，不把明文留在磁盘上。",
+    archRightBody2: "凭证支持 ${VAR} 与 1Password op:// 动态注入，日志与导出自动打码；默认按 30 天保留期与 256 MB 数据库预算自动清理瘦身（星标记录永久保留）。",
     installTitle: "下载 Beta 或几条命令从源码运行",
     installSub: "桌面端基于 Rust（GPUI）原生构建，面向 Apple Silicon Mac。可直接从 GitHub Releases 下载 DMG，或使用 Xcode 命令行工具与 Rust 1.85+ 从源码启动。",
     installTabDmg: "下载 macOS DMG",
@@ -79,8 +97,8 @@ const UI_TEXT = {
     screensTitle: "界面一览",
     screensSub: "数据概览、报告卡片、运行简报与追问以及差异对比——全部由原生 GPUI 绘制。",
     shotOverview: "数据概览：运行趋势、状态分布与 Bot 脉搏",
-    shotInbox: "收件箱：按 Bot 筛选、一键已读与两行摘要报告卡",
-    shotBrief: "运行简报与追问：清爽排版报告，底部直连本机 CLI",
+    shotInbox: "收件箱：守塔员头像与状态角标、按 Bot 筛选与两行摘要报告卡",
+    shotBrief: "联动简报与追问：顶部常驻联动条、排版报告与底部本机 CLI 追问框",
     shotCompare: "运行对比：Unified / Split 差异与指标趋势",
     ovTitle: "运行脉搏",
     ovSub: "最近 14 天运行趋势、状态分布与 Bot 健康度",
@@ -103,31 +121,31 @@ const UI_TEXT = {
     navInstall: "Install",
     navScreens: "Screens",
     heroTitle: "Your local crew of Bots, always on watch.",
-    heroSub: "Run lightweight scripts on a schedule, wake local AI CLIs when something breaks, watch a 14-day pulse in Overview, read calm report cards, and follow up side by side in a native Rust desktop app.",
+    heroSub: "Describe what to watch in plain words or import a starter chain in one click. Run lightweight scripts on a schedule, wake local AI CLIs when something breaks, take over live runs in a split terminal, and track a 14-day pulse in a native Rust desktop app.",
     heroDownload: "Download macOS Beta (Apple Silicon)",
     heroCta: "View on GitHub",
     appInbox: "Inbox",
     appOverview: "Overview",
     appSettings: "Settings",
     appChainTree: "Chained tree",
-    demoHint: "Try Overview and Inbox on the left, or click a Bot node to explore chaining, follow-ups, and run diffs.",
-    flowTitle: "Connect checks, overview, follow-ups, and historical diffs",
+    demoHint: "Try '+' on the left for AI Builder & starter templates, or click Inbox, the Bot avatar, and Run now for live takeover.",
+    flowTitle: "Connect checks, overview, live takeover, and historical diffs",
     flowSub: "Switch between these three workflows to see how single scripts grow into a native local crew.",
-    flowTabChain: "Chained Bot orchestration",
-    flowTabSplit: "Side-by-side follow-up",
+    flowTabChain: "30s setup & Bot chaining",
+    flowTabSplit: "Live takeover & split follow-up",
     flowTabNative: "Overview & native desktop",
     clisTitle: "Uses the AI CLIs already on your Mac",
     clisBody: "No extra API keys needed. Faro calls the local AI CLIs already signed in on your machine, keeping your account, tools, MCP servers, and Skills.",
-    clisCommon: "Works with Claude Code, Codex, Gemini CLI, Cursor Agent, Pi, and more.",
+    clisCommon: "Works with Claude Code, Codex, Gemini CLI, Antigravity, Pi, OpenCode, Cursor Agent, and more.",
     clisRightTitle: "Each Bot picks its own CLI and model",
     clisRightBody: "Run zero-cost shell scripts for checks, route root-cause analysis to Claude Code, summarize digests with Codex, and share proxy or env profiles in Settings.",
-    clisRightBody2: "Switch to a different local CLI or model anytime when following up on a past run.",
+    clisRightBody2: "Enable 'No timeout limit' for long runs, take over a live session mid-run, or swap to another local CLI anytime when following up.",
     archLeftTitle: "Quiet on watch, loud only when it matters",
     archLeftBody: "Runs on your schedule in the background. Close the window and Faro keeps watching from the menu bar or as a headless daemon.",
     archLeftBody2: "Deliver native cards to Feishu, DingTalk ActionCards, Slack Block Kit, Discord Embeds, Telegram, Bark, and Tuitui, colored Markdown to WeCom, and structured JSON to webhooks. Run in alert-only mode with AI self-assessed severity, per-rule cooldown, and fingerprint deduplication, or switch to daily digest mode to deliver every healthy check and AI report.",
     archRightTitle: "Stays on your machine, zero telemetry",
     archRightBody: "No cloud relay and no telemetry. Every run report, config, and session stays strictly on your own device.",
-    archRightBody2: "Secrets are injected only when a Bot starts and redacted automatically from logs and exports.",
+    archRightBody2: "Supports ${VAR} and 1Password op:// dynamic secret lookups with automatic log/export redaction, plus 30-day retention and a 256 MB SQLite size budget (starred runs are never pruned).",
     installTitle: "Download Beta DMG or build from source",
     installSub: "Desktop app is built natively in Rust (GPUI) for Apple Silicon Macs. Grab the DMG from GitHub Releases, or build from source with Xcode Command Line Tools and Rust 1.85+.",
     installTabDmg: "macOS DMG",
@@ -160,8 +178,8 @@ const UI_TEXT = {
     screensTitle: "Screens",
     screensSub: "Overview, report cards, brief & follow-ups, and run diffs—all rendered natively with GPUI.",
     shotOverview: "Overview: run trend, status mix, and Bot pulse",
-    shotInbox: "Inbox: Bot filter, mark-all-read, and scannable report cards",
-    shotBrief: "Brief & follow-up: clean report view with a local CLI prompt below",
+    shotInbox: "Inbox: Watch Crew avatars with status badges, Bot filter, and scannable cards",
+    shotBrief: "Brief & follow-up: top-pinned chain bar, formatted report, and local CLI prompt",
     shotCompare: "Run comparison: Unified / Split diff and metric trends",
     ovTitle: "Run pulse",
     ovSub: "14-day trends, status mix, and Bot health",
@@ -191,41 +209,41 @@ const FLOW_SCENARIOS = {
   chain: {
     zh: [
       {
-        title: "1. 上游巡检先探路",
-        desc: "定时跑本地脚本或接口探测，不花 Token，先把指标和告警级别算清楚。",
-        code: "disk-watch · shell script\ndisk_pct = 89%\nthreshold > 85% -> HIGH",
+        title: "1. 一句话搭建或套用模板起步",
+        desc: "在内置「AI 创建工作台」告诉本机 AI 你想监控什么（自动写脚本并生成配置，不接触任何密钥），或一键导入只读模板；上游脚本定时巡检不花 Token。",
+        code: "AI Builder / 1-click template\ndisk-watch · shell script\ndisk_pct = 89% (> 85% -> HIGH)",
         tone: "gold",
       },
       {
-        title: "2. 触发条件到了自动交棒",
-        desc: "下游 Bot 可选触发时机（异常时 / 仅成功时 / 有新发现 / 失败时 / 完成后），无论是 AI Bot 还是脚本 Bot（通过 FARO_UPSTREAM_* 环境变量与脱敏上下文文件）都能直接拿到上游结论与指标；保存时自动防循环。",
+        title: "2. 顶部常驻联动条，按条件自动交棒",
+        desc: "联动 Bot 顶部常驻紧凑链路条；下游可选触发时机（异常时 / 仅成功时 / 有新发现 / 失败时 / 完成后），AI 与脚本（FARO_UPSTREAM_*）均自动接收上游结论。",
         code: "disk-watch -> analyst (on_attention)\nscript downstream: FARO_UPSTREAM_*\nbuild -> push: on_success (skip on error)",
         tone: "gold",
       },
       {
         title: "3. 多级协作再合并发群",
-        desc: "「故障分析」用本机 Claude Code 查明根因并自主判定告警级别（faro:alert），交给「值班汇总」推送飞书、Slack、Discord、Telegram 或 Bark；整条联动链还能一键导出/导入共享。",
-        code: "analyst -> ops-digest (faro:alert=high)\nfeishu / slack / telegram / bark\nfaro bots export --chain -> share JSON",
+        desc: "「故障分析」用本机 Claude Code 查明根因并自主判定告警级别（faro:alert），交给「值班汇总」推送飞书、Slack、Discord、Telegram 或 Bark；整条链路支持导出分享。",
+        code: "analyst -> ops-digest (faro:alert=high)\nfeishu / slack / telegram / bark\nfaro bots export --with-chain -> JSON",
         tone: "emerald",
       },
     ],
     en: [
       {
-        title: "1. Upstream script checks first",
-        desc: "Run a zero-token shell script or HTTP probe first, capturing metrics and alert levels cleanly.",
-        code: "disk-watch · shell script\ndisk_pct = 89%\nthreshold > 85% -> HIGH",
+        title: "1. Start with AI Builder or a template",
+        desc: "Describe what to watch in the built-in AI Bot Builder (writes scripts and validates chains without touching secrets) or import a 1-click starter template. Upstream scripts run at zero token cost.",
+        code: "AI Builder / 1-click template\ndisk-watch · shell script\ndisk_pct = 89% (> 85% -> HIGH)",
         tone: "gold",
       },
       {
-        title: "2. Hand off when conditions match",
-        desc: "Downstream Bots pick an upstream Bot and trigger rule (on alert, on success, findings, failure, or always). Both AI Bots and script Bots (via FARO_UPSTREAM_* env vars and redacted context files) receive upstream findings automatically; cycles are blocked on save.",
+        title: "2. Top-pinned chain bar & smart handoffs",
+        desc: "Chained Bots keep a compact pipeline bar pinned at the top. Downstream AI Bots and script Bots (via FARO_UPSTREAM_* env vars and redacted context files) receive upstream findings automatically.",
         code: "disk-watch -> analyst (on_attention)\nscript downstream: FARO_UPSTREAM_*\nbuild -> push: on_success (skip on error)",
         tone: "gold",
       },
       {
         title: "3. Chain deeper and notify cleanly",
-        desc: "Incident Analyst investigates with local Claude Code and self-assesses severity (faro:alert), then hands off to Ops Digest for Feishu, Slack, Discord, Telegram, or Bark—and whole chains export/import as clean JSON.",
-        code: "analyst -> ops-digest (faro:alert=high)\nfeishu / slack / telegram / bark\nfaro bots export --chain -> share JSON",
+        desc: "Incident Analyst investigates with local Claude Code and self-assesses severity (faro:alert), then hands off to Ops Digest for Feishu, Slack, Discord, Telegram, or Bark—and whole chains export cleanly.",
+        code: "analyst -> ops-digest (faro:alert=high)\nfeishu / slack / telegram / bark\nfaro bots export --with-chain -> JSON",
         tone: "emerald",
       },
     ],
@@ -233,39 +251,41 @@ const FLOW_SCENARIOS = {
   split: {
     zh: [
       {
-        title: "1. 点开任意一条历史记录",
-        desc: "收件箱和历史列表保存着每次运行的完整结论和原始输出，哪怕是凌晨两点的报错也能翻出来。",
-        code: "run #102 · incident-analyst\nfrom: disk-watch #101\nsession: ready to resume",
+        title: "1. 运行中看实时动作，随时终端接管",
+        desc: "AI 后台排查时实时提炼当前正在调用的工具或命令；想亲自插手，点一下「转入终端接管」就能停掉后台并在右侧终端无缝续上原会话。",
+        code: "live stream -> Bash: tail access.log\nclick: Take over in terminal\nresume live session in split PTY",
+        tone: "emerald",
       },
       {
-        title: "2. 左看报告，右接本机终端",
-        desc: "输入问题后自动展开左右分屏，左边留着报告对照，右边直接拉起本机 AI CLI 接着聊。",
+        title: "2. 跑完后左看报告，右接本机终端",
+        desc: "点开任意历史记录（哪怕凌晨两点的报错），在底部输入问题即展开左右分屏：左边钉住原始结论对照，右边直接拉起本机 AI CLI 接着聊。",
         code: "$ claude --resume\ncontext: report + raw log\nsplit: 46% doc | 54% pty",
         tone: "emerald",
       },
       {
-        title: "3. 专注全屏或收起都随手切",
-        desc: "拖拽中间分割线调整宽度，一键专注全屏，或者按 Esc 收到底部保留对话，切去别的 Bot 回来继续。",
-        code: "Esc -> fold, keep alive\nFocus -> 100% terminal\nSwitch -> swap local CLI",
+        title: "3. 专注全屏、收起保留或切换模型",
+        desc: "拖拽分割线调整宽度，一键专注全屏，按 Esc 收到底部保留对话切去别的 Bot，或开启「无超时限制」跑长耗时任务。",
+        code: "Esc -> fold, keep alive\nFocus -> 100% terminal\nExecution -> no_timeout / 24h cap",
         tone: "emerald",
       },
     ],
     en: [
       {
-        title: "1. Open any saved record",
-        desc: "Inbox and run history retain every execution report and raw output, including earlier failures.",
-        code: "run #102 · incident-analyst\nfrom: disk-watch #101\nsession: ready to resume",
+        title: "1. Live action stream & mid-run takeover",
+        desc: "Watch the active tool or command extracted live while an AI Bot runs. Click 'Take over in terminal' anytime to stop the background run and resume that exact session in the split PTY.",
+        code: "live stream -> Bash: tail access.log\nclick: Take over in terminal\nresume live session in split PTY",
+        tone: "emerald",
       },
       {
-        title: "2. Side-by-side split terminal",
-        desc: "Ask a question to open a split view: original report on the left, live local CLI terminal on the right.",
+        title: "2. Post-run side-by-side split terminal",
+        desc: "Open any saved run—even a 2 a.m. failure—and ask a question to open a split view: original report pinned on the left, live local CLI terminal on the right.",
         code: "$ claude --resume\ncontext: report + raw log\nsplit: 46% doc | 54% pty",
         tone: "emerald",
       },
       {
-        title: "3. Resize, focus, or fold",
-        desc: "Drag the divider, switch to full-width Focus mode, or press Esc to fold while keeping the session alive.",
-        code: "Esc -> fold, keep alive\nFocus -> 100% terminal\nSwitch -> swap local CLI",
+        title: "3. Resize, focus, fold, or run without timeout",
+        desc: "Drag the divider, jump to full-width Focus mode, press Esc to fold while keeping the session alive, or enable 'No timeout limit' for long jobs.",
+        code: "Esc -> fold, keep alive\nFocus -> 100% terminal\nExecution -> no_timeout / 24h cap",
         tone: "emerald",
       },
     ],
@@ -279,9 +299,9 @@ const FLOW_SCENARIOS = {
         tone: "emerald",
       },
       {
-        title: "2. 纯原生 Rust (GPUI)，无待机动画",
-        desc: "不依赖 WebView / Electron，也没有后台动画循环；收件箱与数据概览采用缓存化静态绘制，SQLite WAL 复用连接并内置 FTS5 trigram 检索。7 Bot 1800×1040 实测稳态约 87 MB、待机 CPU 接近 0。",
-        code: "idle: ~87 MB · ~0% CPU\nterminal: cached row shaping\nsqlite: WAL + FTS5 trigram",
+        title: "2. 纯原生 Rust (GPUI) 与存储预算",
+        desc: "无 WebView / Electron、无待机动画循环（实测稳态约 87 MB、待机 CPU ~0%）；默认 30 天保留期与 256 MB SQLite 预算自动增量瘦身，星标记录永久保留。",
+        code: "idle: ~87 MB · ~0% CPU\nretention: 30d · 256 MB budget\nsqlite: WAL + FTS5 trigram",
         tone: "emerald",
       },
       {
@@ -299,9 +319,9 @@ const FLOW_SCENARIOS = {
         tone: "emerald",
       },
       {
-        title: "2. Native Rust (GPUI), zero idle animation",
-        desc: "No WebView or Electron process tree, and no background animation loop. Inbox and Overview use cached static primitives, paired with reused SQLite WAL connections and FTS5 trigram search. Measured at ~87 MB steady and ~0% idle CPU in a 7-Bot 1800×1040 workspace.",
-        code: "idle: ~87 MB · ~0% CPU\nterminal: cached row shaping\nsqlite: WAL + FTS5 trigram",
+        title: "2. Native Rust (GPUI) & bounded storage",
+        desc: "No WebView or Electron and zero idle animation (~87 MB steady, ~0% idle CPU). Default 30-day retention and a 256 MB SQLite budget compact old runs automatically while keeping starred runs.",
+        code: "idle: ~87 MB · ~0% CPU\nretention: 30d · 256 MB budget\nsqlite: WAL + FTS5 trigram",
         tone: "emerald",
       },
       {
@@ -332,7 +352,7 @@ FARO_DATA_DIR="$(mktemp -d)"
   --params '{"script_command":"/usr/bin/printf","script_args":["Hello from Faro"]}'
 ./target/release/faro --data-dir "$FARO_DATA_DIR" bots run hello --json
 ./target/release/faro --data-dir "$FARO_DATA_DIR" runs list --bot hello
-./target/release/faro --data-dir "$FARO_DATA_DIR" bots export hello --chain -o hello-chain.json`,
+./target/release/faro --data-dir "$FARO_DATA_DIR" bots export hello --with-chain -o hello-chain.json`,
   },
 };
 
@@ -694,6 +714,12 @@ const state = {
 };
 
 let toastTimer = null;
+let chainTimers = [];
+
+function clearChainTimers() {
+  chainTimers.forEach((id) => clearTimeout(id));
+  chainTimers = [];
+}
 
 function tr(key) {
   return UI_TEXT[state.lang][key] ?? key;
@@ -827,7 +853,9 @@ function renderToolbar() {
   const run = getCurrentRun(bot);
   bar.innerHTML = `
     <div class="toolbar-left">
-      <span class="bot-avatar">${renderAvatarSvg(bot.avatar)}</span>
+      <button type="button" class="toolbar-avatar-btn" id="btn-toolbar-avatar" title="${state.lang === "zh" ? "点击更换守塔员形象" : "Click to change Watch Crew avatar"}">
+        <span class="bot-avatar">${renderAvatarSvg(bot.avatar)}</span>
+      </button>
       <h2 class="toolbar-title">${escapeHtml(bot.name[state.lang])}</h2>
     </div>
     <div class="toolbar-actions">
@@ -843,6 +871,7 @@ function renderToolbar() {
       <button type="button" class="app-icon-btn" id="btn-app-more" aria-label="More actions" title="•••">•••</button>
     </div>`;
 
+  document.getElementById("btn-toolbar-avatar")?.addEventListener("click", () => openAvatarPickerOverlay(bot));
   document.getElementById("btn-sched-info")?.addEventListener("click", () => {
     showToast(state.lang === "zh" ? `当前调度：${bot.schedule.zh}` : `Schedule: ${bot.schedule.en}`);
   });
@@ -873,16 +902,37 @@ function renderChainStageHtml(bot) {
       : (state.lang === "zh" ? "已协同完成" : "Synced");
   };
 
-  const e1Class = state.chainPhase === "relay1" ? "is-relaying" : state.chainPhase === "done" ? "is-done" : "";
-  const e2Class = state.chainPhase === "relay2" ? "is-relaying" : state.chainPhase === "done" ? "is-done" : "";
+  const e1Class =
+    state.chainPhase === "relay1"
+      ? "is-relaying"
+      : state.chainPhase === "step2"
+        ? "is-streaming"
+        : state.chainPhase === "done" || state.chainPhase === "relay2" || state.chainPhase === "step3"
+          ? "is-done"
+          : "";
+  const e2Class =
+    state.chainPhase === "relay2"
+      ? "is-relaying"
+      : state.chainPhase === "step3"
+        ? "is-streaming"
+        : state.chainPhase === "done"
+          ? "is-done"
+          : "";
   const e1Label =
     state.chainPhase === "relay1"
-      ? (state.lang === "zh" ? "⚡ 传递信号" : "⚡ Relaying")
+      ? (state.lang === "zh" ? "交棒传递" : "Relaying")
       : (WHEN_LABELS[analyst.when]?.[state.lang] ?? analyst.when);
   const e2Label =
     state.chainPhase === "relay2"
-      ? (state.lang === "zh" ? "⚡ 传递信号" : "⚡ Relaying")
+      ? (state.lang === "zh" ? "交棒传递" : "Relaying")
       : (WHEN_LABELS[digest.when]?.[state.lang] ?? digest.when);
+
+  const conduitSvg = `
+    <svg class="chain-edge-line" viewBox="0 0 80 14" aria-hidden="true">
+      <path class="conduit-track" d="M 3 7 L 73 7" />
+      <circle class="conduit-comet" cx="8" cy="7" r="2.3" />
+      <path class="conduit-chevron" d="M 70.5 3.6 L 75.5 7 L 70.5 10.4" />
+    </svg>`;
 
   const whenOptions = Object.entries(WHEN_LABELS)
     .map(
@@ -894,7 +944,7 @@ function renderChainStageHtml(bot) {
   return `
     <section class="chain-stage ${state.isRunningChain ? "is-live" : ""}">
       <div class="chain-stage-head">
-        <span class="chain-stage-title">${state.lang === "zh" ? "协作链路 · 3 个 Bot 编排" : "Chain orchestration · 3 Bots"}</span>
+        <span class="chain-stage-title">${state.lang === "zh" ? "协作链路 · 顶部常驻" : "Pipeline chain · Top-pinned"}</span>
         <div class="chain-stage-controls">
           <select class="chain-select" id="chain-when-select" aria-label="Trigger condition">${whenOptions}</select>
         </div>
@@ -910,10 +960,7 @@ function renderChainStageHtml(bot) {
 
         <div class="chain-edge ${e1Class}">
           <span class="chain-edge-label">${escapeHtml(e1Label)}</span>
-          <svg class="chain-edge-line" viewBox="0 0 80 14" aria-hidden="true">
-            <path class="conduit-track" d="M 2 7 L 72 7" />
-            <polygon points="70,3 78,7 70,11" fill="currentColor" opacity="0.6" />
-          </svg>
+          ${conduitSvg}
         </div>
 
         <button type="button" class="chain-node-btn ${bot.id === analyst.id ? "is-current" : ""} ${state.chainPhase === "step2" ? "is-active-node" : ""}" data-chain-jump="incident-analyst">
@@ -926,10 +973,7 @@ function renderChainStageHtml(bot) {
 
         <div class="chain-edge ${e2Class}">
           <span class="chain-edge-label">${escapeHtml(e2Label)}</span>
-          <svg class="chain-edge-line" viewBox="0 0 80 14" aria-hidden="true">
-            <path class="conduit-track" d="M 2 7 L 72 7" />
-            <polygon points="70,3 78,7 70,11" fill="currentColor" opacity="0.6" />
-          </svg>
+          ${conduitSvg}
         </div>
 
         <button type="button" class="chain-node-btn ${bot.id === digest.id ? "is-current" : ""} ${state.chainPhase === "step3" ? "is-active-node" : ""}" data-chain-jump="ops-digest">
@@ -941,6 +985,81 @@ function renderChainStageHtml(bot) {
         </button>
       </div>
     </section>`;
+}
+
+function renderLiveFocusBarHtml(bot) {
+  if (!state.isRunningChain) return "";
+  let actionText = "";
+  let canTakeover = false;
+  if (state.chainPhase === "step1" && bot.id === "disk-watch") {
+    actionText = "/usr/local/bin/check-disk.sh · sampling /dev/disk3s1s1";
+  } else if ((state.chainPhase === "relay1" || state.chainPhase === "step2") && bot.id === "incident-analyst") {
+    actionText =
+      state.lang === "zh"
+        ? "Claude Code · Bash: tail -n 120 /var/log/nginx/access.log"
+        : "Claude Code · Bash: tail -n 120 /var/log/nginx/access.log";
+    canTakeover = true;
+  } else if ((state.chainPhase === "relay2" || state.chainPhase === "step3") && bot.id === "ops-digest") {
+    actionText =
+      state.lang === "zh"
+        ? "Codex · 正在汇总根因摘要并组装飞书卡片…"
+        : "Codex · Formatting root-cause digest for Feishu card…";
+    canTakeover = true;
+  }
+  if (!actionText) return "";
+  return `
+    <div class="live-focus-bar">
+      <div class="live-focus-left">
+        <span class="fine-spinner" aria-hidden="true"></span>
+        <span class="live-focus-text">${escapeHtml(actionText)}</span>
+      </div>
+      ${
+        canTakeover
+          ? `<button type="button" class="takeover-btn" id="btn-takeover-live">${state.lang === "zh" ? "转入终端接管" : "Take over in terminal"}</button>`
+          : ""
+      }
+    </div>`;
+}
+
+function takeoverLiveSession() {
+  clearChainTimers();
+  state.isRunningChain = false;
+  state.chainPhase = "idle";
+  const bot = getBot();
+  const isDigest = bot.id === "ops-digest";
+  state.dockModel = isDigest ? "Codex / GPT-5" : "Claude Code / Sonnet";
+  state.dockQuestion =
+    state.lang === "zh"
+      ? "（已从运行中实时流接管原会话）"
+      : "(Took over live session mid-run)";
+  state.dockLayout = "split";
+  state.dockLines = [
+    { cls: "ansi-ok", text: isDigest ? "$ codex resume sess_92c4" : "$ claude --resume sess_84a1" },
+    {
+      cls: "ansi-muted",
+      text:
+        state.lang === "zh"
+          ? `已平稳停止后台执行，在交互终端内续接「${bot.name.zh}」当前上下文`
+          : `Stopped background run and resumed ${bot.name.en} live session in split PTY`,
+    },
+    { cls: "", text: "" },
+    {
+      cls: "ansi-bold",
+      text:
+        state.lang === "zh"
+          ? "最近动作：tail -n 120 /var/log/nginx/access.log -> 发现 127.0.0.1 压测重放导致 502 日志激增 (+14.2 GiB)"
+          : "Last tool call: tail -n 120 /var/log/nginx/access.log -> 127.0.0.1 replay loop wrote 14.2 GiB",
+    },
+    {
+      cls: "ansi-warn",
+      text:
+        state.lang === "zh"
+          ? "终端就绪：现在可以直接输入后续排查或轮转指令。"
+          : "Interactive PTY ready: continue investigating or rotate logs directly.",
+    },
+  ];
+  showToast(state.lang === "zh" ? "已转入右侧终端接管当前会话" : "Resumed live session in split terminal");
+  renderApp();
 }
 
 function renderBotBody() {
@@ -978,6 +1097,7 @@ function renderBotBody() {
   const body = document.getElementById("app-body");
   body.innerHTML = `
     ${renderChainStageHtml(bot)}
+    ${renderLiveFocusBarHtml(bot)}
     <div class="run-meta-bar">
       <div class="run-meta-left">
         <label class="history-ghost-wrap">
@@ -999,6 +1119,8 @@ function renderBotBody() {
       <ul>${bulletsHtml}</ul>
       <pre class="log-box">${escapeHtml(run.stdout)}</pre>
     </div>`;
+
+  document.getElementById("btn-takeover-live")?.addEventListener("click", takeoverLiveSession);
 
   document.getElementById("chain-when-select")?.addEventListener("change", (ev) => {
     const analyst = getBot("incident-analyst");
@@ -1107,7 +1229,7 @@ function renderInboxBody() {
           return `
         <div class="inbox-card" data-open-run="${bot.id}:${runIndex}">
           <div class="inbox-card-main">
-            <span class="inbox-status-badge is-${meta.kind}">${statusBadgeSvg(meta.kind)}</span>
+            ${renderAvatarWithStatus(bot.avatar, meta.kind)}
             <div class="inbox-card-center">
               <div class="inbox-card-title-row">
                 <span class="inbox-unread-dot ${run.unread ? "is-on" : ""}"></span>
@@ -1314,11 +1436,19 @@ function renderOverviewBody() {
           : isZh
             ? `近 ${recent.length} 次 · 成功率 ${rate}% · 共 ${totalRuns} 次`
             : `Last ${recent.length} · ${rate}% ok · ${totalRuns} total`;
+      const isBotRunning =
+        state.isRunningChain &&
+        ((state.chainPhase === "step1" && bot.id === "disk-watch") ||
+          ((state.chainPhase === "relay1" || state.chainPhase === "step2") && bot.id === "incident-analyst") ||
+          ((state.chainPhase === "relay2" || state.chainPhase === "step3") && bot.id === "ops-digest"));
+      const pillHtml = isBotRunning
+        ? `<span class="ov-pill is-running"><span class="fine-spinner" aria-hidden="true"></span>${isZh ? "运行中" : "Running"}</span>`
+        : `<span class="ov-pill is-${meta.kind}">${escapeHtml(statusLabel)}</span>`;
       return `<button type="button" class="ov-bot-card" data-overview-bot="${bot.id}">
         <span class="ov-bot-head">
           <span class="bot-avatar">${renderAvatarSvg(bot.avatar)}</span>
           <span class="ov-bot-meta"><span class="ov-bot-name">${escapeHtml(bot.name[state.lang])}</span><span class="ov-bot-sub">${escapeHtml(sub)}</span></span>
-          <span class="ov-pill is-${meta.kind}">${escapeHtml(statusLabel)}</span>
+          ${pillHtml}
         </span>
         <span class="ov-dots">${dots}</span>
         <span class="ov-bot-stats">${escapeHtml(stats)}</span>
@@ -1652,41 +1782,169 @@ function simulateRunNow() {
     return;
   }
 
+  clearChainTimers();
   state.isRunningChain = true;
   state.selectedBotId = "disk-watch";
   state.chainPhase = "step1";
   renderApp();
 
-  setTimeout(() => {
-    state.chainPhase = "relay1";
-    showToast(state.lang === "zh" ? "⚡ 「磁盘巡检」->「故障分析」：连续命中阈值" : "⚡ Disk Watch -> Incident Analyst: threshold breached");
-    renderApp();
-  }, 550);
+  chainTimers.push(
+    setTimeout(() => {
+      state.chainPhase = "relay1";
+      showToast(state.lang === "zh" ? "⚡ 「磁盘巡检」->「故障分析」：连续命中阈值" : "⚡ Disk Watch -> Incident Analyst: threshold breached");
+      renderApp();
+    }, 650),
+    setTimeout(() => {
+      state.selectedBotId = "incident-analyst";
+      state.chainPhase = "step2";
+      renderApp();
+    }, 1300),
+    setTimeout(() => {
+      state.chainPhase = "relay2";
+      showToast(state.lang === "zh" ? "⚡ 「故障分析」->「值班汇总」：交付根因摘要" : "⚡ Incident Analyst -> Ops Digest: handing off summary");
+      renderApp();
+    }, 2600),
+    setTimeout(() => {
+      state.selectedBotId = "ops-digest";
+      state.chainPhase = "step3";
+      renderApp();
+    }, 3250),
+    setTimeout(() => {
+      state.isRunningChain = false;
+      state.chainPhase = "done";
+      showToast(state.lang === "zh" ? "✓ 3 级链式协同完成，结果已推送飞书" : "✓ 3-Bot chain completed and delivered to Feishu");
+      renderApp();
+    }, 4100),
+  );
+}
 
-  setTimeout(() => {
-    state.selectedBotId = "incident-analyst";
-    state.chainPhase = "step2";
-    renderApp();
-  }, 1150);
+function openAvatarPickerOverlay(bot) {
+  const overlay = document.getElementById("app-overlay");
+  overlay.hidden = false;
+  overlay.innerHTML = `
+    <div class="overlay-card" role="dialog" aria-modal="true" aria-label="Choose avatar">
+      <div class="overlay-head">
+        <h3>${state.lang === "zh" ? `更换守塔员形象 · ${escapeHtml(bot.name.zh)}` : `Choose Watch Crew avatar · ${escapeHtml(bot.name.en)}`}</h3>
+        <button type="button" class="app-btn" id="btn-close-overlay">${tr("close")}</button>
+      </div>
+      <div class="avatar-picker-grid">
+        ${AVATAR_CATALOG.map(
+          (item) => `
+          <button type="button" class="avatar-pick-card ${bot.avatar === item.id ? "is-selected" : ""}" data-pick-avatar="${item.id}">
+            <span class="bot-avatar">${renderAvatarSvg(item.id)}</span>
+            <span class="avatar-pick-name">${escapeHtml(state.lang === "zh" ? item.zh : item.en)}</span>
+          </button>`,
+        ).join("")}
+      </div>
+    </div>`;
 
-  setTimeout(() => {
-    state.chainPhase = "relay2";
-    showToast(state.lang === "zh" ? "⚡ 「故障分析」->「值班汇总」：交付根因摘要" : "⚡ Incident Analyst -> Ops Digest: handing off summary");
-    renderApp();
-  }, 1750);
+  document.getElementById("btn-close-overlay")?.addEventListener("click", closeOverlay);
+  overlay.querySelectorAll("[data-pick-avatar]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      bot.avatar = btn.dataset.pickAvatar;
+      closeOverlay();
+      renderApp();
+      showToast(state.lang === "zh" ? "已更新守塔员形象" : "Updated Watch Crew avatar");
+    });
+  });
+}
 
-  setTimeout(() => {
-    state.selectedBotId = "ops-digest";
-    state.chainPhase = "step3";
-    renderApp();
-  }, 2250);
+function openOnboardingOverlay() {
+  const isZh = state.lang === "zh";
+  const templates = [
+    {
+      id: "mac-health",
+      up: "teal-night",
+      down: "silver-lilac",
+      title: isZh ? "模板：本机健康巡检 → AI 诊断" : "Template: Mac Health Check → AI Triage",
+      desc: isZh ? "只读采集磁盘与负载；仅磁盘 > 85% 或异常时交棒 AI 排查。" : "Read-only disk & load check; hands off to AI only when disk > 85% or on error.",
+      targetBot: "disk-watch",
+    },
+    {
+      id: "git-brief",
+      up: "warm-terracotta",
+      down: "rose-noon",
+      title: isZh ? "模板：Git 变更巡检 → AI 简报" : "Template: Git Status Watch → AI Brief",
+      desc: isZh ? "只读查看分支、未提交改动与近期提交，再由 AI 整理简洁日报。" : "Read-only branch & recent commits summary, formatted cleanly by AI.",
+      targetBot: "daily-brief",
+    },
+    {
+      id: "http-probe",
+      up: "ink-blue",
+      down: "plum-dusk",
+      title: isZh ? "模板：接口健康探测 → AI 研判" : "Template: Endpoint Probe → AI Analyst",
+      desc: isZh ? "只读 GET 探活并记录耗时；仅失败时拉起 AI 分析可能根因。" : "Read-only GET probe with latency tracking; wakes AI triage only on failure.",
+      targetBot: "incident-analyst",
+    },
+  ];
 
-  setTimeout(() => {
-    state.isRunningChain = false;
-    state.chainPhase = "done";
-    showToast(state.lang === "zh" ? "✓ 3 级链式协同完成，结果已推送飞书" : "✓ 3-Bot chain completed and delivered to Feishu");
+  const overlay = document.getElementById("app-overlay");
+  overlay.hidden = false;
+  overlay.innerHTML = `
+    <div class="overlay-card" role="dialog" aria-modal="true" aria-label="New Bot or template">
+      <div class="overlay-head">
+        <h3>${isZh ? "30 秒快速上手 · 新建或导入联动链" : "30-second Quick Start · Build or import a chain"}</h3>
+        <button type="button" class="app-btn" id="btn-close-overlay">${tr("close")}</button>
+      </div>
+      <div class="starter-list">
+        <button type="button" class="starter-card is-builder" id="btn-demo-ai-builder">
+          <div>
+            <div class="starter-card-title">${isZh ? "✦ 用 AI 一句话搭建（AI 创建工作台）" : "✦ Build with AI (AI Bot Builder workspace)"}</div>
+            <div class="starter-card-desc">${isZh ? "拉起本机 AI CLI 终端自动写脚本并生成校验通过的联动链（全程零密钥暴露）。" : "Launch your local AI CLI in a split PTY to write scripts and generate a validated Bot chain (zero secrets exposed)."}</div>
+          </div>
+          <span class="app-btn app-btn-primary">${isZh ? "试一试" : "Try"}</span>
+        </button>
+        ${templates
+          .map(
+            (tpl) => `
+          <button type="button" class="starter-card" data-demo-tpl="${tpl.targetBot}">
+            <div>
+              <div class="starter-card-title">${escapeHtml(tpl.title)}</div>
+              <div class="starter-card-desc">${escapeHtml(tpl.desc)}</div>
+            </div>
+            <span class="starter-avatars">
+              <span class="bot-avatar">${renderAvatarSvg(tpl.up)}</span>
+              <span class="toolbar-sub">›</span>
+              <span class="bot-avatar">${renderAvatarSvg(tpl.down)}</span>
+            </span>
+          </button>`,
+          )
+          .join("")}
+      </div>
+    </div>`;
+
+  document.getElementById("btn-close-overlay")?.addEventListener("click", closeOverlay);
+  document.getElementById("btn-demo-ai-builder")?.addEventListener("click", () => {
+    closeOverlay();
+    state.view = "bot";
+    state.selectedBotId = "disk-watch";
+    state.selectedRunIndex = 0;
+    state.dockModel = "Claude Code / Sonnet";
+    state.dockQuestion = isZh
+      ? "帮我建一条每 15 分钟检查磁盘占用、超 85% 时让 Claude 排查日志并汇总发飞书的联动链"
+      : "Build a 15m disk check chain that wakes Claude when usage > 85% and posts a Feishu summary";
+    state.dockLayout = "split";
+    state.dockLines = [
+      { cls: "ansi-ok", text: "$ claude  # AI Bot Builder (SKILL.md + desensitized workspace_context.json)" },
+      { cls: "ansi-muted", text: isZh ? "✓ 已写入只读脚本 ~/Library/Application Support/Faro/scripts/check-disk.sh" : "✓ Wrote read-only script ~/Library/Application Support/Faro/scripts/check-disk.sh" },
+      { cls: "ansi-ok", text: isZh ? "✓ 已生成并校验 bundle.json（faro-bots-v1 · 3 个联动节点，0 明文密钥）" : "✓ Generated & validated bundle.json (faro-bots-v1 · 3 chained Bots, 0 plaintext secrets)" },
+      { cls: "ansi-warn", text: isZh ? "点击右上角「立即运行」即可预览整条联动链交棒与中途接管。" : "Click 'Run now' in the toolbar to watch the chain relay and test mid-run takeover." },
+    ];
     renderApp();
-  }, 2800);
+  });
+
+  overlay.querySelectorAll("[data-demo-tpl]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const target = btn.dataset.demoTpl;
+      closeOverlay();
+      state.view = "bot";
+      state.selectedBotId = target;
+      state.selectedRunIndex = 0;
+      state.dockLayout = "";
+      renderApp();
+      showToast(isZh ? "已载入只读联动模板，点击「立即运行」即可体验" : "Loaded read-only starter chain — click Run now to try it");
+    });
+  });
 }
 
 function openCompareOverlay() {
@@ -1921,6 +2179,7 @@ function initEvents() {
   });
 
   document.getElementById("nav-settings")?.addEventListener("click", openSettingsOverlay);
+  document.getElementById("btn-rail-add")?.addEventListener("click", openOnboardingOverlay);
 
   document.getElementById("app-btn-theme")?.addEventListener("click", () => {
     state.appTheme = state.appTheme === "dark" ? "light" : "dark";

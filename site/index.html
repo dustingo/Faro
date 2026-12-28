@@ -6,7 +6,7 @@
     <title>Faro · 让本地脚本和 AI 组队值守</title>
     <meta
       name="description"
-      content="Faro 是面向 macOS 的纯原生 Rust (GPUI) 本地 Bot 协同工作台：定时执行脚本与本机 AI CLI、多 Bot 联动编排、数据概览、精致收件箱、左右分屏追问与历史趋势对比。"
+      content="Faro 是面向 macOS 的纯原生 Rust (GPUI) 本地 Bot 协同工作台：一句话用本机 AI 搭建巡检链或一键套用模板，脚本巡检联动本机 AI CLI、运行中随时转入终端接管、数据概览、清爽收件箱与历史差异对比。"
     />
     <link rel="icon" type="image/svg+xml" href="assets/app-icon.svg" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -53,7 +53,7 @@
         <div class="hero-copy">
           <h1 data-i18n="heroTitle">让本地脚本和 AI 组队值守</h1>
           <p class="hero-sub" data-i18n="heroSub">
-            平时跑轻量脚本巡检，发现异常再自动拉起 AI 排查；数据概览看清 14 天运行脉搏，收件箱报告清晰易读，纯原生 Rust 桌面端静默值守。
+            一句话用本机 AI 搭好巡检链，或一键套用联动模板；平时跑轻量脚本巡检，发现异常自动拉起 AI 排查，运行中随时切入终端接管，纯原生 Rust 桌面端静默值守。
           </p>
           <div class="hero-cta-row">
             <a
@@ -139,7 +139,18 @@
 
               <div class="rail-section-head">
                 <span>Bots</span>
-                <span class="rail-hint" data-i18n="appChainTree">含联动编排</span>
+                <div class="rail-section-actions">
+                  <span class="rail-hint" data-i18n="appChainTree">含联动编排</span>
+                  <button
+                    type="button"
+                    class="rail-add-btn"
+                    id="btn-rail-add"
+                    title="新建或导入联动模板"
+                    aria-label="New Bot or starter template"
+                  >
+                    +
+                  </button>
+                </div>
               </div>
 
               <div class="rail-bot-list" id="rail-bot-list"></div>
@@ -170,7 +181,7 @@
             <div class="app-toast" id="app-toast" role="status" aria-live="polite" hidden></div>
           </div>
           <p class="demo-caption" data-i18n="demoHint">
-            试试点选左侧「数据概览」与「收件箱」，或点击 Bot 节点体验联动、追问与历史对比。
+            试试点左侧「+」体验一句话搭建与模板，或点「收件箱」、Bot 顶栏头像与「立即运行」体验实时接管。
           </p>
         </section>
       </section>
@@ -212,11 +223,11 @@
           </figure>
           <figure class="shot-card">
             <img src="assets/screenshot-inbox.png" alt="Faro Inbox report cards" loading="lazy" />
-            <figcaption data-i18n="shotInbox">收件箱：按 Bot 筛选、一键已读与两行摘要报告卡</figcaption>
+            <figcaption data-i18n="shotInbox">收件箱：守塔员头像与状态角标、按 Bot 筛选与两行摘要报告卡</figcaption>
           </figure>
           <figure class="shot-card">
             <img src="assets/screenshot-brief.png" alt="Faro brief report and follow-up composer" loading="lazy" />
-            <figcaption data-i18n="shotBrief">运行简报与追问：清爽排版报告，底部直连本机 CLI</figcaption>
+            <figcaption data-i18n="shotBrief">联动简报与追问：顶部常驻联动条、排版报告与底部本机 CLI 追问框</figcaption>
           </figure>
           <figure class="shot-card">
             <img src="assets/screenshot-compare.png" alt="Faro run diff comparison" loading="lazy" />
@@ -233,7 +244,7 @@
               不用再填一遍 API Key。Faro 直接拉起你终端里已经登录的本地 AI CLI，原有账号、工具、MCP 和 Skills 都能接着用。
             </p>
             <p data-i18n="clisCommon">
-              常见支持：Claude Code、Codex、Gemini CLI、Cursor Agent、Pi 等。
+              常见支持：Claude Code、Codex、Gemini CLI、Antigravity、Pi、OpenCode、Cursor Agent 等。
             </p>
           </div>
           <div class="editorial-col">
@@ -265,7 +276,7 @@
               没有云端中转，不收集任何遥测。所有运行记录、配置和历史会话都安安静静留在你自己的设备里。
             </p>
             <p data-i18n="archRightBody2">
-              用到的密钥只在运行前注入内存，日志和导出内容自动打码，不把明文留在磁盘上。
+              凭证支持 ${VAR} 与 1Password op:// 动态注入，日志与导出自动打码；默认按 30 天保留期与 256 MB 数据库预算自动清理瘦身（星标记录永久保留）。
             </p>
           </div>
         </div>
