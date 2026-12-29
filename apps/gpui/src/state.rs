@@ -376,12 +376,12 @@ impl AppState {
         cx.notify();
     }
 
-    pub fn start_background(&self) {
+    pub fn start_background(&mut self) {
         self.bridge.cleanup_stale_updates();
         self.bridge.start_scheduler_loop();
         self.bridge.start_pty_gc();
         self.bridge.bootstrap();
-        self.bridge.detect_agent_clis();
+        self.refresh_agent_clis();
     }
 
     pub fn update_proxy_settings(&self) -> (Option<String>, bool, bool) {

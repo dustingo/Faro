@@ -9,8 +9,8 @@ use std::time::{Duration, SystemTime};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader, Lines};
-use tokio::process::{ChildStdout, Command};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, Lines};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 use crate::pipeline::{emit_progress, ProgressCallback};
 use crate::privacy::{self, Redactor};
@@ -122,17 +122,87 @@ fn first_version_line(stdout: &str, stderr: &str) -> String {
 }
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+const PROBE_VERSION_TIMEOUT: Duration = Duration::from_secs(5);
+const PROBE_MAX_BYTES: usize = 256 * 1024;
+const PROBE_DRAIN_AFTER_EXIT: Duration = Duration::from_millis(100);
+const CODEX_MAX_MODEL_PAGES: u64 = 64;
 
 fn probe_command(path: &Path, path_env: &str) -> Command {
     let mut cmd = Command::new(path);
     cmd.env("PATH", path_env).env("NO_COLOR", "1").env_remove("CLAUDECODE")
-        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     cmd
 }
 
+async fn finish_probe(mut child: Child, process: crate::child_process::ChildProcess) {
+    // Probes must never leave background shims, servers, or zombies behind.
+    drop(process);
+    let _ = child.start_kill();
+    let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
+}
+
+async fn run_probe_output(
+    path: &Path, path_env: &str, args: &[&str], timeout: Duration,
+) -> Option<(std::process::ExitStatus, String, String)> {
+    let mut cmd = probe_command(path, path_env);
+    cmd.args(args);
+    let (mut child, process) = crate::child_process::ChildProcess::spawn(&mut cmd).ok()?;
+    let (mut stdout, mut stderr) = (child.stdout.take(), child.stderr.take());
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let (mut out_buf, mut err_buf) = ([0u8; 4096], [0u8; 4096]);
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut status = None;
+    let mut post_exit: Option<tokio::time::Instant> = None;
+
+    loop {
+        if status.is_some() && stdout.is_none() && stderr.is_none() { break; }
+        let stop_at = post_exit.map_or(deadline, |p| p.min(deadline));
+        tokio::select! {
+            _ = tokio::time::sleep_until(stop_at) => break,
+            res = child.wait(), if status.is_none() => {
+                status = res.ok();
+                if status.is_none() { break; }
+                // Bound pipe drain after exit so a descendant holding stdio FDs cannot hang until timeout.
+                post_exit = Some(tokio::time::Instant::now() + PROBE_DRAIN_AFTER_EXIT);
+            }
+            res = async { stdout.as_mut().unwrap().read(&mut out_buf).await }, if stdout.is_some() => match res {
+                Ok(0) | Err(_) => stdout = None,
+                Ok(n) => out.extend_from_slice(&out_buf[..PROBE_MAX_BYTES.saturating_sub(out.len()).min(n)]),
+            },
+            res = async { stderr.as_mut().unwrap().read(&mut err_buf).await }, if stderr.is_some() => match res {
+                Ok(0) | Err(_) => stderr = None,
+                Ok(n) => err.extend_from_slice(&err_buf[..PROBE_MAX_BYTES.saturating_sub(err.len()).min(n)]),
+            },
+        }
+    }
+    drop((stdout, stderr));
+    finish_probe(child, process).await;
+    status.map(|s| (s, String::from_utf8_lossy(&out).into_owned(), String::from_utf8_lossy(&err).into_owned()))
+}
+
+async fn run_probe_session<F, Fut, T>(
+    path: &Path, path_env: &str, args: &[&str], timeout: Duration, f: F,
+) -> Option<T>
+where
+    F: FnOnce(ChildStdin, Lines<BufReader<ChildStdout>>) -> Fut,
+    Fut: std::future::Future<Output = Option<T>>,
+{
+    let mut cmd = probe_command(path, path_env);
+    cmd.args(args).stdin(Stdio::piped()).stderr(Stdio::null());
+    let (mut child, process) = crate::child_process::ChildProcess::spawn(&mut cmd).ok()?;
+    let (stdin, stdout) = match (child.stdin.take(), child.stdout.take()) {
+        (Some(i), Some(o)) => (i, o),
+        _ => { finish_probe(child, process).await; return None; }
+    };
+    let result = tokio::time::timeout(timeout, f(stdin, BufReader::new(stdout).lines()))
+        .await.ok().flatten();
+    finish_probe(child, process).await;
+    result
+}
+
 async fn read_version(path: &Path, path_env: &str) -> String {
-    match tokio::time::timeout(Duration::from_secs(5), probe_command(path, path_env).arg("--version").output()).await {
-        Ok(Ok(out)) if out.status.success() => first_version_line(&String::from_utf8_lossy(&out.stdout), &String::from_utf8_lossy(&out.stderr)),
+    match run_probe_output(path, path_env, &["--version"], PROBE_VERSION_TIMEOUT).await {
+        Some((status, stdout, stderr)) if status.success() => first_version_line(&stdout, &stderr),
         _ => String::new(),
     }
 }
@@ -155,7 +225,8 @@ fn json_models(rows: &Value, id_keys: &[&str], label_keys: &[&str]) -> Vec<Agent
 
 async fn send_json(stdin: &mut (impl AsyncWrite + Unpin), msg: Value) -> Option<()> {
     stdin.write_all(msg.to_string().as_bytes()).await.ok()?;
-    stdin.write_all(b"\n").await.ok()
+    stdin.write_all(b"\n").await.ok()?;
+    stdin.flush().await.ok()
 }
 
 async fn read_json_reply(lines: &mut Lines<BufReader<ChildStdout>>, pred: impl Fn(&Value) -> bool) -> Option<Value> {
@@ -171,30 +242,34 @@ fn claude_models(reply: &Value) -> Vec<AgentModel> {
 }
 
 async fn list_claude(path: &Path, path_env: &str) -> Option<Vec<AgentModel>> {
-    let mut child = probe_command(path, path_env)
-        .args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--no-session-persistence", "--dangerously-skip-permissions", "--tools", "default"])
-        .stdin(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
-    let (mut stdin, mut lines) = (child.stdin.take()?, BufReader::new(child.stdout.take()?).lines());
-    send_json(&mut stdin, json!({ "type": "control_request", "request_id": "faro-model-discovery", "request": { "subtype": "list_models" } })).await?;
-    Some(claude_models(&read_json_reply(&mut lines, |v| v["response"]["request_id"] == "faro-model-discovery").await?))
+    run_probe_session(
+        path, path_env,
+        &["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--no-session-persistence", "--dangerously-skip-permissions", "--tools", "default"],
+        PROBE_TIMEOUT,
+        |mut stdin, mut lines| async move {
+            send_json(&mut stdin, json!({ "type": "control_request", "request_id": "faro-model-discovery", "request": { "subtype": "list_models" } })).await?;
+            Some(claude_models(&read_json_reply(&mut lines, |v| v["response"]["request_id"] == "faro-model-discovery").await?))
+        },
+    ).await
 }
 
 async fn list_codex(path: &Path, path_env: &str) -> Option<Vec<AgentModel>> {
-    let mut child = probe_command(path, path_env).arg("app-server").stdin(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
-    let (mut stdin, mut lines) = (child.stdin.take()?, BufReader::new(child.stdout.take()?).lines());
-    send_json(&mut stdin, json!({ "method": "initialize", "id": 0, "params": { "clientInfo": { "name": "faro", "version": env!("CARGO_PKG_VERSION") } } })).await?;
-    read_json_reply(&mut lines, |v| v["id"] == 0).await?.get("result")?;
-    send_json(&mut stdin, json!({ "method": "initialized" })).await?;
-    let (mut models, mut cursor, mut req_id) = (Vec::new(), Value::Null, 1);
-    loop {
-        send_json(&mut stdin, json!({ "method": "model/list", "id": req_id, "params": { "includeHidden": false, "cursor": cursor } })).await?;
-        let reply = read_json_reply(&mut lines, |v| v["id"] == req_id).await?;
-        let res = reply.get("result")?;
-        models.extend(json_models(&res["data"], &["model", "id"], &["displayName"]));
-        let next = &res["nextCursor"];
-        if next.as_str().is_none_or(str::is_empty) || *next == cursor { return Some(models); }
-        cursor = next.clone(); req_id += 1;
-    }
+    run_probe_session(path, path_env, &["app-server"], PROBE_TIMEOUT, |mut stdin, mut lines| async move {
+        send_json(&mut stdin, json!({ "method": "initialize", "id": 0, "params": { "clientInfo": { "name": "faro", "version": env!("CARGO_PKG_VERSION") } } })).await?;
+        read_json_reply(&mut lines, |v| v["id"] == 0).await?.get("result")?;
+        send_json(&mut stdin, json!({ "method": "initialized" })).await?;
+        let (mut models, mut cursor, mut req_id) = (Vec::new(), Value::Null, 1u64);
+        while req_id <= CODEX_MAX_MODEL_PAGES {
+            send_json(&mut stdin, json!({ "method": "model/list", "id": req_id, "params": { "includeHidden": false, "cursor": cursor } })).await?;
+            let reply = read_json_reply(&mut lines, |v| v["id"] == req_id).await?;
+            let res = reply.get("result")?;
+            models.extend(json_models(&res["data"], &["model", "id"], &["displayName"]));
+            let next = &res["nextCursor"];
+            if next.as_str().is_none_or(str::is_empty) || *next == cursor { return Some(models); }
+            cursor = next.clone(); req_id += 1;
+        }
+        Some(models)
+    }).await
 }
 
 fn pi_models(stdout: &str) -> Vec<AgentModel> {
@@ -226,9 +301,8 @@ async fn list_models(id: &str, path: &Path, path_env: &str) -> Option<Vec<AgentM
         "pi" => &["--list-models"],
         _ => return None,
     };
-    let out = probe_command(path, path_env).args(args).output().await.ok()?;
-    if !out.status.success() { return None; }
-    let stdout = String::from_utf8_lossy(&out.stdout);
+    let (status, stdout, _) = run_probe_output(path, path_env, args, PROBE_TIMEOUT).await?;
+    if !status.success() { return None; }
     Some(match id {
         "gemini" => json_models(&serde_json::from_str(&stdout).ok()?, &["modelId", "id"], &["displayName", "name"]),
         "agy" => agy_models(&stdout),
@@ -248,6 +322,7 @@ fn bin_sig(p: &Path) -> (Option<SystemTime>, u64) {
 /// Detect installed Agent CLIs with single-pass PATH scanning and metadata-keyed caching.
 pub async fn detect_agent_clis(path_env: &str) -> Vec<DetectedAgentCli> {
     static CACHE: OnceLock<DetectCache> = OnceLock::new();
+    static PROBE_GATE: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
     let excluded = std::env::var("FARO_EXCLUDE_CLIS").unwrap_or_default();
     let excluded_set: HashSet<&str> = excluded.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
 
@@ -279,18 +354,19 @@ pub async fn detect_agent_clis(path_env: &str) -> Vec<DetectedAgentCli> {
         }
     }
     let key: DetectCacheKey = (path_env.to_string(), excluded.clone(), sig);
-    if let Ok(g) = CACHE.get_or_init(Default::default).lock() {
-        if let Some((cached_key, cached_val)) = g.as_ref() {
-            if cached_key == &key { return cached_val.clone(); }
-        }
-    }
+    let cached = || CACHE.get_or_init(Default::default).lock().ok()
+        .and_then(|g| g.as_ref().filter(|(k, _)| k == &key).map(|(_, v)| v.clone()));
+    if let Some(hit) = cached() { return hit; }
+
+    let _gate = PROBE_GATE.get_or_init(|| tokio::sync::Mutex::new(())).lock().await;
+    if let Some(hit) = cached() { return hit; }
 
     let mut probes = tokio::task::JoinSet::new();
     for (idx, prof, path) in targets {
         let pe = path_env.to_owned();
         probes.spawn(async move {
-            let (version, models) = tokio::join!(read_version(&path, &pe), tokio::time::timeout(PROBE_TIMEOUT, list_models(prof.id, &path, &pe)));
-            let mut models = models.ok().flatten().unwrap_or_default();
+            let (version, models) = tokio::join!(read_version(&path, &pe), list_models(prof.id, &path, &pe));
+            let mut models = models.unwrap_or_default();
             let mut seen = HashSet::new();
             models.retain(|r| seen.insert(r.id.clone()));
             let note = if prof.warn_empty_models && models.is_empty() { "未读到模型列表。检查 CLI 的版本和登录状态后可重新探测。" } else { "" };
@@ -1410,5 +1486,97 @@ mod tests {
         assert!(res.is_err());
         let sess_path = PathBuf::from(&captured.lock().unwrap().clone().unwrap().session_id);
         assert!(sess_path.is_file() && std::fs::metadata(&sess_path).unwrap().len() > 0);
+    }
+
+    #[cfg(unix)]
+    fn pid_alive(pid: i32) -> bool {
+        unsafe { libc::kill(pid, 0) == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) }
+    }
+
+    #[cfg(unix)]
+    async fn assert_pids_dead(pid_file: &Path) {
+        let pids: Vec<i32> = std::fs::read_to_string(pid_file).unwrap()
+            .split_whitespace().filter_map(|s| s.parse().ok()).collect();
+        assert!(!pids.is_empty(), "expected recorded PIDs in {}", pid_file.display());
+        for _ in 0..40 {
+            if pids.iter().all(|&p| !pid_alive(p)) { return; }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let alive: Vec<_> = pids.into_iter().filter(|&p| pid_alive(p)).collect();
+        panic!("probe leaked live process(es): {alive:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn detect_agent_clis_releases_session_and_inherited_fd_descendants_without_hanging() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pids_claude = tmp.path().join("claude.pids");
+        let pids_codex = tmp.path().join("codex.pids");
+        let pids_gemini = tmp.path().join("gemini.pids");
+
+        write_stub(tmp.path(), "claude", &format!(
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '2.0.0'; exit 0; fi\n\
+             /bin/sleep 30 </dev/null >/dev/null 2>&1 &\nprintf '%s %s\\n' \"$$\" \"$!\" >> '{}'\n\
+             IFS= read -r _\n\
+             printf '%s\\n' '{{\"type\":\"control_response\",\"response\":{{\"subtype\":\"success\",\"request_id\":\"faro-model-discovery\",\"response\":{{\"models\":[{{\"value\":\"sonnet\",\"displayName\":\"Sonnet\"}}]}}}}}}'\n\
+             /bin/sleep 30\n",
+            pids_claude.display()
+        ));
+        write_stub(tmp.path(), "codex", &format!(
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '0.9.0'; exit 0; fi\n\
+             /bin/sleep 30 </dev/null >/dev/null 2>&1 &\nprintf '%s %s\\n' \"$$\" \"$!\" >> '{}'\n\
+             IFS= read -r _; printf '%s\\n' '{{\"id\":0,\"result\":{{}}}}'\n\
+             IFS= read -r _; IFS= read -r _\n\
+             printf '%s\\n' '{{\"id\":1,\"result\":{{\"data\":[{{\"model\":\"gpt-5\",\"displayName\":\"GPT-5\"}}],\"nextCursor\":\"\"}}}}'\n\
+             /bin/sleep 30\n",
+            pids_codex.display()
+        ));
+        // Background descendant deliberately inherits stdout/stderr; probe must not hang until 5s/15s timeout.
+        write_stub(tmp.path(), "gemini", &format!(
+            "#!/bin/sh\n/bin/sleep 30 &\nprintf '%s %s\\n' \"$$\" \"$!\" >> '{}'\n\
+             if [ \"$1\" = \"--version\" ]; then echo '1.2.3'; exit 0; fi\n\
+             printf '%s\\n' '[{{\"modelId\":\"gemini-2.5-pro\",\"displayName\":\"Gemini 2.5 Pro\"}}]'\n\
+             exit 0\n",
+            pids_gemini.display()
+        ));
+
+        let started = std::time::Instant::now();
+        let path_env = tmp.path().to_string_lossy().into_owned();
+        let found = detect_agent_clis(&path_env).await;
+        assert!(started.elapsed() < Duration::from_secs(3), "probe hung on inherited FDs: {:?}", started.elapsed());
+
+        let by_id = |id: &str| found.iter().find(|c| c.id == id).unwrap();
+        assert_eq!(by_id("claude").models[0].id, "sonnet");
+        assert_eq!(by_id("codex").models[0].id, "gpt-5");
+        assert_eq!(by_id("gemini").version, "1.2.3");
+        assert_eq!(by_id("gemini").models[0].id, "gemini-2.5-pro");
+
+        for pf in [&pids_claude, &pids_codex, &pids_gemini] { assert_pids_dead(pf).await; }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn probes_kill_process_group_on_timeout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pid_out = tmp.path().join("hang-out.pids");
+        let pid_sess = tmp.path().join("hang-sess.pids");
+        let bin_out = write_stub(tmp.path(), "hang-out", &format!(
+            "#!/bin/sh\n/bin/sleep 30 &\nprintf '%s %s\\n' \"$$\" \"$!\" > '{}'\n/bin/sleep 30\n",
+            pid_out.display()
+        ));
+        let bin_sess = write_stub(tmp.path(), "hang-sess", &format!(
+            "#!/bin/sh\n/bin/sleep 30 </dev/null >/dev/null 2>&1 &\nprintf '%s %s\\n' \"$$\" \"$!\" > '{}'\n/bin/sleep 30\n",
+            pid_sess.display()
+        ));
+        let path_env = tmp.path().to_string_lossy().into_owned();
+        let (r1, r2) = tokio::join!(
+            run_probe_output(&bin_out, &path_env, &["--version"], Duration::from_millis(600)),
+            run_probe_session(&bin_sess, &path_env, &["app-server"], Duration::from_millis(600), |_, mut lines| async move {
+                lines.next_line().await.ok().flatten()
+            }),
+        );
+        assert!(r1.is_none() && r2.is_none());
+        assert_pids_dead(&pid_out).await;
+        assert_pids_dead(&pid_sess).await;
     }
 }
