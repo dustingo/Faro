@@ -36,7 +36,8 @@ pub fn build_unified_patch(left_name: &str, right_name: &str, diff: &[(char, Str
 }
 
 fn format_metric_display(lang: UiLanguage, raw_key: &str) -> (String, &'static str) {
-    let (subject, base) = raw_key.rfind(" · ").map_or(("", raw_key), |i| (&raw_key[..i], &raw_key[i + 5..]));
+    let sep = " · ";
+    let (subject, base) = raw_key.rfind(sep).map_or(("", raw_key), |i| (&raw_key[..i], &raw_key[i + sep.len()..]));
     let meta = match base {
         "exit_code" => Some(("退出码", "Exit code", "")), "duration_ms" => Some(("执行耗时", "Duration", "ms")),
         "latency_ms" => Some(("响应延迟", "Latency", "ms")), "status_code" => Some(("HTTP 状态码", "HTTP status", "")),
@@ -222,13 +223,33 @@ impl AppState {
                     .child(div().flex().bg(pal.well_bg).border_b_1().border_color(pal.hairline).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(pal.ink)
                         .child(table_cell(t_en(lang, "指标", "Metric"), 2, true)).child(table_cell(t_en(lang, "基准", "Baseline"), 1, true))
                         .child(table_cell(t_en(lang, "对比", "Compared"), 1, true)).child(table_cell(t_en(lang, "差值", "Delta"), 1, true)));
-                for k in &keys {
+                for (idx, k) in keys.iter().enumerate() {
                     let (x, y) = (ca.metrics.get(k).copied(), cb.metrics.get(k).copied());
                     let (lbl, unit) = format_metric_display(lang, k);
                     let fmt = |v: Option<f64>| v.map_or("—".into(), |v| if unit.is_empty() { format!("{v}") } else { format!("{v} {unit}") });
                     let delta = match (x, y) { (Some(x), Some(y)) => { let d = ((y - x) * 1e6).round() / 1e6; format!("{}{d}{}", if d > 0.0 { "+" } else { "" }, if unit.is_empty() { String::new() } else { format!(" {unit}") }) } _ => "—".into() };
-                    table = table.child(div().flex().border_b_1().border_color(pal.hairline).text_size(px(13.)).text_color(pal.ink)
-                        .child(table_cell(lbl, 2, false)).child(table_cell(fmt(x), 1, true)).child(table_cell(fmt(y), 1, true)).child(table_cell(delta, 1, false)));
+                    let quote = if lang == UiLanguage::En {
+                        format!("Regarding metric diff \"{lbl}\" (baseline {} -> current {}, delta {delta}): ", fmt(x), fmt(y))
+                    } else {
+                        format!("针对对比指标「{lbl}」（基准 {} → 当前 {}，变化 {delta}）：", fmt(x), fmt(y))
+                    };
+                    let (right_id, bot_id, hover_bg) = (compare.right_id, compare.bot_id.clone(), pal.hover_bg);
+                    let row = div().id(SharedString::from(format!("compare-metric-row-{idx}")))
+                        .flex().border_b_1().border_color(pal.hairline).cursor_pointer().hover(move |s| s.bg(hover_bg))
+                        .text_size(px(13.)).text_color(pal.ink)
+                        .child(table_cell(lbl, 2, false)).child(table_cell(fmt(x), 1, true)).child(table_cell(fmt(y), 1, true)).child(table_cell(delta, 1, false))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.compare = None;
+                            if this.active_bot().and_then(|b| this.current_run_for(&b)).is_some_and(|r| r.id == right_id) {
+                                this.quote_into_follow_up(quote.clone(), window, cx);
+                            } else {
+                                this.open_saved(&bot_id, right_id, cx);
+                                this.follow_up_questions.insert(right_id, quote.clone());
+                                this.toast(t_en(this.language, "已引用此差异，切回运行后可发送追问", "Quoted diff; send follow-up once loaded"));
+                            }
+                            cx.notify();
+                        }));
+                    table = table.child(ui::with_tooltip(row, t_en(lang, "点击引用此差异到追问框", "Click to quote this diff into follow-up")));
                 }
                 area = area.child(table);
                 area = self.render_compare_trends(area, &compare, &pal, cx);

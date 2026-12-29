@@ -808,6 +808,13 @@ fn claude_profile(home: &str, binary: &Path, path: &str, overrides: &BTreeMap<St
     allowed
 }
 
+fn apply_headless_cli_env(cli_id: &str, cli_env: &mut BTreeMap<String, String>) {
+    if cli_id == "claude" {
+        cli_env.entry("CLAUDE_CODE_SILENT_TURN_REMINDER".into()).or_insert_with(|| "0".into());
+        cli_env.entry("CLAUDE_CODE_TODO_REMINDER_MODE".into()).or_insert_with(|| "off".into());
+    }
+}
+
 pub fn actionable_error(cli_id: &str, raw: &str) -> String {
     let s = raw.to_lowercase();
     let rules: &[(&[&str], &str)] = &[
@@ -1153,6 +1160,7 @@ pub async fn execute_cli(req: CliExecRequest<'_>) -> Result<CliExecResult> {
     let args = build_headless_cli_args(cli_id, &req.runtime.model, req.system_prompt, instruction, req.text_only, &session_hint);
     let mut cli_env = req.env.clone();
     if cli_id == "claude" { cli_env.extend(claude_profile(&home, &binary, &full_path, &req.env)); }
+    apply_headless_cli_env(cli_id, &mut cli_env);
     let redactor = Arc::new(Redactor::new(cli_env.iter().filter(|(k, _)| privacy::sensitive(k)).map(|(_, v)| v.as_str())));
 
     let mut cmd = Command::new(&binary);
@@ -1684,5 +1692,26 @@ mod tests {
         assert!(r1.is_none() && r2.is_none());
         assert_pids_dead(&pid_out).await;
         assert_pids_dead(&pid_sess).await;
+    }
+
+    #[test]
+    fn apply_headless_cli_env_injects_claude_defaults_and_preserves_overrides() {
+        let mut claude_env = BTreeMap::new();
+        apply_headless_cli_env("claude", &mut claude_env);
+        assert_eq!(claude_env.get("CLAUDE_CODE_SILENT_TURN_REMINDER").map(String::as_str), Some("0"));
+        assert_eq!(claude_env.get("CLAUDE_CODE_TODO_REMINDER_MODE").map(String::as_str), Some("off"));
+
+        let mut overridden = BTreeMap::new();
+        overridden.insert("CLAUDE_CODE_SILENT_TURN_REMINDER".into(), "1".into());
+        overridden.insert("CLAUDE_CODE_TODO_REMINDER_MODE".into(), "on".into());
+        apply_headless_cli_env("claude", &mut overridden);
+        assert_eq!(overridden.get("CLAUDE_CODE_SILENT_TURN_REMINDER").map(String::as_str), Some("1"));
+        assert_eq!(overridden.get("CLAUDE_CODE_TODO_REMINDER_MODE").map(String::as_str), Some("on"));
+
+        for other in ["codex", "gemini", "pi"] {
+            let mut env = BTreeMap::new();
+            apply_headless_cli_env(other, &mut env);
+            assert!(env.is_empty(), "{other} should not get Claude-specific env vars");
+        }
     }
 }

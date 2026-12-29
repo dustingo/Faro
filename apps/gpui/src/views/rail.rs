@@ -98,9 +98,76 @@ pub fn render_rail(app: &mut AppState, window: &mut Window, cx: &mut Context<App
             if !groups.running_roots.is_empty() && !groups.idle_roots.is_empty() {
                 children.push(div().h(px(1.)).w_full().my(px(6.)).bg(pal.hairline_strong).opacity(0.7).into_any_element());
             }
-            for b in groups.idle_roots.iter().chain(app.bots.iter()) {
-                if !visited.contains(&b.id) {
-                    children.push(render_rail_node(app, data, bot_map, b, 0, true, true, &mut visited, &groups.children_by_parent, active_bot_id.as_deref(), &pal, lang, cx));
+            let buckets = crate::rail_sort::partition_idle_roots_by_group(&groups.idle_roots);
+            let is_flat = buckets.len() == 1 && buckets[0].0.is_empty();
+            if is_flat {
+                for b in buckets[0].1.iter().chain(app.bots.iter()) {
+                    if !visited.contains(&b.id) {
+                        children.push(render_rail_node(app, data, bot_map, b, 0, true, true, &mut visited, &groups.children_by_parent, active_bot_id.as_deref(), &pal, lang, cx));
+                    }
+                }
+            } else {
+                fn subtree_has_issue(bot: &BotRecord, data: &RailNodeData, cbp: &HashMap<String, Vec<BotRecord>>, seen: &mut HashSet<String>) -> bool {
+                    if !seen.insert(bot.id.clone()) { return false; }
+                    if *data.current_attention.get(&bot.id).unwrap_or(&0) > 0 || matches!(bot.last_status.as_deref(), Some("failed" | "partial")) {
+                        return true;
+                    }
+                    cbp.get(&bot.id).is_some_and(|ch| ch.iter().any(|c| subtree_has_issue(c, data, cbp, seen)))
+                }
+                for (gi, (group_name, roots)) in buckets.iter().enumerate() {
+                    let display_label = if group_name.is_empty() { t_en(lang, "未分组", "Ungrouped") } else { group_name.clone() };
+                    let collapse_key = if group_name.is_empty() { "__ungrouped__".to_string() } else { group_name.clone() };
+                    let is_collapsed = app.prefs.collapsed_groups.iter().any(|g| g == &collapse_key);
+                    let mut issue_seen = HashSet::new();
+                    let has_issue = is_collapsed && roots.iter().any(|r| subtree_has_issue(r, data, &groups.children_by_parent, &mut issue_seen));
+                    let show_top_rule = gi > 0 || !groups.running_roots.is_empty();
+                    let ck = collapse_key.clone();
+                    let hdr = ui::row_between(6.)
+                        .id(SharedString::from(format!("rail-folder-{gi}")))
+                        .w_full().px(px(10.)).pt(if show_top_rule { px(10.) } else { px(4.) }).pb(px(5.))
+                        .mt(if show_top_rule { px(8.) } else { px(0.) })
+                        .when(show_top_rule, |el| el.border_t_1().border_color(pal.hairline))
+                        .rounded(px(7.))
+                        .cursor_pointer().hover(move |s| s.bg(pal.hover_bg))
+                        .child(div().truncate().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if is_collapsed { pal.ink_secondary } else { pal.ink }).child(display_label))
+                        .child(ui::hstack(6.).flex_shrink_0()
+                            .when(has_issue, |el| el.child(ui::status_dot(6., pal.crit)))
+                            .when(is_collapsed, |el| el.child(
+                                div().px(px(5.)).py(px(1.)).rounded(px(6.)).bg(pal.pill_bg)
+                                    .text_size(px(10.5)).font_weight(FontWeight::MEDIUM).text_color(pal.ink_muted)
+                                    .child(roots.len().to_string()),
+                            ))
+                            .child(icons::icon("folder", 14., if is_collapsed { pal.ink_secondary } else { pal.ink_muted })))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(pos) = this.prefs.collapsed_groups.iter().position(|g| g == &ck) {
+                                this.prefs.collapsed_groups.remove(pos);
+                            } else {
+                                this.prefs.collapsed_groups.push(ck.clone());
+                            }
+                            this.prefs.save_async(&this.paths.data_dir);
+                            cx.notify();
+                        }));
+                    children.push(hdr.into_any_element());
+                    if is_collapsed {
+                        for r in roots {
+                            visited.insert(r.id.clone());
+                            if let Some(ch) = groups.children_by_parent.get(&r.id) {
+                                mark_subtree_visited(ch, &groups.children_by_parent, &mut visited);
+                            }
+                        }
+                    } else {
+                        for r in roots {
+                            if !visited.contains(&r.id) {
+                                children.push(render_rail_node(app, data, bot_map, r, 0, true, true, &mut visited, &groups.children_by_parent, active_bot_id.as_deref(), &pal, lang, cx));
+                            }
+                        }
+                    }
+                }
+                for b in &app.bots {
+                    if !visited.contains(&b.id) {
+                        children.push(render_rail_node(app, data, bot_map, b, 0, true, true, &mut visited, &groups.children_by_parent, active_bot_id.as_deref(), &pal, lang, cx));
+                    }
                 }
             }
             ui::vstack(4.).children(children).into_any_element()
@@ -308,6 +375,49 @@ fn mark_subtree_visited(children: &[BotRecord], cbp: &HashMap<String, Vec<BotRec
     }
 }
 
+fn collect_cluster_avatars(bot: &BotRecord, cbp: &HashMap<String, Vec<BotRecord>>, seen: &mut HashSet<String>, out: &mut Vec<String>) {
+    if !seen.insert(bot.id.clone()) { return; }
+    out.push(bot.config.avatar.clone());
+    if let Some(ch) = cbp.get(&bot.id) {
+        for c in ch { collect_cluster_avatars(c, cbp, seen, out); }
+    }
+}
+
+fn rail_role_badge(bot: &BotRecord, lang: UiLanguage) -> Option<String> {
+    let has_agent = bot.bot_type == "agent_task"
+        || bot.config.agent_runtime.is_some()
+        || bot.spec.as_ref().is_some_and(|s| s.sources.iter().any(|src| src.adapter == "agent"));
+    if has_agent {
+        let cli = bot.config.agent_runtime.as_ref().map(|r| r.cli_id.trim()).unwrap_or("");
+        return Some(match cli {
+            "claude" => "Claude".into(),
+            "codex" => "Codex".into(),
+            "gemini" => "Gemini".into(),
+            "pi" => "Pi".into(),
+            "agy" => "Agy".into(),
+            other if !other.is_empty() => other.to_string(),
+            _ => "AI".into(),
+        });
+    }
+    let first_adapter = bot.spec.as_ref().and_then(|s| s.sources.first()).map(|s| s.adapter.as_str()).unwrap_or("");
+    Some(match first_adapter {
+        "http-probe" => t_en(lang, "探测", "Probe"),
+        "cli" => t_en(lang, "脚本", "Script"),
+        _ if bot.bot_type == "cli_task" => t_en(lang, "脚本", "Script"),
+        _ => t_en(lang, "自定义", "Custom"),
+    })
+}
+
+fn rail_short_time(ts: Option<&str>) -> String {
+    let Some(s) = ts.filter(|s| s.len() >= 10) else { return String::new() };
+    let today = chrono::Local::now().date_naive().format("%Y-%m-%d").to_string();
+    if s.starts_with(&today) && s.len() >= 16 {
+        s[11..16].to_string()
+    } else {
+        s[5..10].to_string()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_rail_node(
     app: &AppState, data: &RailNodeData, bot_map: &HashMap<String, BotRecord>, bot: &BotRecord,
@@ -343,46 +453,75 @@ fn render_rail_node(
         _ if cur_attn > 0 => if lang == UiLanguage::En { format!("{cur_attn} current issue{}", if cur_attn > 1 { "s" } else { "" }) } else { format!("当前 {cur_attn} 项异常") },
         _ if hist_attn > 0 => if lang == UiLanguage::En { format!("{hist_attn} unread past error{}", if hist_attn > 1 { "s" } else { "" }) } else { format!("{hist_attn} 条历史异常未读") },
         _ => if let Some(l) = latest { if !plain_excerpt.is_empty() { plain_excerpt } else { run_status_label(lang, &l.status) } }
-            else { let lbl = icons::bot_type_label(lang, &bot.bot_type); if lbl == bot.name { t_en(lang, "尚未运行", "No runs yet") } else { lbl } },
+            else { t_en(lang, "尚未运行", "No runs yet") },
     };
     let is_sky = is_relay_active || matches!(state, "sending" | "receiving");
     let sub_color = if is_sky { pal.sky } else if state == "done" { pal.ok } else if is_run { pal.amber } else if cur_attn > 0 { pal.ink_secondary } else { pal.ink_muted };
     let row_bg = if is_sky { with_alpha(pal.sky, 0.08) } else if state == "running" { with_alpha(pal.amber, 0.08) }
         else if state == "done" { with_alpha(pal.ok, 0.07) } else if is_sel { pal.active_bg } else { theme::clear() };
+    let blend_bg = |base: Rgba, ov: Rgba| -> Rgba {
+        let a = ov.a;
+        Rgba { r: ov.r * a + base.r * (1.0 - a), g: ov.g * a + base.g * (1.0 - a), b: ov.b * a + base.b * (1.0 - a), a: 1.0 }
+    };
+    let ring_bg = blend_bg(pal.rail_bg, row_bg);
     let child_bots: Vec<_> = cbp.get(&bot.id).map(|l| l.iter().filter(|c| !visited.contains(&c.id)).cloned().collect()).unwrap_or_default();
     let (desc_c, sub_active) = if child_bots.is_empty() { (0, false) } else { subtree_stats(&bot.id, app, data, cbp, &mut visited.clone()) };
     let is_collapsed = !child_bots.is_empty() && app.collapsed_chains.contains(&bot.id) && !sub_active;
     let spin_color = if is_sky { pal.sky } else { pal.amber };
-    let trail = if is_run || matches!(state, "sending" | "receiving") {
-        ui::spinner_opt(SharedString::from(format!("rail-spin-{}", bot.id)), 13., with_alpha(spin_color, 0.18), spin_color, app.reduced_motion)
+    let avatar_badge = if is_run || matches!(state, "sending" | "receiving") {
+        Some(ui::AvatarBadge::Running(SharedString::from(format!("rail-spin-{}", bot.id)), spin_color))
     } else if state == "done" {
-        let chk = icons::icon("check", 12., pal.ok).into_any_element();
-        if let Some(p) = pulse.filter(|p| !p.settled) {
-            ui::animate_one_shot_settle(SharedString::from(format!("rail-done-{}-{}", bot.id, p.ts)), chk, 2.5, app.reduced_motion)
-        } else { chk }
-    }
-    else if !is_run && hist_attn > 0 { div().px(px(5.)).rounded(px(6.)).bg(pal.crit_tint).text_size(px(11.)).text_color(pal.crit).child(hist_attn.to_string()).into_any_element() }
-    else if state == "attention" { ui::status_dot(6., pal.crit).into_any_element() }
-    else { div().into_any_element() };
+        Some(ui::AvatarBadge::Done(
+            SharedString::from(format!("rail-done-{}-{}", bot.id, pulse.map(|p| p.ts).unwrap_or(0))),
+            pulse.is_none_or(|p| p.settled),
+        ))
+    } else if cur_attn > 0 || state == "attention" {
+        Some(ui::AvatarBadge::Error(cur_attn.max(1)))
+    } else if hist_attn > 0 {
+        Some(ui::AvatarBadge::Count(hist_attn))
+    } else {
+        None
+    };
+    let avatar_core = if is_collapsed && !child_bots.is_empty() {
+        let mut seen_av = HashSet::new();
+        let mut av_owned = Vec::new();
+        collect_cluster_avatars(bot, cbp, &mut seen_av, &mut av_owned);
+        let av_refs: Vec<Option<&str>> = av_owned.iter().map(|s| (!s.is_empty()).then_some(s.as_str())).collect();
+        ui::avatar_cluster(&av_refs, 38., ring_bg, pal)
+    } else {
+        ui::avatar((!bot.config.avatar.is_empty()).then_some(bot.config.avatar.as_str()), 38.)
+    };
+    let avatar_el = ui::avatar_badge_overlay(avatar_core, 38., avatar_badge, ring_bg, pal, app.reduced_motion);
+    let role_pill = rail_role_badge(bot, lang);
+    let short_time = rail_short_time(latest.map(|r| r.finished_at.as_str()).or(bot.last_run_at.as_deref()));
 
     let (bid, bot_menu) = (bot.id.clone(), bot.clone());
     let item = ui::hstack(10.).id(SharedString::from(format!("rail-bot-{}", bot.id))).relative().flex_1().min_w(px(0.)).min_h(px(56.))
-        .pl(px(12.)).pr(px(10.)).py(px(8.)).rounded(px(13.)).border_1().border_color(if is_sel { pal.hairline } else { theme::clear() })
+        .px(px(10.)).py(px(8.)).rounded(px(12.)).border_1().border_color(if is_sel { pal.hairline } else { theme::clear() })
         .cursor_pointer().bg(row_bg).hover(move |s| s.bg(pal.hover_bg)).when(!bot.enabled && !is_run, |el| el.opacity(0.65))
-        .child(div().size(px(36.)).flex().items_center().justify_center().flex_shrink_0().child(ui::avatar((!bot.config.avatar.is_empty()).then_some(bot.config.avatar.as_str()), 35.)))
+        .child(avatar_el)
         .child(ui::vstack(2.).flex_1().min_w(px(0.))
             .child(ui::row_between(6.)
-                .child(div().flex_1().min_w(px(0.)).truncate().text_size(px(14.)).font_weight(if is_sel || is_run { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM }).text_color(pal.ink).child(bot.name.clone()))
-                .when(!child_bots.is_empty(), |el| {
-                    let tid = bot.id.clone();
-                    el.child(ui::with_tooltip(ui::hstack(2.).id(SharedString::from(format!("rail-chain-toggle-{tid}"))).h(px(18.)).px(px(5.)).rounded(px(5.)).bg(pal.pill_bg).cursor_pointer().hover(move |s| s.bg(pal.active_bg))
-                        .child(icons::icon(if is_collapsed { "chevronRight" } else { "chevronDown" }, 11., pal.ink_muted))
-                        .when(is_collapsed && desc_c > 0, |el| el.child(div().text_size(px(10.5)).text_color(pal.ink_muted).child(format!("+{desc_c}"))))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(move |this, _, _, cx| { if !this.collapsed_chains.remove(&tid) { this.collapsed_chains.insert(tid.clone()); } cx.notify(); })),
-                        t_en(lang, "折叠/展开下游联动", "Collapse/expand chain")))
-                })
-                .child(trail))
+                .child(ui::hstack(5.).flex_1().min_w(px(0.)).items_center()
+                    .child(div().min_w(px(0.)).truncate().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).text_color(pal.ink).child(bot.name.clone()))
+                    .when_some(role_pill, |el, lbl| el.child(
+                        div().flex_shrink_0().px(px(5.)).py(px(0.5)).rounded(px(5.))
+                            .border_1().border_color(pal.hairline).bg(pal.pill_bg)
+                            .text_size(px(10.5)).font_weight(FontWeight::MEDIUM).text_color(pal.ink_muted)
+                            .child(lbl),
+                    ))
+                    .when(!child_bots.is_empty(), |el| {
+                        let tid = bot.id.clone();
+                        el.child(ui::with_tooltip(ui::hstack(2.).id(SharedString::from(format!("rail-chain-toggle-{tid}"))).flex_shrink_0().h(px(17.)).px(px(4.5)).rounded(px(5.)).bg(pal.pill_bg).cursor_pointer().hover(move |s| s.bg(pal.active_bg))
+                            .child(icons::icon(if is_collapsed { "chevronRight" } else { "chevronDown" }, 10., pal.ink_muted))
+                            .when(is_collapsed && desc_c > 0, |el| el.child(div().text_size(px(10.)).text_color(pal.ink_muted).child(format!("+{desc_c}"))))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, _, cx| { if !this.collapsed_chains.remove(&tid) { this.collapsed_chains.insert(tid.clone()); } cx.notify(); })),
+                            t_en(lang, "折叠/展开下游联动", "Collapse/expand chain")))
+                    }))
+                .when(!short_time.is_empty(), |el| el.child(
+                    div().flex_shrink_0().font_family(theme::mono_font()).text_size(px(11.)).text_color(pal.ink_muted).child(short_time),
+                )))
             .child(div().truncate().text_size(px(12.5)).text_color(sub_color).child(sub_text)))
         .on_click(cx.listener(move |this, _, _, cx| this.show_bot(&bid, None, cx)))
         .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {

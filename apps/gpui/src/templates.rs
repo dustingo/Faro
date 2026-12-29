@@ -158,6 +158,7 @@ fn base_downstream_config(
             enabled: true,
             upstream_bot_id: upstream_id.into(),
             when: when.into(),
+            ..Default::default()
         }),
         notify_enabled: false,
         notify_channels: vec!["file".into()],

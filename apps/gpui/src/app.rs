@@ -119,13 +119,18 @@ impl AppState {
         { return; }
         let m = ev.keystroke.modifiers;
         if m.platform || m.control || m.alt { return; }
-        let filtered = views::inbox::filtered_inbox_entries(self);
-        if filtered.is_empty() { return; }
-        let next_idx = match ev.keystroke.key.as_str() {
-            "j" | "down" => Some(self.inbox_selected_index.map_or(0, |i| (i + 1).min(filtered.len() - 1))),
-            "k" | "up" => Some(self.inbox_selected_index.map_or(0, |i| i.saturating_sub(1))),
+        let derived = views::inbox::inbox_derived(self);
+        let visible: Vec<(usize, usize)> = derived.rows.iter().enumerate().filter_map(|(vlist_idx, r)| match r {
+            views::inbox::RunListRow::Run { run_idx, .. } => Some((vlist_idx, *run_idx)),
+            _ => None,
+        }).collect();
+        if visible.is_empty() { return; }
+        let cur_pos = self.inbox_selected_index.and_then(|sel| visible.iter().position(|(_, ri)| *ri == sel));
+        let next_pos = match ev.keystroke.key.as_str() {
+            "j" | "down" => Some(cur_pos.map_or(0, |p| (p + 1).min(visible.len() - 1))),
+            "k" | "up" => Some(cur_pos.map_or(0, |p| p.saturating_sub(1))),
             "enter" => {
-                if let Some(sel) = self.inbox_selected_index.and_then(|i| filtered.get(i)) {
+                if let Some(sel) = self.inbox_selected_index.and_then(|i| derived.filtered.get(i)) {
                     self.open_saved(&sel.bot_id, sel.id, cx);
                     cx.stop_propagation();
                 }
@@ -133,12 +138,10 @@ impl AppState {
             }
             _ => None,
         };
-        if let Some(target) = next_idx {
+        if let Some(pos) = next_pos {
+            let (vlist_idx, target) = visible[pos];
             self.inbox_selected_index = Some(target);
-            let rows = views::inbox::build_inbox_rows(&filtered, views::inbox::RunRowsSection::Inbox);
-            if let Some(vlist_idx) = rows.iter().position(|r| matches!(r, views::inbox::RunListRow::Run { run_idx, .. } if *run_idx == target)) {
-                self.inbox_scroll.scroll_to_item(vlist_idx, gpui::ScrollStrategy::Nearest);
-            }
+            self.inbox_scroll.scroll_to_item(vlist_idx, gpui::ScrollStrategy::Nearest);
             cx.stop_propagation();
             cx.notify();
         }

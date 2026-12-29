@@ -69,6 +69,10 @@ pub struct BotConfig {
     pub agent_runtime_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent_runtime: Option<crate::config::ResolvedAgentRuntime>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallback_runtimes: Vec<crate::config::ResolvedAgentRuntime>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub group: String,
     pub inherit_agent_runtime: bool,
     pub notify_enabled: bool,
     pub notify_channels: Vec<String>,
@@ -85,12 +89,26 @@ pub struct ChainTrigger {
     pub enabled: bool,
     pub upstream_bot_id: String,
     pub when: String,
+    #[serde(default)] pub require_approval: bool,
+    #[serde(default)] pub metric_expr: String,
 }
 
 impl Default for ChainTrigger {
     fn default() -> Self {
-        Self { enabled: false, upstream_bot_id: String::new(), when: "on_attention".into() }
+        Self {
+            enabled: false, upstream_bot_id: String::new(), when: "on_attention".into(),
+            require_approval: false, metric_expr: String::new(),
+        }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingChainApproval {
+    pub id: i64, pub root_run_id: i64, pub parent_run_id: i64,
+    pub parent_bot_id: String, pub parent_bot_name: String,
+    pub child_bot_id: String, pub child_bot_name: String,
+    pub depth: u8, pub reason: String, pub context_json: String,
+    pub status: String, pub created_at: String, pub decided_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -108,6 +126,7 @@ impl Default for BotConfig {
         Self {
             execution: Default::default(), params: Value::Object(Default::default()),
             avatar: String::new(), agent_runtime_id: String::new(), agent_runtime: None,
+            fallback_runtimes: Vec::new(), group: String::new(),
             inherit_agent_runtime: true, notify_enabled: false, notify_channels: vec!["file".into()],
             memory_enabled: true, quiet_when_unchanged: true, alert_enabled: false, chain_trigger: None,
         }
@@ -189,7 +208,16 @@ pub struct BotRunRecord {
     #[serde(default)] pub chain_depth: u8,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct SchedulePolicy {
+    pub active_start: Option<String>,
+    pub active_end: Option<String>,
+    pub missed_policy: String,
+    pub ends_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ScheduleRecord {
     #[serde(default)] pub recurrence: String,
     pub id: String,
@@ -205,6 +233,15 @@ pub struct ScheduleRecord {
     pub next_run_at: String,
     pub created_at: String,
     pub updated_at: String,
+    #[serde(default)] pub active_start: Option<String>,
+    #[serde(default)] pub active_end: Option<String>,
+    #[serde(default)] pub missed_policy: String,
+    #[serde(default)] pub ends_at: Option<String>,
+    #[serde(default)] pub consecutive_failures: u32,
+    #[serde(default)] pub failure_kind: String,
+    #[serde(default)] pub backoff_until: Option<String>,
+    #[serde(default)] pub auto_paused_reason: Option<String>,
+    #[serde(default)] pub failure_streak_since: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]

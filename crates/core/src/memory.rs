@@ -42,6 +42,7 @@ pub struct ParsedAgentMemory {
     pub next_memory: String,
     pub alert_severity: Option<Severity>,
     pub alert_title: Option<String>,
+    pub pause_self: bool,
 }
 
 pub fn truncate_chars(text: &str, max_chars: usize) -> String {
@@ -123,7 +124,7 @@ pub fn build_agent_instruction(
 
 /// Parse optional `<!-- faro:* -->` markers from raw Agent Markdown (INV-MEM-01).
 pub fn parse_agent_memory_output(raw: &str) -> ParsedAgentMemory {
-    let (mut delta, mut alert_severity, mut alert_title) = ("changed".to_string(), None, None);
+    let (mut delta, mut alert_severity, mut alert_title, mut pause_self) = ("changed".to_string(), None, None, false);
     let (mut cleaned, mut memory_buf) = (String::with_capacity(raw.len()), String::new());
     let (mut in_mem, mut found_mem) = (false, false);
 
@@ -131,6 +132,7 @@ pub fn parse_agent_memory_output(raw: &str) -> ParsedAgentMemory {
         let trimmed = line.trim();
         let lower = trimmed.to_ascii_lowercase();
         if let Some(d) = extract_delta_marker(&lower) { delta = d.into(); continue; }
+        if is_pause_self_marker(&lower) { pause_self = true; continue; }
         if let Some(sev) = extract_alert_marker(&lower) { alert_severity = sev; continue; }
         if let Some(title) = extract_alert_title_marker(trimmed) {
             if !title.is_empty() { alert_title = Some(title); }
@@ -168,11 +170,15 @@ pub fn parse_agent_memory_output(raw: &str) -> ParsedAgentMemory {
     } else {
         truncate_chars(&clean_markdown, FALLBACK_MEMORY_CHARS)
     };
-    ParsedAgentMemory { clean_markdown, delta, next_memory, alert_severity, alert_title }
+    ParsedAgentMemory { clean_markdown, delta, next_memory, alert_severity, alert_title, pause_self }
 }
 
 fn html_comment_inner(trimmed: &str) -> Option<&str> {
     trimmed.strip_prefix("<!--")?.strip_suffix("-->").map(str::trim)
+}
+
+fn is_pause_self_marker(lower_trimmed: &str) -> bool {
+    matches!(html_comment_inner(lower_trimmed), Some("faro:pause_self" | "faro:pause_self=true" | "faro:pause_self=1"))
 }
 
 fn extract_delta_marker(lower_trimmed: &str) -> Option<&'static str> {
@@ -311,5 +317,20 @@ mod tests {
         assert!(chained.contains("/health 返回 502"));
         assert!(chained.contains("## 2. 你的历史处置记忆（跨次去重参考"));
         assert!(chained.contains("## 3. 本次任务指令\n排查根因"));
+    }
+
+    #[test]
+    fn parses_and_strips_pause_self_marker() {
+        let raw = "PR #42 已合并，临时盯盘完成。\n\n<!-- faro:pause_self -->\n";
+        let parsed = parse_agent_memory_output(raw);
+        assert!(parsed.pause_self);
+        assert_eq!(parsed.clean_markdown, "PR #42 已合并，临时盯盘完成。");
+
+        let raw_eq = "条件已满足。\n\n```markdown\n<!-- faro:pause_self=true -->\n```\n";
+        let parsed_eq = parse_agent_memory_output(raw_eq);
+        assert!(parsed_eq.pause_self);
+        assert_eq!(parsed_eq.clean_markdown, "条件已满足。");
+
+        assert!(!parse_agent_memory_output("正常巡检。\n").pause_self);
     }
 }

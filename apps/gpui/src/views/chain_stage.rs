@@ -307,6 +307,7 @@ fn render_compact_chain_strip(
 
         let border = if is_active { wa(pal.sky, 0.36) } else if is_done { wa(pal.ok, 0.36) } else if is_cur { pal.hairline_strong } else { theme::clear() };
         let bg = if is_cur { pal.active_bg } else if is_active { wa(pal.sky, 0.08) } else if is_done { wa(pal.ok, 0.08) } else { theme::clear() };
+        let has_approval_gate = node.config.chain_trigger.as_ref().is_some_and(|t| t.enabled && t.require_approval);
         let chip = ui::hstack(6.).id(SharedString::from(format!("mini-chain-node-{}", node.id)))
             .h(px(28.)).pl(px(5.)).pr(px(8.)).rounded(px(8.)).border_1().border_color(border).bg(bg)
             .flex_shrink_0().cursor_pointer().hover(move |s| s.bg(pal.hover_bg))
@@ -314,6 +315,7 @@ fn render_compact_chain_strip(
             .child(div().max_w(px(name_max_w)).truncate().text_size(px(12.))
                 .font_weight(if is_cur || is_active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
                 .text_color(if is_cur || is_active { pal.ink } else { pal.ink_secondary }).child(node.name.clone()))
+            .when(has_approval_gate, |el| el.child(icons::icon("shield", 11., pal.amber)))
             .when_some(badge, |el, b| el.child(b))
             .on_click(cx.listener(move |this, _, _, cx| this.show_bot(&nid, None, cx)));
         row = row.child(chip);

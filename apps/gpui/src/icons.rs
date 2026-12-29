@@ -28,6 +28,7 @@ const ICONS: &[(&str, &str)] = &[
     ("trash", r#"<path d="M4 7h16"/><path d="M9.5 7V4.5h5V7"/><path d="M6.5 7l1 12.5a1.5 1.5 0 0 0 1.5 1.5h6a1.5 1.5 0 0 0 1.5-1.5L17.5 7"/>"#),
     ("external", r#"<path d="M14 4h6v6"/><path d="M10 14 20 4"/><path d="M19 14v5a1.5 1.5 0 0 1-1.5 1.5h-12A1.5 1.5 0 0 1 4 19.5v-12A1.5 1.5 0 0 1 5.5 6H11"/>"#),
     ("chevronDown", r#"<path d="m6 9 6 6 6-6"/>"#),
+    ("chevronUp", r#"<path d="m18 15-6-6-6 6"/>"#),
     ("chevronRight", r#"<path d="m9 6 6 6-6 6"/>"#),
     ("chevronLeft", r#"<path d="m15 6-6 6 6 6"/>"#),
     ("search", r#"<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>"#),

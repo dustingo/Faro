@@ -84,12 +84,62 @@ fn empty_state(
     ).into_any_element()
 }
 
+fn render_schedule_recovery_banner(app: &AppState, bot: &BotRecord, pal: &Palette, cx: &mut Context<AppState>) -> Option<AnyElement> {
+    let lang = app.language;
+    let now = chrono::Local::now().fixed_offset();
+    let paused = app.schedules.iter().find(|s| {
+        !s.enabled && s.auto_paused_reason.is_some() && s.bot_ids.iter().any(|id| id == &bot.id)
+    });
+    let backoff = app.schedules.iter().find(|s| {
+        s.enabled && s.bot_ids.iter().any(|id| id == &bot.id)
+            && s.backoff_until.as_deref().and_then(|r| chrono::DateTime::parse_from_rfc3339(r).ok()).is_some_and(|dt| dt > now)
+    });
+    let sched = paused.or(backoff)?.clone();
+    let is_paused = paused.is_some();
+    let is_soft = !is_paused || matches!(sched.failure_kind.as_str(), "ended" | "self_paused");
+    let (border, bg, fg) = if is_soft { (pal.amber, pal.amber_tint, pal.amber) } else { (pal.crit, pal.crit_tint, pal.crit) };
+    let msg = if is_paused {
+        format!("{} · {}", sched.name, sched.auto_paused_reason.as_deref().unwrap_or(""))
+    } else {
+        let next = sched.backoff_until.as_deref().and_then(|r| r.get(11..16)).unwrap_or("");
+        if lang == UiLanguage::En {
+            format!("{} · Backoff after {} consecutive failures (next retry after {next})", sched.name, sched.consecutive_failures)
+        } else {
+            format!("{} · 连续失败 {} 次退避中（{next} 后恢复探测）", sched.name, sched.consecutive_failures)
+        }
+    };
+    let (sid_resume, bid_run, bot_edit) = (sched.id.clone(), bot.id.clone(), bot.clone());
+    let show_fix_model = is_paused && sched.failure_kind == "auth_quota";
+    Some(
+        div().w_full().mb(px(14.)).px(px(14.)).py(px(10.)).rounded(px(10.))
+            .border_1().border_color(border).bg(bg)
+            .flex().flex_wrap().items_center().justify_between().gap(px(10.))
+            .child(ui::hstack(8.).flex_1().min_w(px(0.))
+                .child(icons::icon(if is_soft { "clock" } else { "alertTriangle" }, 15., fg))
+                .child(div().text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(pal.ink).child(msg)))
+            .child(ui::hstack(6.).flex_shrink_0()
+                .when(show_fix_model, |el| {
+                    el.child(ui::button("sched-banner-fix-model", t_en(lang, "修改模型/配置", "Change model"), pal, ui::BtnKind::Ghost, false).h(px(28.)).px(px(10.))
+                        .on_click(cx.listener(move |this, _, _, cx| this.edit_task_or_inspector(&bot_edit, cx))))
+                })
+                .when(is_paused, |el| {
+                    el.child(ui::button("sched-banner-resume", t_en(lang, "恢复定时", "Resume"), pal, ui::BtnKind::Primary, false).h(px(28.)).px(px(10.))
+                        .on_click(cx.listener(move |this, _, _, cx| this.toggle_schedule(&sid_resume, true, cx))))
+                })
+                .child(ui::button("sched-banner-try-run", t_en(lang, "立即试跑", "Run now"), pal, ui::BtnKind::Normal, false).h(px(28.)).px(px(10.))
+                    .on_click(cx.listener(move |this, _, _, cx| this.run_bot(&bid_run, cx)))))
+            .into_any_element(),
+    )
+}
+
 pub fn render_bot_content(
     app: &mut AppState, bot: &BotRecord, window: &mut Window, cx: &mut Context<AppState>,
 ) -> AnyElement {
     let viewport_w = window.viewport_size().width.as_f32();
     let (pal, lang, kind, run, spec) = (*theme::palette(app.theme), app.language, normalize_bot_type(&bot.bot_type), app.current_run_for(bot), spec_of(bot));
     let chain_banner = render_chain_banner(app, bot, viewport_w, cx);
+    let recovery_banner = render_schedule_recovery_banner(app, bot, &pal, cx);
+    let approval_banner = crate::views::inbox::render_approval_cards(app, Some(&bot.id), &pal, cx);
     if app.running_bots.contains(&bot.id) && app.selected_snapshot.is_none() {
         return render_progress(app, bot, chain_banner, &pal, cx);
     }
@@ -98,7 +148,7 @@ pub fn render_bot_content(
         let empty = empty_state(app, bot, t_en(lang, "还没有配置任务", "No task configured yet"),
             t_en(lang, "编辑 Bot 并启用任务后，就可以开始运行。", "Edit this Bot and enable a source to start running."),
             t(lang, "等待数据源接入"), false, &pal, cx);
-        return ui::vstack(0.).w_full().child(content_wrap(ui::vstack(0.).w_full().child(chain_banner)).pb(px(0.))).child(empty).into_any_element();
+        return ui::vstack(0.).w_full().child(content_wrap(ui::vstack(0.).w_full().child(chain_banner).when_some(recovery_banner, |el, b| el.child(b)).when_some(approval_banner, |el, b| el.child(b))).pb(px(0.))).child(empty).into_any_element();
     }
     let Some(run) = run else {
         let can_try = bot.enabled && has_enabled;
@@ -106,7 +156,7 @@ pub fn render_bot_content(
             else { t_en(lang, "启用此 Bot 后即可开始运行。", "Enable this Bot to start running.") };
         let empty = empty_state(app, bot, t_en(lang, "工作台已就绪", "Workspace ready"), msg,
             if bot.enabled { t(lang, "待命") } else { t(lang, "Bot 当前已暂停") }, can_try, &pal, cx);
-        return ui::vstack(0.).w_full().child(content_wrap(ui::vstack(0.).w_full().child(chain_banner)).pb(px(0.))).child(empty).into_any_element();
+        return ui::vstack(0.).w_full().child(content_wrap(ui::vstack(0.).w_full().child(chain_banner).when_some(recovery_banner, |el, b| el.child(b)).when_some(approval_banner, |el, b| el.child(b))).pb(px(0.))).child(empty).into_any_element();
     };
     let is_historical = app.selected_snapshot.as_ref().is_some_and(|s| s.bot_id == bot.id && app.latest_runs.get(&bot.id).map(|r| r.id) != Some(s.id));
     let trigger_text = format!("{} · {}", match run.trigger_type.as_str() {
@@ -148,7 +198,10 @@ pub fn render_bot_content(
         );
     }
 
-    let mut column = ui::vstack(0.).w_full().child(chain_banner).child(heading);
+    let mut column = ui::vstack(0.).w_full().child(chain_banner)
+        .when_some(recovery_banner, |el, b| el.child(b))
+        .when_some(approval_banner, |el, b| el.child(b))
+        .child(heading);
     if let (Some(pbid), Some(prid)) = (run.parent_bot_id.clone(), run.parent_run_id) {
         let pname = app.bots.iter().find(|b| b.id == pbid).map(|b| b.name.clone()).unwrap_or_else(|| pbid.clone());
         let text = if lang == UiLanguage::En { format!("↳ Triggered by {pname} #{prid}") } else { format!("↳ 由「{pname}」#{prid} 协同触发") };

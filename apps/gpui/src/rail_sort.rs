@@ -102,6 +102,36 @@ pub fn build_ordered_bot_groups(
     OrderedBotGroups { running_roots, idle_roots, children_by_parent }
 }
 
+/// Groups idle root Bots by trimmed `config.group` while preserving first-seen bucket order
+/// and intra-bucket order. Returns a single `("", idle_roots)` bucket when no Bot defines a group.
+pub fn partition_idle_roots_by_group(idle_roots: &[BotRecord]) -> Vec<(String, Vec<BotRecord>)> {
+    if idle_roots.iter().all(|b| b.config.group.trim().is_empty()) {
+        return vec![(String::new(), idle_roots.to_vec())];
+    }
+    let mut order: Vec<String> = Vec::new();
+    let mut buckets: HashMap<String, Vec<BotRecord>> = HashMap::new();
+    let mut ungrouped: Vec<BotRecord> = Vec::new();
+    for bot in idle_roots {
+        let g = bot.config.group.trim();
+        if g.is_empty() {
+            ungrouped.push(bot.clone());
+        } else {
+            if !buckets.contains_key(g) {
+                order.push(g.to_string());
+            }
+            buckets.entry(g.to_string()).or_default().push(bot.clone());
+        }
+    }
+    let mut out: Vec<(String, Vec<BotRecord>)> = order
+        .into_iter()
+        .filter_map(|k| buckets.remove(&k).map(|v| (k, v)))
+        .collect();
+    if !ungrouped.is_empty() {
+        out.push((String::new(), ungrouped));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -114,6 +144,7 @@ mod tests {
                 enabled: true,
                 upstream_bot_id: up.to_string(),
                 when: "on_attention".to_string(),
+                ..Default::default()
             });
         }
         BotRecord {
@@ -290,5 +321,24 @@ mod tests {
         assert_eq!(ids(&step3.running_roots), ["concurrent_solo"]);
         assert_eq!(ids(&step3.idle_roots), ["chain_root"]);
         assert_eq!(group_started_at.get("chain_root"), None);
+    }
+
+    #[test]
+    fn partition_idle_roots_by_group_preserves_order_and_flat_fallback() {
+        let flat = vec![make_bot("a", "2026-12-01T01:00:00Z", None), make_bot("b", "2026-12-01T02:00:00Z", None)];
+        let res_flat = partition_idle_roots_by_group(&flat);
+        assert_eq!(res_flat.len(), 1);
+        assert_eq!(res_flat[0].0, "");
+        assert_eq!(ids(&res_flat[0].1), ["a", "b"]);
+
+        let mut g_ops1 = make_bot("ops1", "2026-12-01T01:00:00Z", None); g_ops1.config.group = " 运维 ".into();
+        let none1 = make_bot("none1", "2026-12-01T02:00:00Z", None);
+        let mut g_eng = make_bot("eng1", "2026-12-01T03:00:00Z", None); g_eng.config.group = "研发".into();
+        let mut g_ops2 = make_bot("ops2", "2026-12-01T04:00:00Z", None); g_ops2.config.group = "运维".into();
+        let res = partition_idle_roots_by_group(&[g_ops1, none1, g_eng, g_ops2]);
+        assert_eq!(res.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), vec!["运维", "研发", ""]);
+        assert_eq!(ids(&res[0].1), ["ops1", "ops2"]);
+        assert_eq!(ids(&res[1].1), ["eng1"]);
+        assert_eq!(ids(&res[2].1), ["none1"]);
     }
 }

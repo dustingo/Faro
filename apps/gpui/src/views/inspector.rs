@@ -215,6 +215,15 @@ impl AppState {
             }).collect();
             for k in clear { self.inputs.remove(&k); }
         }
+        let gk = format!("{prefix}chain:metric_expr");
+        if self.inputs.contains_key(&gk) {
+            let tr = config.chain_trigger.get_or_insert_with(ChainTrigger::default);
+            tr.metric_expr = self.input_value(&gk, cx).trim().to_string();
+        }
+        let fk = format!("{prefix}group");
+        if self.inputs.contains_key(&fk) {
+            config.group = self.input_value(&fk, cx).trim().to_string();
+        }
         draft.name = draft.name.trim().into();
         draft.description = draft.description.trim().into();
         draft.config = Some(config); draft.spec = Some(spec);
@@ -270,10 +279,43 @@ impl AppState {
             .child(ui::with_tooltip(ui::icon_button("close-inspector", "x", 15., &pal, Some(pal.ink_muted))
                 .on_click(cx.listener(|this, _, _, cx| this.close_inspector(cx))), t_en(lang, "关闭检查器 (Esc)", "Close inspector (Esc)")));
 
+        let existing_groups: Vec<String> = {
+            let mut set = std::collections::BTreeSet::new();
+            for b in &self.bots {
+                let g = b.config.group.trim();
+                if !g.is_empty() { set.insert(g.to_string()); }
+            }
+            set.into_iter().take(8).collect()
+        };
+        let mut group_pills = div().flex().flex_wrap().gap(px(5.)).mt(px(5.));
+        for (gi, gname) in existing_groups.iter().enumerate() {
+            let is_cur = bot_cfg.group.trim() == gname.as_str();
+            let (bid_g, g_val, hover_bg) = (bot_id.clone(), gname.clone(), pal.active_bg);
+            group_pills = group_pills.child(
+                div().id(SharedString::from(format!("insp-group-pill-{gi}"))).px(px(7.)).py(px(2.)).rounded(px(6.))
+                    .border_1().border_color(if is_cur { pal.sky } else { pal.hairline })
+                    .bg(if is_cur { pal.sky_tint } else { pal.pill_bg })
+                    .text_size(px(11.)).text_color(if is_cur { pal.sky } else { pal.ink_secondary })
+                    .cursor_pointer().hover(move |s| s.bg(hover_bg))
+                    .child(gname.clone())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.sync_edit_draft_from_inputs(&bid_g, cx);
+                        if let Some(c) = edit_draft_mut(this, &bid_g).and_then(|d| d.config.as_mut()) {
+                            c.group = if c.group.trim() == g_val.as_str() { String::new() } else { g_val.clone() };
+                        }
+                        this.inputs.remove(&format!("insp:{bid_g}:group"));
+                        cx.notify();
+                    })),
+            );
+        }
         let mut body = ui::vstack(0.).flex_1().min_h(px(0.)).p(px(16.))
             .child(section_wrap(&pal).gap(px(0.))
                 .child(ui::field_wrap(t(lang, "名称"), &pal, self.input_widget(&format!("{prefix}name"), &draft.name, "", false, 34., window, cx)))
-                .child(ui::field_wrap(t(lang, "职责说明"), &pal, self.input_widget(&format!("{prefix}desc"), &draft.description, "", false, 34., window, cx))));
+                .child(ui::field_wrap(t(lang, "职责说明"), &pal, self.input_widget(&format!("{prefix}desc"), &draft.description, "", false, 34., window, cx)))
+                .child(ui::field_wrap(t_en(lang, "分组（可选）", "Folder (optional)"), &pal,
+                    ui::vstack(0.)
+                        .child(self.input_widget(&format!("{prefix}group"), &bot_cfg.group, &t_en(lang, "例如 运维 / 研发 / 日报", "e.g. Ops / Eng / Daily"), false, 34., window, cx))
+                        .when(!existing_groups.is_empty(), |el| el.child(group_pills)))));
 
         let single_simple = spec.sources.len() == 1 && (has_agent || spec.sources[0].params.get("script_command").and_then(Value::as_str).is_some());
         let bid_add = bot_id.clone();
@@ -304,12 +346,72 @@ impl AppState {
                 runtimes.iter().find(|r| r.id == *id).or_else(|| runtimes.first())
                     .map(|r| LocalModel { cli_id: r.cli_id.clone(), command: r.command.clone(), model: r.model.clone() })
             });
+            let fallbacks = bot_cfg.fallback_runtimes.clone();
+            fn norm_m(m: &str) -> &str { let t = m.trim(); if t == "default" { "" } else { t } }
+            let primary_pair = rt.as_ref().map(|r| (r.cli_id.clone(), r.model.clone()));
+            let matching_others = primary_pair.as_ref().map(|(pc, pm)| {
+                self.bots.iter().filter(|b| {
+                    b.id != bot_id && b.config.agent_runtime.as_ref().is_some_and(|r| r.cli_id == *pc && norm_m(&r.model) == norm_m(pm))
+                }).count()
+            }).unwrap_or(0);
+            let mut fb_box = ui::vstack(6.).mt(px(10.)).pt(px(10.)).border_t_1().border_color(pal.hairline)
+                .child(ui::row_between(6.)
+                    .child(div().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(pal.ink_secondary).child(t_en(lang, "备用容灾模型（主模型受限自动切换）", "Backup models (auto-failover)")))
+                    .when(fallbacks.len() < 3, |el| {
+                        let bid_fb = bot_id.clone();
+                        el.child(ui::button("btn-add-fallback", t_en(lang, "添加", "Add"), &pal, ui::BtnKind::Ghost, false).h(px(24.)).px(px(8.))
+                            .child(icons::icon("plus", 12., pal.ink_secondary))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_model_picker(ModelPickerTarget::BotFallbackAdd { bot_id: bid_fb.clone() }, false, None, cx);
+                            })))
+                    }));
+            for (fi, fb) in fallbacks.iter().enumerate() {
+                let lbl = crate::views::model_picker::model_name(self, &fb.cli_id, &fb.model);
+                let (b_up, b_dn, b_rm) = (bot_id.clone(), bot_id.clone(), bot_id.clone());
+                fb_box = fb_box.child(ui::row_between(6.).px(px(8.)).py(px(5.)).rounded(px(7.)).border_1().border_color(pal.hairline).bg(pal.canvas_bg)
+                    .child(ui::hstack(6.).flex_1().min_w(px(0.))
+                        .child(div().font_family(theme::mono_font()).text_size(px(11.)).text_color(pal.ink_muted).child(format!("{}.", fi + 1)))
+                        .child(div().truncate().text_size(px(12.5)).text_color(pal.ink).child(lbl)))
+                    .child(ui::hstack(2.).flex_shrink_0()
+                        .when(fi > 0, |el| el.child(ui::icon_button(SharedString::from(format!("fb-up-{fi}")), "chevronUp", 12., &pal, Some(pal.ink_muted))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(c) = edit_draft_mut(this, &b_up).and_then(|d| d.config.as_mut()) {
+                                    if fi < c.fallback_runtimes.len() { c.fallback_runtimes.swap(fi - 1, fi); }
+                                }
+                                cx.notify();
+                            }))))
+                        .when(fi + 1 < fallbacks.len(), |el| el.child(ui::icon_button(SharedString::from(format!("fb-dn-{fi}")), "chevronDown", 12., &pal, Some(pal.ink_muted))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(c) = edit_draft_mut(this, &b_dn).and_then(|d| d.config.as_mut()) {
+                                    if fi + 1 < c.fallback_runtimes.len() { c.fallback_runtimes.swap(fi, fi + 1); }
+                                }
+                                cx.notify();
+                            }))))
+                        .child(ui::icon_button(SharedString::from(format!("fb-rm-{fi}")), "x", 12., &pal, Some(pal.ink_muted))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(c) = edit_draft_mut(this, &b_rm).and_then(|d| d.config.as_mut()) {
+                                    if fi < c.fallback_runtimes.len() { c.fallback_runtimes.remove(fi); }
+                                }
+                                cx.notify();
+                            })))));
+            }
+            if !fallbacks.is_empty() && matching_others > 0 {
+                if let Some((pc, pm)) = primary_pair {
+                    let (bid_bulk, fbs_c) = (bot_id.clone(), fallbacks.clone());
+                    let lbl = if lang == UiLanguage::En { format!("Copy backups to {matching_others} Bot(s) on same model") } else { format!("套用到其余 {matching_others} 个同主模型 Bot") };
+                    fb_box = fb_box.child(ui::button("btn-bulk-fallback", lbl, &pal, ui::BtnKind::Normal, false).h(px(28.)).px(px(10.))
+                        .on_click(cx.listener(move |this, _, _, _| {
+                            this.bridge.bulk_apply_fallback_runtimes(bid_bulk.clone(), pc.clone(), pm.clone(), fbs_c.clone());
+                        })));
+                }
+            }
             body = body.child(section_wrap(&pal).gap(px(0.))
                 .child(ui::row_between(8.).mb(px(8.))
                     .child(section_title(t_en(lang, "本机模型", "Local model"), &pal))
                     .child(ui::button("refresh-agent-clis", t_en(lang, "重新探测", "Detect again"), &pal, ui::BtnKind::Ghost, self.agent_clis.is_none()).h(px(26.)).px(px(8.))
                         .on_click(cx.listener(|this, _, _, cx| if this.agent_clis.is_some() { this.refresh_agent_clis(); cx.notify(); }))))
-                .child(model_selector_field(self, "bot-agent", ModelPickerTarget::BotAgent { bot_id: bot_id.clone() }, rt.as_ref(), window, cx)));
+                .child(model_selector_field(self, "bot-agent", ModelPickerTarget::BotAgent { bot_id: bot_id.clone() }, rt.as_ref(), window, cx))
+                .child(fb_box));
         }
 
         let adv = self.inspector_advanced_open;
@@ -320,7 +422,7 @@ impl AppState {
             .on_click(cx.listener(|this, _, _, cx| { this.inspector_advanced_open = !this.inspector_advanced_open; cx.notify(); })));
 
         if adv {
-            body = body.child(self.render_chain_section(&bot, &bot_cfg, &pal, cx));
+            body = body.child(self.render_chain_section(&bot, &bot_cfg, &pal, window, cx));
             if has_agent { body = body.child(self.render_memory_section(&bot_id, &bot_cfg, &pal, cx)); }
             if spec.sources.iter().any(|s| matches!(s.adapter.as_str(), "agent" | "cli")) {
                 let exec_ui = execution_fields_ui(self, &format!("{prefix}exec"), &bot_cfg.execution, window, cx);
@@ -444,7 +546,7 @@ impl AppState {
         card.into_any_element()
     }
 
-    fn render_chain_section(&mut self, bot: &BotRecord, cfg: &BotConfig, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
+    fn render_chain_section(&mut self, bot: &BotRecord, cfg: &BotConfig, pal: &Palette, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let (lang, ct, bid) = (self.language, cfg.chain_trigger.clone().unwrap_or_default(), bot.id.clone());
         let bid_en = bid.clone();
         let mut sec = section_wrap(pal).child(section_title(t(lang, "协作联动（上游触发）"), pal))
@@ -491,7 +593,23 @@ impl AppState {
                     })
                 }).collect()
             }, cx);
-            sec = sec.child(ui::field_wrap(t(lang, "上游 Bot"), pal, up_sel)).child(ui::field_wrap(t(lang, "触发条件"), pal, when_sel));
+            let bid_app = bid.clone();
+            let expr_key = format!("insp:{}:chain:metric_expr", bot.id);
+            let expr_in = self.input_widget(&expr_key, &ct.metric_expr, "disk_pct > 85 and exit_code == 0", false, 34., window, cx);
+            sec = sec.child(ui::field_wrap(t(lang, "上游 Bot"), pal, up_sel))
+                .child(ui::field_wrap(t(lang, "触发条件"), pal, when_sel))
+                .child(ui::field_wrap(t_en(lang, "指标条件表达式（可选）", "Metric condition (optional)"), pal, expr_in))
+                .child(ui::switch_row(
+                    "edit-chain-approval",
+                    t_en(lang, "交棒前需人工审批", "Require approval before handoff"),
+                    Some(t_en(lang, "开启后上游触发时暂停等待你在收件箱或详情页批准再执行本 Bot。", "Pauses handoff until you approve or reject it in Inbox or Bot detail.").into()),
+                    ct.require_approval, pal,
+                ).on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(t) = edit_draft_mut(this, &bid_app).and_then(|d| d.config.as_mut()).and_then(|c| c.chain_trigger.as_mut()) {
+                        t.require_approval = !ct.require_approval;
+                    }
+                    cx.notify();
+                })));
         }
         sec.into_any_element()
     }

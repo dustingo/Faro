@@ -68,17 +68,52 @@ fn render_schedule_item(app: &AppState, s: &ScheduleRecord, pal: &Palette, cx: &
     } else if !is_multi {
         head = head.child(ui::mono_pill(t_en(lang, "未绑定 Bot", "Unassigned"), pal, None));
     }
+    let in_backoff = s.enabled && s.backoff_until.as_deref()
+        .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
+        .is_some_and(|dt| dt > chrono::Local::now().fixed_offset());
     if !s.enabled { head = head.child(ui::mono_pill(t(lang, "已暂停"), pal, None)); }
+    if in_backoff {
+        head = head.child(ui::badge_pill(
+            if lang == UiLanguage::En { format!("Backoff · {} fails", s.consecutive_failures) } else { format!("退避中 · 连续失败 {} 次", s.consecutive_failures) },
+            pal.amber_tint, pal.amber,
+        ).text_size(px(11.)));
+    }
+    if let Some(ea) = s.ends_at.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+        let short = ea.get(5..16).unwrap_or(ea).replace('T', " ");
+        head = head.child(ui::mono_pill(format!("{} {short}", t_en(lang, "截止", "Ends")), pal, None));
+    }
+    match s.missed_policy.trim() {
+        "skip" => head = head.child(ui::mono_pill(t_en(lang, "漏跑跳过", "Skip missed"), pal, None)),
+        "run_once" => head = head.child(ui::mono_pill(t_en(lang, "漏跑补跑", "Run missed once"), pal, None)),
+        _ => {}
+    }
 
     let mut main_col = ui::vstack(5.).flex_1().min_w(px(0.)).child(head)
         .child(ui::hstack(6.).text_size(px(13.)).text_color(pal.ink_muted).child(schedule_label(lang, s)).child("·").child(next_text));
+    if let Some(reason) = s.auto_paused_reason.as_deref().filter(|r| !s.enabled && !r.trim().is_empty()) {
+        let is_soft = matches!(s.failure_kind.as_str(), "ended" | "self_paused");
+        main_col = main_col.child(div().text_size(px(12.)).text_color(if is_soft { pal.amber } else { pal.crit }).child(reason.to_string()));
+    }
     if is_multi {
         let names = s.bot_ids.iter().map(|bid| app.bots.iter().find(|b| &b.id == bid).map(|b| b.name.as_str()).unwrap_or(bid)).collect::<Vec<_>>().join(if lang == UiLanguage::En { ", " } else { "、" });
         main_col = main_col.child(div().overflow_hidden().text_ellipsis().whitespace_nowrap().text_size(px(12.)).text_color(pal.ink_muted).child(names));
     }
 
-    let (sid_edit, sid_run, sid_tog, enabled, sched_menu) = (s.id.clone(), s.id.clone(), s.id.clone(), s.enabled, s.clone());
+    let (sid_edit, sid_run, sid_tog, sid_resume, enabled, sched_menu) = (s.id.clone(), s.id.clone(), s.id.clone(), s.id.clone(), s.enabled, s.clone());
+    let auth_fix_bot = (!s.enabled && s.auto_paused_reason.is_some() && s.failure_kind == "auth_quota" && target_bots.len() == 1)
+        .then(|| target_bots[0].clone());
+    let show_resume = !s.enabled && s.auto_paused_reason.is_some();
     let actions = ui::hstack(4.)
+        .when_some(auth_fix_bot, |el, bot| {
+            let sid = s.id.clone();
+            el.child(ui::button(SharedString::from(format!("sched-fix-model-{sid}")), t_en(lang, "修改模型", "Change model"), pal, ui::BtnKind::Ghost, false).h(px(30.)).px(px(8.))
+                .child(icons::icon("spark", 13., pal.crit))
+                .on_click(cx.listener(move |this, _, _, cx| this.edit_task_or_inspector(&bot, cx))))
+        })
+        .when(show_resume, |el| {
+            el.child(ui::button(SharedString::from(format!("sched-resume-{sid_resume}")), t_en(lang, "恢复值守", "Resume"), pal, ui::BtnKind::Normal, false).h(px(30.)).px(px(10.))
+                .on_click(cx.listener(move |this, _, _, cx| this.toggle_schedule(&sid_resume, true, cx))))
+        })
         .child(ui::button(SharedString::from(format!("sched-edit-{}", s.id)), t(lang, "编辑"), pal, ui::BtnKind::Ghost, false).h(px(30.)).px(px(8.))
             .child(icons::icon("sliders", 13., pal.ink_secondary))
             .on_click(cx.listener(move |this, _, _, cx| if let Some(x) = this.schedules.iter().find(|x| x.id == sid_edit).cloned() { this.open_schedule_modal_for(&x, cx); })))
@@ -185,6 +220,73 @@ pub fn render_schedule_modal(app: &mut AppState, window: &mut Window, cx: &mut C
         body = body.child(ui::field_wrap(t_en(lang, "重复星期", "Repeat on"), &pal, strip));
     }
 
+    if matches!(app.schedule_rule_kind.as_str(), "interval" | "cron") {
+        let win_on = draft.active_window_enabled;
+        body = body.child(
+            ui::switch_row(
+                "sched-active-window",
+                t_en(lang, "限定活跃时间窗", "Limit active hours"),
+                Some(t_en(lang, "关闭时全天运行；开启后仅在指定时段内触发（支持跨午夜，如 22:00–06:00）。", "Runs all day when off; when on, triggers only within the window (supports overnight, e.g. 22:00–06:00).").into()),
+                win_on, &pal,
+            ).py(px(8.))
+            .on_click(cx.listener(|this, _, _, cx| {
+                if let Some(d) = this.schedule_modal.as_mut() { d.active_window_enabled = !d.active_window_enabled; }
+                cx.notify();
+            })),
+        );
+        if win_on {
+            let ws_in = app.input_widget("schedule:active_start", &draft.active_start, "09:00", false, 36., window, cx);
+            let we_in = app.input_widget("schedule:active_end", &draft.active_end, "18:00", false, 36., window, cx);
+            let est_hint = (app.schedule_rule_kind == "interval").then(|| {
+                let every = app.input_value("schedule:every", cx).trim().parse::<u32>().unwrap_or(30).max(1);
+                let mins = every.saturating_mul(if app.schedule_interval_hours { 60 } else { 1 }).min(525_600);
+                let s_val = app.input_value("schedule:active_start", cx);
+                let e_val = app.input_value("schedule:active_end", cx);
+                let s_eff = if s_val.trim().is_empty() { &draft.active_start } else { s_val.trim() };
+                let e_eff = if e_val.trim().is_empty() { &draft.active_end } else { e_val.trim() };
+                faro_core::recurrence::estimate_runs_per_day(mins, Some(s_eff), Some(e_eff)).map(|n| {
+                    if lang == UiLanguage::En { format!("Approx. {n} runs/day") } else { format!("每天约运行 {n} 次") }
+                })
+            }).flatten();
+            body = body.child(ui::field_wrap(t_en(lang, "活跃时段（本地时间 HH:MM）", "Active hours (local HH:MM)"), &pal,
+                ui::vstack(4.)
+                    .child(ui::hstack(8.)
+                        .child(div().flex_1().child(ws_in))
+                        .child(div().text_size(px(13.)).text_color(pal.ink_muted).child("–"))
+                        .child(div().flex_1().child(we_in)))
+                    .when_some(est_hint, |el, h| el.child(ui::hint_text(h, &pal)))));
+        }
+    }
+
+    let missed_opts = [
+        ("", t_en(lang, "跟随全局设置", "Follow global setting")),
+        ("skip", t_en(lang, "跳过本次（超过 2 分钟不再补跑）", "Skip missed (no catch-up after 2m)")),
+        ("run_once", t_en(lang, "醒来补跑一次（合并漏跑）", "Run once after wake (coalesced)")),
+    ];
+    let cur_missed = missed_opts.iter().find(|(k, _)| *k == draft.missed_policy.as_str()).map(|(_, l)| l.clone()).unwrap_or_else(|| missed_opts[0].1.clone());
+    let missed_cb = missed_opts.clone();
+    let missed_sel = app.select_control("sched-missed-policy", cur_missed, move || {
+        missed_cb.iter().map(|(v, l)| {
+            let val = *v;
+            DropdownOption {
+                value: val.into(), label: l.clone(),
+                on_select: Rc::new(move |this, cx| {
+                    if let Some(d) = this.schedule_modal.as_mut() { d.missed_policy = val.into(); }
+                    cx.notify();
+                }),
+            }
+        }).collect()
+    }, cx);
+    body = body.child(ui::field_wrap(t_en(lang, "休眠漏跑策略", "If missed while asleep"), &pal, missed_sel));
+
+    if app.schedule_rule_kind != "once" {
+        let ends_in = app.input_widget("schedule:ends_at", &draft.ends_at, "2026-12-31 18:00", false, 36., window, cx);
+        body = body.child(ui::field_wrap(
+            t_en(lang, "临时值守截止时间（可选，到期自动暂停）", "Auto-stop at (optional, pauses automatically)"),
+            &pal, ends_in,
+        ));
+    }
+
     if draft.for_bot {
         body = body.child(ui::row_between(8.).py(px(8.))
             .child(div().text_size(px(12.)).text_color(pal.ink_muted).child(t_en(lang, "需要查看或管理全部定时计划？", "Need to view or manage all schedules?")))
@@ -230,7 +332,24 @@ pub fn render_schedule_modal(app: &mut AppState, window: &mut Window, cx: &mut C
     let hour = parts.next().and_then(|v| v.parse::<u32>().ok()).filter(|&h| h <= 23).unwrap_or(9);
     let minute = parts.next().and_then(|v| v.parse::<u32>().ok()).filter(|&m| m <= 59).unwrap_or(0);
     let recurrence = app.schedule_current_recurrence(cx);
-    let preview = preview_schedule_trigger(lang, &recurrence, hour, minute, &draft.weekdays, draft.enabled, draft.bot_ids.len());
+    let use_win = draft.active_window_enabled && matches!(app.schedule_rule_kind.as_str(), "interval" | "cron");
+    let preview_policy = SchedulePolicy {
+        active_start: use_win.then(|| {
+            let v = app.input_value("schedule:active_start", cx);
+            if v.trim().is_empty() { draft.active_start.clone() } else { v.trim().to_string() }
+        }),
+        active_end: use_win.then(|| {
+            let v = app.input_value("schedule:active_end", cx);
+            if v.trim().is_empty() { draft.active_end.clone() } else { v.trim().to_string() }
+        }),
+        missed_policy: draft.missed_policy.clone(),
+        ends_at: (app.schedule_rule_kind != "once").then(|| {
+            let v = app.input_value("schedule:ends_at", cx);
+            let t = v.trim();
+            if t.is_empty() { None } else { Some(t.to_string()) }
+        }).flatten(),
+    };
+    let preview = preview_schedule_trigger_with_policy(lang, &recurrence, hour, minute, &draft.weekdays, draft.enabled, draft.bot_ids.len(), &preview_policy);
     let mut summary = Vec::new();
     if !draft.for_bot && draft.bot_ids.len() == 1 {
         if let Some(b) = app.bots.iter().find(|b| b.id == draft.bot_ids[0]) { summary.push(b.name.clone()); }

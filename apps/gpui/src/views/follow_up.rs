@@ -64,6 +64,40 @@ impl AppState {
         }
     }
 
+    pub fn quote_into_follow_up(&mut self, snippet: String, window: &mut Window, cx: &mut Context<Self>) {
+        let trimmed = snippet.trim();
+        if trimmed.is_empty() { return; }
+        let lang = self.language;
+        if let Some(dock) = self.dock_visible_for_current() {
+            if dock.status == TerminalStatus::Running {
+                if let Some(sid) = dock.session_id {
+                    self.bridge.pty_write(sid, format!("{trimmed} ").into_bytes());
+                    self.pending_focus_terminal = true;
+                    self.toast(t_en(lang, "已插入到右侧终端", "Inserted into terminal"));
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+        let Some(bot) = self.active_bot() else { return };
+        let Some(run) = self.current_run_for(&bot) else { return };
+        let key = format!("followup:ask:{}", run.id);
+        let existing = self.input_ref(&key).map(|r| r.value(cx))
+            .or_else(|| self.follow_up_questions.get(&run.id).cloned())
+            .unwrap_or_default();
+        let next = if existing.trim().is_empty() {
+            trimmed.to_string()
+        } else {
+            format!("{}\n{trimmed}", existing.trim_end())
+        };
+        self.follow_up_questions.insert(run.id, next.clone());
+        if let Some(input_ref) = self.input_ref(&key) {
+            input_ref.set_value(&next, window, cx);
+        }
+        self.toast(t_en(lang, "已引用到下方追问框", "Quoted into follow-up"));
+        cx.notify();
+    }
+
     pub fn send_follow_up_question(&mut self, question: String, cx: &mut Context<Self>) {
         let Some(bot) = self.active_bot() else { return };
         let Some(run) = self.current_run_for(&bot) else { return };

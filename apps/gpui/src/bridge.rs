@@ -28,10 +28,12 @@ pub struct BootstrapPayload {
     pub entries: Vec<RunEntry>,
     pub status: StatusSummary,
     pub overview_stats: OverviewStats,
+    pub usage_stats: faro_core::db::UsageStats,
     pub storage_stats: faro_core::StorageStats,
     pub scheduler: SchedulerState,
     pub running_bot_ids: Vec<String>,
     pub reports_dir: String,
+    pub pending_approvals: Vec<PendingChainApproval>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -109,6 +111,10 @@ pub enum BridgeEvent {
     UpdateStage(u64, faro_core::updater::UpdateStage),
     UpdateInstallFailed(u64, String),
     UpdateReadyToRelaunch(u64),
+    MetricSeriesLoaded(Result<Vec<faro_core::db::MetricSeries>, String>),
+    BotMetricKeysLoaded { bot_id: String, keys: Vec<String> },
+    FallbackBulkApplied(Result<(usize, Vec<BotRecord>), String>),
+    ChainApprovalActionFinished { approved: bool, result: Result<usize, String> },
     Toast(String),
 }
 
@@ -244,10 +250,12 @@ impl Bridge {
                 entries: load_entries(&db, "")?,
                 status: db.status_summary().map_err(s_err)?,
                 overview_stats: load_overview(&db)?,
+                usage_stats: db.usage_stats(local_now().date_naive(), 30).unwrap_or_default(),
                 storage_stats: db.storage_stats().unwrap_or_default(),
                 scheduler: current_scheduler_state(&db, scheduler.is_running()).map_err(s_err)?,
                 running_bot_ids: scheduler.running_bot_ids(),
                 reports_dir: paths.reports_dir.display().to_string(),
+                pending_approvals: db.list_pending_chain_approvals().unwrap_or_default(),
             })
         }, BridgeEvent::Bootstrapped);
     }
@@ -290,8 +298,14 @@ impl Bridge {
             if let Some(t) = req.config.chain_trigger.as_ref() {
                 validate_chain_trigger(&db, req.id.trim(), t).map_err(s_err)?;
             }
+            let old_rt = db.get_bot(req.id.trim()).ok().flatten()
+                .and_then(|b| b.config.agent_runtime.map(|r| (r.cli_id, r.model)));
+            let new_rt = req.config.agent_runtime.as_ref().map(|r| (r.cli_id.clone(), r.model.clone()));
             let now_iso = format_local_sec(local_now());
             let bot = db.upsert_bot_with_spec(req.id.trim(), req.name.trim(), req.description.trim(), &req.bot_type, req.enabled, &req.config, req.spec.as_ref(), &now_iso).map_err(s_err)?;
+            if old_rt != new_rt {
+                let _ = db.auto_resume_auth_paused_schedules_for_bot(req.id.trim(), &now_iso);
+            }
             let bots = workspace_bots(&db)?;
             scheduler.wake();
             Ok(BotMutatedPayload { bot, bots })
@@ -364,6 +378,51 @@ impl Bridge {
     }
 
     pub fn stop_bot_run(&self, bot_id: &str) -> bool { self.scheduler.cancel_bot(bot_id) }
+
+    pub fn load_metric_series(&self, items: Vec<(String, String)>) {
+        self.spawn_db_task(move |p| {
+            let db = open_db(p)?;
+            db.read_metric_series(&items, 12).map_err(s_err)
+        }, BridgeEvent::MetricSeriesLoaded);
+    }
+
+    pub fn load_bot_metric_keys(&self, bot_id: String) {
+        let out = bot_id.clone();
+        self.spawn_db_task(move |p| {
+            let db = open_db(p)?;
+            db.list_bot_metric_keys(&bot_id).map_err(s_err)
+        }, move |res| BridgeEvent::BotMetricKeysLoaded { bot_id: out, keys: res.unwrap_or_default() });
+    }
+
+    pub fn bulk_apply_fallback_runtimes(
+        &self, source_bot_id: String, primary_cli: String, primary_model: String,
+        fallbacks: Vec<faro_core::config::ResolvedAgentRuntime>,
+    ) {
+        self.spawn_db_task(move |p| {
+            let db = open_db(p)?;
+            let count = db.bulk_apply_fallback_runtimes(&source_bot_id, &primary_cli, &primary_model, &fallbacks, &format_local_sec(local_now())).map_err(s_err)?;
+            let bots = workspace_bots(&db)?;
+            Ok((count, bots))
+        }, BridgeEvent::FallbackBulkApplied);
+    }
+
+    pub fn approve_chain_handoff(&self, approval_id: i64) {
+        let (scheduler, paths, tx) = (self.scheduler.clone(), self.paths.clone(), self.tx.clone());
+        self.spawn_async(async move {
+            let res = faro_core::approve_and_run_chain_handoff(
+                &paths, &scheduler, approval_id, Some(progress_cb(&tx)), Some(chain_cb(&tx)),
+            ).await.map(|runs| runs.len()).map_err(s_err);
+            let _ = tx.send(BridgeEvent::ChainApprovalActionFinished { approved: true, result: res }).await;
+        });
+    }
+
+    pub fn reject_chain_handoff(&self, approval_id: i64) {
+        self.spawn_db_task(move |p| {
+            let db = open_db(p)?;
+            let ok = faro_core::reject_chain_approval(&db, approval_id).map_err(s_err)?;
+            Ok(usize::from(ok))
+        }, |result| BridgeEvent::ChainApprovalActionFinished { approved: false, result });
+    }
 
     pub fn load_bot_memory(&self, bot_id: String) {
         let out = bot_id.clone();
@@ -472,7 +531,7 @@ impl Bridge {
     #[allow(clippy::too_many_arguments)]
     pub fn upsert_schedule(
         &self, id: String, name: String, enabled: bool, hour: u32, minute: u32,
-        weekdays: Vec<u8>, bot_ids: Vec<String>, recurrence: Option<String>,
+        weekdays: Vec<u8>, bot_ids: Vec<String>, recurrence: Option<String>, policy: SchedulePolicy,
     ) {
         let scheduler = self.scheduler.clone();
         self.spawn_db_task(move |p| {
@@ -485,7 +544,7 @@ impl Bridge {
             } else {
                 id.trim().to_string()
             };
-            db.upsert_recurring_schedule(&final_id, name.trim(), enabled, hour, minute, &weekdays, &bot_ids, &format_local_sec(local_now()), recurrence.as_deref().unwrap_or_default()).map_err(s_err)?;
+            db.upsert_recurring_schedule_with_policy(&final_id, name.trim(), enabled, hour, minute, &weekdays, &bot_ids, &format_local_sec(local_now()), recurrence.as_deref().unwrap_or_default(), &policy).map_err(s_err)?;
             scheduler.wake();
             list_schedules_with_next(&db).map_err(s_err)
         }, BridgeEvent::SchedulesUpdated);
@@ -604,6 +663,13 @@ impl Bridge {
     pub fn pty_parsed(&self, session_id: &str) { self.pty.parsed(session_id); }
     pub fn open_reports_folder(&self) { self.open_folder(self.paths.reports_dir.clone()); }
     pub fn open_scripts_folder(&self) { self.open_folder(self.paths.data_dir.join("scripts")); }
+    pub fn open_themes_folder(&self) {
+        let dir = match crate::theme::ensure_sample_theme_file(&self.paths.data_dir) {
+            Ok(d) => d,
+            Err(_) => crate::theme::themes_dir(&self.paths.data_dir),
+        };
+        self.open_folder(dir);
+    }
     pub fn report_toast(&self, message: impl Into<String>) { self.emit(BridgeEvent::Toast(message.into())); }
 
     fn open_folder(&self, dir: PathBuf) {

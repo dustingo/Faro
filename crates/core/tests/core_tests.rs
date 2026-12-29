@@ -215,6 +215,7 @@ fn schedule_record_weekday_and_multi_bot_due_check() {
         next_run_at: String::new(),
         created_at: String::new(),
         updated_at: String::new(),
+        ..Default::default()
     };
     assert_eq!(is_schedule_record_due(tue_0905, &sched_mon_only), None);
     let next_mon = next_schedule_run_for(tue_0905, 9, 0, &[1]);
@@ -1853,6 +1854,7 @@ fn validate_chain_trigger_rejects_self_links_cycles_and_deep_chains() {
                 enabled: true,
                 upstream_bot_id: "a".into(),
                 when: "on_attention".into(),
+                ..Default::default()
             }),
             ..BotConfig::default()
         },
@@ -1867,6 +1869,7 @@ fn validate_chain_trigger_rejects_self_links_cycles_and_deep_chains() {
             enabled: true,
             upstream_bot_id: "a".into(),
             when: "always".into(),
+            ..Default::default()
         }
     )
     .is_err());
@@ -1878,6 +1881,7 @@ fn validate_chain_trigger_rejects_self_links_cycles_and_deep_chains() {
             enabled: true,
             upstream_bot_id: "b".into(),
             when: "on_attention".into(),
+            ..Default::default()
         }
     )
     .is_err());
@@ -1935,6 +1939,7 @@ async fn trigger_downstream_chains_executes_and_persists_provenance() {
             enabled: true,
             upstream_bot_id: "up".into(),
             when: "on_attention".into(),
+            ..Default::default()
         }),
         ..BotConfig::default()
     };
@@ -3210,6 +3215,7 @@ async fn chained_script_bot_receives_upstream_env_and_temp_files_then_cleans_up(
             enabled: true,
             upstream_bot_id: "up_script".into(),
             when: "on_success".into(),
+            ..Default::default()
         }),
         ..BotConfig::default()
     };

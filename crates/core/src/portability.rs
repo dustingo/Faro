@@ -22,7 +22,7 @@ pub struct ExportedBot {
     #[serde(default)] pub spec: BotSpec,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ExportedSchedule {
     pub id: String, pub name: String,
     #[serde(default = "default_true")] pub enabled: bool,
@@ -30,6 +30,10 @@ pub struct ExportedSchedule {
     #[serde(default = "default_weekdays")] pub weekdays: Vec<u8>,
     #[serde(default)] pub recurrence: String,
     #[serde(default)] pub bot_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub active_start: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub active_end: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")] pub missed_policy: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub ends_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -183,6 +187,10 @@ fn export_bots_inner(
             if !preserve_local_paths { rt.command.clear(); }
             sanitize_env_map(&bot.id, &mut rt.env, &mut sanitized_env_keys);
         }
+        for rt in &mut config.fallback_runtimes {
+            if !preserve_local_paths { rt.command.clear(); }
+            sanitize_env_map(&bot.id, &mut rt.env, &mut sanitized_env_keys);
+        }
         let spec = bot.effective_spec();
         exported.push(ExportedBot { id: bot.id, name: bot.name, description: bot.description, bot_type: bot.bot_type, enabled: bot.enabled, config, spec });
     }
@@ -193,6 +201,8 @@ fn export_bots_inner(
             (!matched.is_empty()).then_some(ExportedSchedule {
                 id: s.id, name: s.name, enabled: s.enabled, hour: s.hour, minute: s.minute,
                 weekdays: s.weekdays, recurrence: s.recurrence, bot_ids: matched,
+                active_start: s.active_start, active_end: s.active_end,
+                missed_policy: s.missed_policy, ends_at: s.ends_at,
             })
         }).collect()
     } else { Vec::new() };
@@ -279,6 +289,11 @@ fn prepare_import<'a>(
                 if let (Some(new_rt), Some(old_rt)) = (config.agent_runtime.as_mut(), old.config.agent_runtime.as_ref()) {
                     restore_sanitized_env(&mut new_rt.env, &old_rt.env);
                 }
+                for new_fb in &mut config.fallback_runtimes {
+                    if let Some(old_fb) = old.config.fallback_runtimes.iter().find(|o| o.cli_id == new_fb.cli_id && o.model == new_fb.model) {
+                        restore_sanitized_env(&mut new_fb.env, &old_fb.env);
+                    }
+                }
             }
         }
         let cwd = config.execution.cwd.trim().to_string();
@@ -315,7 +330,11 @@ fn prepare_import<'a>(
         if !seen_sch.insert(orig.to_string()) { bail!("导入包中存在重复定时任务 ID '{orig}'"); }
         let mapped_bots: Vec<_> = sch.bot_ids.iter().map(|id| id_map.get(id.trim()).cloned().unwrap_or_else(|| id.clone())).collect();
         if mapped_bots.is_empty() { continue; }
-        crate::recurrence::validate(&sch.recurrence, sch.hour, sch.minute, &now_iso)?;
+        let policy = crate::models::SchedulePolicy {
+            active_start: sch.active_start.clone(), active_end: sch.active_end.clone(),
+            missed_policy: sch.missed_policy.clone(), ends_at: sch.ends_at.clone(),
+        };
+        crate::recurrence::validate_policy(&sch.recurrence, sch.hour, sch.minute, &now_iso, &policy)?;
         let (target_sch_id, _) = resolve_target_id(orig, &mut existing_sch_ids, overwrite_all, allowed_schs, prior_schs, &mut schedule_id_remaps);
         prepared_schedules.push((target_sch_id, sch, mapped_bots));
     }
@@ -356,7 +375,11 @@ pub fn import_bots_scoped(
             outcome.imported_bot_ids.push(pb.target_id.clone());
         }
         for (target_id, sch, mapped_bots) in &p.schedules {
-            Database::upsert_recurring_schedule_on(conn, target_id, sch.name.trim(), sch.enabled, sch.hour, sch.minute, &sch.weekdays, mapped_bots, &p.now_iso, &sch.recurrence)?;
+            let policy = crate::models::SchedulePolicy {
+                active_start: sch.active_start.clone(), active_end: sch.active_end.clone(),
+                missed_policy: sch.missed_policy.clone(), ends_at: sch.ends_at.clone(),
+            };
+            Database::upsert_recurring_schedule_with_policy_on(conn, target_id, sch.name.trim(), sch.enabled, sch.hour, sch.minute, &sch.weekdays, mapped_bots, &p.now_iso, &sch.recurrence, &policy)?;
             outcome.imported_schedule_ids.push(target_id.clone());
         }
         Ok(())
@@ -390,7 +413,7 @@ mod tests {
         db_src.upsert_bot_with_spec("up", "上游脚本", "", "cli_task", true, &up_cfg, Some(&up_spec), "2026-12-23T10:00:00+08:00")?;
 
         let down_cfg = BotConfig {
-            chain_trigger: Some(ChainTrigger { enabled: true, upstream_bot_id: "up".into(), when: "on_attention".into() }),
+            chain_trigger: Some(ChainTrigger { enabled: true, upstream_bot_id: "up".into(), when: "on_attention".into(), ..Default::default() }),
             agent_runtime: Some(crate::config::ResolvedAgentRuntime { cli_id: "claude".into(), command: "/opt/homebrew/bin/claude".into(), model: "claude-sonnet-4-5".into(), env: BTreeMap::new() }),
             ..BotConfig::default()
         };
@@ -433,8 +456,8 @@ mod tests {
         let cycle = BotExportBundle {
             schema: EXPORT_SCHEMA_V1.into(), exported_at: now.into(),
             bots: vec![
-                ExportedBot { id: "c1".into(), name: "C1".into(), description: "".into(), bot_type: "cli_task".into(), enabled: true, config: BotConfig { chain_trigger: Some(ChainTrigger { enabled: true, upstream_bot_id: "c2".into(), when: "on_success".into() }), ..BotConfig::default() }, spec: BotSpec::default() },
-                ExportedBot { id: "c2".into(), name: "C2".into(), description: "".into(), bot_type: "cli_task".into(), enabled: true, config: BotConfig { chain_trigger: Some(ChainTrigger { enabled: true, upstream_bot_id: "c1".into(), when: "on_success".into() }), ..BotConfig::default() }, spec: BotSpec::default() },
+                ExportedBot { id: "c1".into(), name: "C1".into(), description: "".into(), bot_type: "cli_task".into(), enabled: true, config: BotConfig { chain_trigger: Some(ChainTrigger { enabled: true, upstream_bot_id: "c2".into(), when: "on_success".into(), ..Default::default() }), ..BotConfig::default() }, spec: BotSpec::default() },
+                ExportedBot { id: "c2".into(), name: "C2".into(), description: "".into(), bot_type: "cli_task".into(), enabled: true, config: BotConfig { chain_trigger: Some(ChainTrigger { enabled: true, upstream_bot_id: "c1".into(), when: "on_success".into(), ..Default::default() }), ..BotConfig::default() }, spec: BotSpec::default() },
             ],
             schedules: vec![],
         };
@@ -443,14 +466,14 @@ mod tests {
         let bad_cron = BotExportBundle {
             schema: EXPORT_SCHEMA_V1.into(), exported_at: now.into(),
             bots: vec![ExportedBot { id: "cron_bot".into(), name: "Cron".into(), description: "".into(), bot_type: "cli_task".into(), enabled: true, config: BotConfig::default(), spec: BotSpec::default() }],
-            schedules: vec![ExportedSchedule { id: "s1".into(), name: "坏 Cron".into(), enabled: true, hour: 9, minute: 0, weekdays: vec![1], recurrence: "cron:99 * * * *".into(), bot_ids: vec!["cron_bot".into()] }],
+            schedules: vec![ExportedSchedule { id: "s1".into(), name: "坏 Cron".into(), enabled: true, hour: 9, minute: 0, weekdays: vec![1], recurrence: "cron:99 * * * *".into(), bot_ids: vec!["cron_bot".into()], ..Default::default() }],
         };
         assert!(preview_import_bots(&db, &bad_cron, &empty_set, &empty_set, &empty_map, &empty_map).is_err());
 
         let mut bundle = BotExportBundle {
             schema: EXPORT_SCHEMA_V1.into(), exported_at: now.into(),
             bots: vec![ExportedBot { id: "alpha".into(), name: "AI 新建 v1".into(), description: "".into(), bot_type: "cli_task".into(), enabled: true, config: BotConfig::default(), spec: BotSpec::default() }],
-            schedules: vec![ExportedSchedule { id: "sch_alpha".into(), name: "AI 计划 v1".into(), enabled: true, hour: 9, minute: 0, weekdays: vec![1, 2, 3, 4, 5, 6, 7], recurrence: "interval:15".into(), bot_ids: vec!["alpha".into()] }],
+            schedules: vec![ExportedSchedule { id: "sch_alpha".into(), name: "AI 计划 v1".into(), enabled: true, hour: 9, minute: 0, weekdays: vec![1, 2, 3, 4, 5, 6, 7], recurrence: "interval:15".into(), bot_ids: vec!["alpha".into()], ..Default::default() }],
         };
         let first = import_bots_scoped(&db, &bundle, false, &empty_set, &empty_set, &empty_map, &empty_map)?;
         assert_eq!(first.imported_bot_ids, vec!["alpha_imported"]);
@@ -522,6 +545,70 @@ mod tests {
         assert_eq!(saved.config.execution.env["REPLACE_ME"], "op://vault/new");
         assert!(!saved.config.execution.env.contains_key("DELETE_ME"));
         assert_eq!(saved.config.agent_runtime.as_ref().unwrap().env["ANTHROPIC_API_KEY"], "sk-ant-secret-999");
+        Ok(())
+    }
+
+    #[test]
+    fn schedule_policy_round_trips_and_imports_legacy_bundles() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db1 = Database::open(dir.path().join("s1.db"))?;
+        let now = format_local_sec(local_now());
+        let future = format_local_sec(local_now() + chrono::Duration::days(7));
+        let spec = BotSpec { sources: vec![SourceSpec { id: "s".into(), adapter: "test".into(), ..Default::default() }], ..Default::default() };
+        db1.upsert_bot_with_spec("b1", "Bot 1", "", "cli_task", true, &BotConfig::default(), Some(&spec), &now)?;
+        let policy = crate::models::SchedulePolicy {
+            active_start: Some("09:00".into()),
+            active_end: Some("18:00".into()),
+            missed_policy: "skip".into(),
+            ends_at: Some(future.clone()),
+        };
+        db1.upsert_recurring_schedule_with_policy("sch1", "Win", true, 9, 0, &[1, 2, 3, 4, 5], &["b1".into()], &now, "interval:30", &policy)?;
+
+        let exported = export_bots(&db1, &["b1".into()], false, true)?.bundle;
+        let db2 = Database::open(dir.path().join("s2.db"))?;
+        import_bots(&db2, &exported, false)?;
+        let imp = db2.get_schedule("sch1")?.unwrap();
+        assert_eq!(imp.active_start.as_deref(), Some("09:00"));
+        assert_eq!(imp.active_end.as_deref(), Some("18:00"));
+        assert_eq!(imp.missed_policy, "skip");
+        assert_eq!(imp.ends_at.as_deref(), Some(future.as_str()));
+
+        // Legacy JSON without policy fields still deserializes and imports cleanly.
+        let legacy_json = serde_json::json!({
+            "schema": EXPORT_SCHEMA_V1,
+            "exported_at": now,
+            "bots": [{ "id": "b_old", "name": "Old", "bot_type": "cli_task", "spec": { "sources": [{ "id": "s", "adapter": "test" }] } }],
+            "schedules": [{ "id": "sch_old", "name": "OldSch", "hour": 9, "minute": 0, "bot_ids": ["b_old"] }]
+        });
+        let legacy_bundle: BotExportBundle = serde_json::from_value(legacy_json)?;
+        import_bots(&db2, &legacy_bundle, false)?;
+        let old = db2.get_schedule("sch_old")?.unwrap();
+        assert_eq!(old.active_start, None);
+        assert_eq!(old.missed_policy, "");
+        assert_eq!(old.ends_at, None);
+        Ok(())
+    }
+
+    #[test]
+    fn fallback_runtimes_sanitize_secrets_and_round_trip() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db1 = Database::open(dir.path().join("f1.db"))?;
+        let now = format_local_sec(local_now());
+        let mut cfg = BotConfig::default();
+        cfg.agent_runtime = Some(crate::config::ResolvedAgentRuntime { cli_id: "claude".into(), command: "/usr/bin/claude".into(), model: "sonnet".into(), env: BTreeMap::new() });
+        cfg.fallback_runtimes.push(crate::config::ResolvedAgentRuntime {
+            cli_id: "codex".into(), command: "/usr/bin/codex".into(), model: "gpt-5".into(),
+            env: BTreeMap::from([("OPENAI_API_KEY".into(), "sk-secret-abc".into())]),
+        });
+        db1.upsert_bot_with_spec("b1", "Bot", "", "agent_task", true, &cfg, None, &now)?;
+        let out = export_bots(&db1, &["b1".into()], false, false)?;
+        let fb = &out.bundle.bots[0].config.fallback_runtimes[0];
+        assert!(fb.command.is_empty());
+        assert_eq!(fb.env["OPENAI_API_KEY"], "${OPENAI_API_KEY}");
+
+        let db2 = Database::open(dir.path().join("f2.db"))?;
+        import_bots(&db2, &out.bundle, false)?;
+        assert_eq!(db2.get_bot("b1")?.unwrap().config.fallback_runtimes[0].cli_id, "codex");
         Ok(())
     }
 }

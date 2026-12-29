@@ -38,6 +38,8 @@ CREATE TABLE IF NOT EXISTS bot_memory (bot_id TEXT PRIMARY KEY REFERENCES bots(i
 CREATE TABLE IF NOT EXISTS bot_run_daily_stats (bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE, day TEXT NOT NULL, ok_count INTEGER NOT NULL DEFAULT 0, partial_count INTEGER NOT NULL DEFAULT 0, failed_count INTEGER NOT NULL DEFAULT 0, other_count INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (bot_id, day));
 CREATE INDEX IF NOT EXISTS bot_run_daily_stats_day_idx ON bot_run_daily_stats(day);
 CREATE TABLE IF NOT EXISTS bot_runs_cjk_idx (token TEXT NOT NULL, run_id INTEGER NOT NULL REFERENCES bot_runs(id) ON DELETE CASCADE, PRIMARY KEY (token, run_id)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS pending_chain_approvals (id INTEGER PRIMARY KEY AUTOINCREMENT, root_run_id INTEGER NOT NULL, parent_run_id INTEGER NOT NULL, parent_bot_id TEXT NOT NULL, parent_bot_name TEXT NOT NULL, child_bot_id TEXT NOT NULL, child_bot_name TEXT NOT NULL, depth INTEGER NOT NULL DEFAULT 1, reason TEXT NOT NULL DEFAULT '', context_json TEXT NOT NULL DEFAULT '{}', status TEXT NOT NULL DEFAULT 'pending', created_at TEXT NOT NULL, decided_at TEXT);
+CREATE INDEX IF NOT EXISTS pending_chain_approvals_status_idx ON pending_chain_approvals(status, id DESC);
 "#;
 
 const COLUMN_MIGRATIONS: &[(&str, &str, &str)] = &[
@@ -53,6 +55,15 @@ const COLUMN_MIGRATIONS: &[(&str, &str, &str)] = &[
     ("bot_runs", "slim_json", "TEXT NOT NULL DEFAULT ''"),
     ("bot_runs", "digest_search", "TEXT NOT NULL DEFAULT ''"),
     ("bot_runs", "pi_session_path", "TEXT"),
+    ("schedules", "active_start", "TEXT"),
+    ("schedules", "active_end", "TEXT"),
+    ("schedules", "missed_policy", "TEXT NOT NULL DEFAULT ''"),
+    ("schedules", "ends_at", "TEXT"),
+    ("schedules", "consecutive_failures", "INTEGER NOT NULL DEFAULT 0"),
+    ("schedules", "failure_kind", "TEXT NOT NULL DEFAULT ''"),
+    ("schedules", "backoff_until", "TEXT"),
+    ("schedules", "auto_paused_reason", "TEXT"),
+    ("schedules", "failure_streak_since", "TEXT"),
 ];
 
 const POST_MIGRATION_INDEXES_SQL: &str = r#"
@@ -175,6 +186,36 @@ pub struct BotOverviewStats {
 pub struct OverviewStats {
     pub today: String, pub totals: StatusCounts, pub unread: usize,
     pub daily: Vec<(String, StatusCounts)>, pub by_bot: HashMap<String, BotOverviewStats>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BotUsageRow {
+    pub bot_id: String, pub bot_name: String, pub runtime_label: String,
+    pub run_count: usize, pub ok_count: usize, pub fail_count: usize,
+    pub total_duration_ms: u64, pub avg_duration_ms: u64, pub max_duration_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CliUsageRow {
+    pub runtime_label: String, pub bot_count: usize,
+    pub run_count: usize, pub ok_count: usize, pub fail_count: usize,
+    pub total_duration_ms: u64, pub avg_duration_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UsageStats {
+    pub window_days: usize, pub total_runs: usize, pub total_duration_ms: u64,
+    pub by_bot: Vec<BotUsageRow>, pub by_cli: Vec<CliUsageRow>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MetricSeriesSample { pub observed_at: String, pub value: f64 }
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MetricSeries {
+    pub bot_id: String, pub metric_key: String,
+    pub latest: Option<f64>, pub prev: Option<f64>, pub updated_at: Option<String>,
+    pub points: Vec<MetricSeriesSample>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -649,6 +690,115 @@ impl Database {
         Ok(OverviewStats { today: today_str, totals, unread, daily, by_bot })
     }
 
+    pub fn usage_stats(&self, today: chrono::NaiveDate, days: usize) -> Result<UsageStats> {
+        let days = days.max(1);
+        let start_day = (today - chrono::Duration::days((days - 1) as i64)).format("%Y-%m-%d").to_string();
+        let settings = self.get_settings().unwrap_or_default();
+        let conn = self.connect()?;
+        let bots = query_all(&conn, "SELECT * FROM bots", [], row_to_bot_record)?;
+        let fmt_rt = |cli_id: &str, model: &str| {
+            let (c, m) = (cli_id.trim(), model.trim());
+            if c.is_empty() { return "agent".to_string(); }
+            if m.is_empty() || m == "default" { c.to_string() } else { format!("{c} / {m}") }
+        };
+        let mut bot_meta: HashMap<String, (String, String)> = HashMap::with_capacity(bots.len());
+        for b in bots {
+            let has_agent = b.bot_type == "agent_task"
+                || b.config.agent_runtime.is_some()
+                || b.spec.as_ref().is_some_and(|s| s.sources.iter().any(|src| src.adapter == "agent"));
+            let rt_label = if has_agent {
+                if let Some(rt) = b.config.agent_runtime.as_ref().filter(|r| !r.cli_id.trim().is_empty()) {
+                    fmt_rt(&rt.cli_id, &rt.model)
+                } else if b.config.inherit_agent_runtime {
+                    let target_id = if !b.config.agent_runtime_id.trim().is_empty() {
+                        b.config.agent_runtime_id.as_str()
+                    } else {
+                        settings.default_agent_runtime_id.as_str()
+                    };
+                    settings.agent_runtimes.iter().find(|r| r.id == target_id)
+                        .or_else(|| settings.agent_runtimes.first())
+                        .map(|r| fmt_rt(&r.cli_id, &r.model))
+                        .unwrap_or_else(|| "agent".to_string())
+                } else {
+                    "agent".to_string()
+                }
+            } else {
+                b.spec.as_ref()
+                    .and_then(|s| s.sources.first().map(|src| src.adapter.trim().to_string()))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| if b.bot_type.trim().is_empty() { "cli_task".into() } else { b.bot_type.clone() })
+            };
+            bot_meta.insert(b.id, (b.name, rt_label));
+        }
+
+        let runs: Vec<(String, String, String, String)> = query_all(
+            &conn,
+            "SELECT bot_id, started_at, finished_at, status FROM bot_runs WHERE substr(finished_at, 1, 10) >= ?1",
+            params![start_day],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+
+        #[derive(Default)]
+        struct BotAcc { runs: usize, ok: usize, fail: usize, total_ms: u64, max_ms: u64 }
+        #[derive(Default)]
+        struct CliAcc { bots: HashSet<String>, runs: usize, ok: usize, fail: usize, total_ms: u64 }
+        let mut by_bot_acc: HashMap<String, BotAcc> = HashMap::new();
+        let mut by_cli_acc: HashMap<String, CliAcc> = HashMap::new();
+        let (mut total_runs, mut total_duration_ms) = (0usize, 0u64);
+
+        for (bot_id, started_at, finished_at, status) in runs {
+            let Some((_, rt_label)) = bot_meta.get(&bot_id) else { continue };
+            let dur_ms = match (
+                chrono::DateTime::parse_from_rfc3339(&started_at),
+                chrono::DateTime::parse_from_rfc3339(&finished_at),
+            ) {
+                (Ok(s), Ok(f)) => {
+                    let ms = (f - s).num_milliseconds();
+                    if (0..=86_400_000).contains(&ms) { ms as u64 } else { 0 }
+                }
+                _ => 0,
+            };
+            let is_ok = status == "ok";
+            let is_fail = matches!(status.as_str(), "failed" | "partial");
+            total_runs += 1;
+            total_duration_ms = total_duration_ms.saturating_add(dur_ms);
+
+            let ba = by_bot_acc.entry(bot_id.clone()).or_default();
+            ba.runs += 1;
+            if is_ok { ba.ok += 1; } else if is_fail { ba.fail += 1; }
+            ba.total_ms = ba.total_ms.saturating_add(dur_ms);
+            ba.max_ms = ba.max_ms.max(dur_ms);
+
+            let ca = by_cli_acc.entry(rt_label.clone()).or_default();
+            ca.bots.insert(bot_id);
+            ca.runs += 1;
+            if is_ok { ca.ok += 1; } else if is_fail { ca.fail += 1; }
+            ca.total_ms = ca.total_ms.saturating_add(dur_ms);
+        }
+
+        let mut by_bot: Vec<BotUsageRow> = by_bot_acc.into_iter().map(|(bot_id, a)| {
+            let (bot_name, runtime_label) = bot_meta.get(&bot_id).cloned().unwrap_or_else(|| (bot_id.clone(), "unknown".into()));
+            BotUsageRow {
+                bot_id, bot_name, runtime_label,
+                run_count: a.runs, ok_count: a.ok, fail_count: a.fail,
+                total_duration_ms: a.total_ms,
+                avg_duration_ms: if a.runs > 0 { a.total_ms / a.runs as u64 } else { 0 },
+                max_duration_ms: a.max_ms,
+            }
+        }).collect();
+        by_bot.sort_by(|a, b| b.total_duration_ms.cmp(&a.total_duration_ms).then_with(|| b.run_count.cmp(&a.run_count)).then_with(|| a.bot_name.cmp(&b.bot_name)));
+
+        let mut by_cli: Vec<CliUsageRow> = by_cli_acc.into_iter().map(|(runtime_label, a)| CliUsageRow {
+            runtime_label, bot_count: a.bots.len(),
+            run_count: a.runs, ok_count: a.ok, fail_count: a.fail,
+            total_duration_ms: a.total_ms,
+            avg_duration_ms: if a.runs > 0 { a.total_ms / a.runs as u64 } else { 0 },
+        }).collect();
+        by_cli.sort_by(|a, b| b.run_count.cmp(&a.run_count).then_with(|| b.total_duration_ms.cmp(&a.total_duration_ms)).then_with(|| a.runtime_label.cmp(&b.runtime_label)));
+
+        Ok(UsageStats { window_days: days, total_runs, total_duration_ms, by_bot, by_cli })
+    }
+
     pub fn mark_run(&self, bot_id: &str, id: i64, read: Option<bool>, starred: Option<bool>) -> Result<()> {
         let count = self.connect()?.execute("UPDATE bot_runs SET is_read=coalesce(?1,is_read),starred=coalesce(?2,starred) WHERE bot_id=?3 AND id=?4", params![read, starred, bot_id, id])?;
         anyhow::ensure!(count == 1, "该记录已被删除或清理");
@@ -774,15 +924,40 @@ impl Database {
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn upsert_recurring_schedule_on(conn: &Connection, id: &str, name: &str, enabled: bool, hour: u32, minute: u32, weekdays: &[u8], bot_ids: &[String], now_iso: &str, recurrence: &str) -> Result<()> {
-        crate::recurrence::validate(recurrence, hour, minute, now_iso)?;
+        Self::upsert_recurring_schedule_with_policy_on(conn, id, name, enabled, hour, minute, weekdays, bot_ids, now_iso, recurrence, &crate::models::SchedulePolicy::default())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn upsert_recurring_schedule_with_policy_on(
+        conn: &Connection, id: &str, name: &str, enabled: bool, hour: u32, minute: u32,
+        weekdays: &[u8], bot_ids: &[String], now_iso: &str, recurrence: &str, policy: &crate::models::SchedulePolicy,
+    ) -> Result<()> {
+        let mut eff_policy = policy.clone();
+        if recurrence.starts_with("once:") { eff_policy.ends_at = None; }
+        eff_policy.active_start = eff_policy.active_start.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        eff_policy.active_end = eff_policy.active_end.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        eff_policy.ends_at = eff_policy.ends_at.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        eff_policy.missed_policy = eff_policy.missed_policy.trim().to_string();
+        crate::recurrence::validate_policy(recurrence, hour, minute, now_iso, &eff_policy)?;
+
         let (h, m, w_json, b_json) = (hour.min(23) as i64, minute.min(59) as i64, serde_json::to_string(weekdays)?, serde_json::to_string(bot_ids)?);
-        let prev = query_opt(conn, "SELECT hour, minute, weekdays_json, recurrence FROM schedules WHERE id = ?1", params![id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)))?;
+        let prev = query_opt(
+            conn,
+            "SELECT hour, minute, weekdays_json, recurrence, active_start, active_end, missed_policy, ends_at FROM schedules WHERE id = ?1",
+            params![id],
+            |r| Ok((
+                r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?,
+                r.get::<_, Option<String>>(4)?, r.get::<_, Option<String>>(5)?, r.get::<_, String>(6)?, r.get::<_, Option<String>>(7)?,
+            )),
+        )?;
         let norm = |v: &mut Vec<u8>| { v.sort_unstable(); v.dedup(); };
         let mut new_w = weekdays.to_vec(); norm(&mut new_w);
         // INV-DB-08: compare normalized sorted/deduped weekdays.
-        let timing_changed = prev.as_ref().is_some_and(|(ph, pm, pw, pr)| {
+        let timing_changed = prev.as_ref().is_some_and(|(ph, pm, pw, pr, pas, pae, pmp, pea)| {
             let mut old_w: Vec<u8> = serde_json::from_str(pw).unwrap_or_default(); norm(&mut old_w);
             pr != recurrence || *ph != h || *pm != m || old_w != new_w
+                || *pas != eff_policy.active_start || *pae != eff_policy.active_end
+                || *pmp != eff_policy.missed_policy || *pea != eff_policy.ends_at
         });
         if timing_changed {
             conn.execute("DELETE FROM scheduled_bot_attempts WHERE schedule_id = ?1", [id])?;
@@ -790,7 +965,10 @@ impl Database {
         } else {
             conn.execute("INSERT INTO schedules (id, name, enabled, hour, minute, weekdays_json, bot_ids_json, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?8) ON CONFLICT(id) DO UPDATE SET name=excluded.name, enabled=excluded.enabled, hour=excluded.hour, minute=excluded.minute, weekdays_json=excluded.weekdays_json, bot_ids_json=excluded.bot_ids_json, updated_at=excluded.updated_at", params![id, name, i32::from(enabled), h, m, w_json, b_json, now_iso])?;
         }
-        conn.execute("UPDATE schedules SET recurrence=?1 WHERE id=?2", params![recurrence, id])?;
+        conn.execute(
+            "UPDATE schedules SET recurrence=?1, active_start=?2, active_end=?3, missed_policy=?4, ends_at=?5, consecutive_failures=0, failure_kind='', backoff_until=NULL, auto_paused_reason=NULL, failure_streak_since=NULL WHERE id=?6",
+            params![recurrence, eff_policy.active_start, eff_policy.active_end, eff_policy.missed_policy, eff_policy.ends_at, id],
+        )?;
         Ok(())
     }
 
@@ -800,8 +978,252 @@ impl Database {
         self.get_schedule(id)?.ok_or_else(|| anyhow::anyhow!("schedule '{id}' not found after upsert"))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_recurring_schedule_with_policy(
+        &self, id: &str, name: &str, enabled: bool, hour: u32, minute: u32,
+        weekdays: &[u8], bot_ids: &[String], now_iso: &str, recurrence: &str, policy: &crate::models::SchedulePolicy,
+    ) -> Result<ScheduleRecord> {
+        self.with_transaction(|tx| Self::upsert_recurring_schedule_with_policy_on(tx, id, name, enabled, hour, minute, weekdays, bot_ids, now_iso, recurrence, policy))?;
+        self.get_schedule(id)?.ok_or_else(|| anyhow::anyhow!("schedule '{id}' not found after upsert"))
+    }
+
     pub fn set_schedule_enabled(&self, schedule_id: &str, enabled: bool, now_iso: &str) -> Result<bool> {
-        Ok(self.connect()?.execute("UPDATE schedules SET enabled=?1, updated_at=?2 WHERE id=?3", params![i32::from(enabled), now_iso, schedule_id])? > 0)
+        if enabled {
+            let clear_past_end = self.get_schedule(schedule_id)?
+                .and_then(|s| s.ends_at)
+                .is_some_and(|ea| {
+                    chrono::DateTime::parse_from_rfc3339(now_iso).ok().is_some_and(|now| {
+                        crate::recurrence::parse_ends_at(&ea, *now.offset()).is_some_and(|end| end <= now)
+                    })
+                });
+            let changed = if clear_past_end {
+                self.connect()?.execute(
+                    "UPDATE schedules SET enabled=1, ends_at=NULL, consecutive_failures=0, failure_kind='', backoff_until=NULL, auto_paused_reason=NULL, failure_streak_since=NULL, updated_at=?1 WHERE id=?2",
+                    params![now_iso, schedule_id],
+                )?
+            } else {
+                self.connect()?.execute(
+                    "UPDATE schedules SET enabled=1, consecutive_failures=0, failure_kind='', backoff_until=NULL, auto_paused_reason=NULL, failure_streak_since=NULL, updated_at=?1 WHERE id=?2",
+                    params![now_iso, schedule_id],
+                )?
+            };
+            Ok(changed > 0)
+        } else {
+            Ok(self.connect()?.execute("UPDATE schedules SET enabled=0, updated_at=?1 WHERE id=?2", params![now_iso, schedule_id])? > 0)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_schedule_failure(
+        &self, schedule_id: &str, failure_kind: &str, now_iso: &str,
+        streak_since: &str, consecutive_failures: u32,
+        backoff_until: Option<&str>, auto_paused_reason: Option<&str>,
+    ) -> Result<()> {
+        if let Some(reason) = auto_paused_reason {
+            self.connect()?.execute(
+                "UPDATE schedules SET enabled=0, failure_kind=?1, consecutive_failures=?2, failure_streak_since=?3, backoff_until=NULL, auto_paused_reason=?4, updated_at=?5 WHERE id=?6",
+                params![failure_kind, consecutive_failures as i64, streak_since, reason, now_iso, schedule_id],
+            )?;
+        } else {
+            self.connect()?.execute(
+                "UPDATE schedules SET failure_kind=?1, consecutive_failures=?2, failure_streak_since=?3, backoff_until=?4, auto_paused_reason=NULL WHERE id=?5",
+                params![failure_kind, consecutive_failures as i64, streak_since, backoff_until, schedule_id],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn clear_schedule_failure_streak(&self, schedule_id: &str) -> Result<()> {
+        self.connect()?.execute(
+            "UPDATE schedules SET consecutive_failures=0, failure_kind='', backoff_until=NULL, failure_streak_since=NULL WHERE id=?1 AND (consecutive_failures!=0 OR failure_kind!='' OR backoff_until IS NOT NULL OR failure_streak_since IS NOT NULL)",
+            params![schedule_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn auto_pause_schedule(&self, schedule_id: &str, failure_kind: &str, reason: &str, now_iso: &str) -> Result<bool> {
+        Ok(self.connect()?.execute(
+            "UPDATE schedules SET enabled=0, failure_kind=?1, auto_paused_reason=?2, backoff_until=NULL, updated_at=?3 WHERE id=?4 AND enabled=1",
+            params![failure_kind, reason, now_iso, schedule_id],
+        )? > 0)
+    }
+
+    pub fn auto_resume_auth_paused_schedules_for_bot(&self, bot_id: &str, now_iso: &str) -> Result<Vec<String>> {
+        let candidates: Vec<ScheduleRecord> = query_all(
+            &*self.connect()?,
+            "SELECT * FROM schedules WHERE enabled=0 AND failure_kind='auth_quota' AND auto_paused_reason IS NOT NULL",
+            [],
+            row_to_schedule_record,
+        )?;
+        let mut resumed = Vec::new();
+        for s in candidates {
+            if s.bot_ids.iter().any(|id| id == bot_id) && self.set_schedule_enabled(&s.id, true, now_iso)? {
+                resumed.push(s.id);
+            }
+        }
+        Ok(resumed)
+    }
+
+    pub fn clear_schedule_failure_streaks_for_bot(&self, bot_id: &str) -> Result<()> {
+        let schedules = self.list_schedules()?;
+        for s in schedules {
+            if s.enabled && s.consecutive_failures > 0 && s.bot_ids.iter().any(|id| id == bot_id) {
+                self.clear_schedule_failure_streak(&s.id)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn list_bot_metric_keys(&self, bot_id: &str) -> Result<Vec<String>> {
+        let rows: Vec<(String, String)> = query_all(
+            &*self.connect()?,
+            "SELECT subject, payload_json FROM observations WHERE bot_id=?1 ORDER BY id DESC LIMIT 30",
+            params![bot_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let mut keys = std::collections::BTreeSet::new();
+        for (subject, raw) in rows {
+            let Ok(v) = serde_json::from_str::<Value>(&raw) else { continue };
+            let Some(obj) = v.as_object() else { continue };
+            let subj = subject.trim();
+            if let Some(custom) = obj.get("custom_metrics").and_then(Value::as_array) {
+                for k in custom.iter().filter_map(Value::as_str) {
+                    if obj.get(k).and_then(Value::as_f64).is_some_and(f64::is_finite) {
+                        keys.insert(k.to_string());
+                    }
+                }
+            }
+            for (k, val) in obj {
+                if matches!(k.as_str(), "tools_available" | "attempts") { continue; }
+                if val.as_f64().is_some_and(f64::is_finite) {
+                    keys.insert(k.clone());
+                    if !subj.is_empty() && subj != "cli" && subj != "agent_report" {
+                        keys.insert(format!("{subj} · {k}"));
+                    }
+                }
+            }
+        }
+        Ok(keys.into_iter().collect())
+    }
+
+    pub fn read_metric_series(&self, requests: &[(String, String)], limit_per_key: usize) -> Result<Vec<MetricSeries>> {
+        let lim = limit_per_key.max(2);
+        let scan = (lim * 4).max(30) as i64;
+        let conn = self.connect()?;
+        let mut out = Vec::with_capacity(requests.len());
+        for (bot_id, metric_key) in requests {
+            let rows: Vec<(String, String, String)> = query_all(
+                &*conn,
+                "SELECT subject, observed_at, payload_json FROM observations WHERE bot_id=?1 ORDER BY id DESC LIMIT ?2",
+                params![bot_id, scan],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            let sep = " · ";
+            let (want_subj, field_key) = metric_key.rfind(sep).map_or((None, metric_key.as_str()), |i| (Some(&metric_key[..i]), &metric_key[i + sep.len()..]));
+            let mut pts = Vec::new();
+            for (subj, ts, raw) in rows {
+                if let Some(ws) = want_subj { if subj.trim() != ws.trim() { continue; } }
+                let Ok(v) = serde_json::from_str::<Value>(&raw) else { continue };
+                if let Some(num) = v.get(field_key).and_then(Value::as_f64).filter(|n| n.is_finite()) {
+                    pts.push(MetricSeriesSample { observed_at: ts, value: num });
+                    if pts.len() >= lim { break; }
+                }
+            }
+            pts.reverse();
+            let latest = pts.last().map(|s| s.value);
+            let prev = if pts.len() >= 2 { Some(pts[pts.len() - 2].value) } else { None };
+            let updated_at = pts.last().map(|s| s.observed_at.clone());
+            out.push(MetricSeries { bot_id: bot_id.clone(), metric_key: metric_key.clone(), latest, prev, updated_at, points: pts });
+        }
+        Ok(out)
+    }
+
+    pub fn bulk_apply_fallback_runtimes(
+        &self, source_bot_id: &str, primary_cli: &str, primary_model: &str,
+        fallbacks: &[crate::config::ResolvedAgentRuntime], now_iso: &str,
+    ) -> Result<usize> {
+        fn norm_m(m: &str) -> &str { let t = m.trim(); if t == "default" { "" } else { t } }
+        let (p_cli, p_mod) = (primary_cli.trim(), norm_m(primary_model));
+        if p_cli.is_empty() { return Ok(0); }
+        let mut updated = 0usize;
+        self.with_transaction(|tx| {
+            let bots = query_all(tx, "SELECT * FROM bots ORDER BY created_at ASC, id ASC", [], row_to_bot_record)?;
+            for b in bots {
+                if b.id == source_bot_id { continue; }
+                let Some(rt) = b.config.agent_runtime.as_ref() else { continue };
+                if rt.cli_id.trim() != p_cli || norm_m(&rt.model) != p_mod { continue; }
+                let mut cfg = b.config.clone();
+                cfg.fallback_runtimes = fallbacks.iter()
+                    .filter(|fb| !(fb.cli_id.trim() == p_cli && norm_m(&fb.model) == p_mod))
+                    .cloned().collect();
+                let cfg_json = encode(tx, &format!("bots.config_json:{}", b.id), serde_json::to_string(&cfg)?)?;
+                tx.execute("UPDATE bots SET config_json=?1, updated_at=?2 WHERE id=?3", params![cfg_json, now_iso, b.id])?;
+                updated += 1;
+            }
+            Ok(())
+        })?;
+        Ok(updated)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_chain_approval(
+        &self, root_run_id: i64, parent_run_id: i64,
+        parent_bot_id: &str, parent_bot_name: &str,
+        child_bot_id: &str, child_bot_name: &str,
+        depth: u8, reason: &str, context_json: &str, now_iso: &str,
+    ) -> Result<crate::models::PendingChainApproval> {
+        let conn = self.connect()?;
+        conn.execute(
+            "INSERT INTO pending_chain_approvals (root_run_id, parent_run_id, parent_bot_id, parent_bot_name, child_bot_id, child_bot_name, depth, reason, context_json, status, created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,'pending',?10)",
+            params![root_run_id, parent_run_id, parent_bot_id, parent_bot_name, child_bot_id, child_bot_name, i64::from(depth), reason, context_json, now_iso],
+        )?;
+        let id = conn.last_insert_rowid();
+        Ok(crate::models::PendingChainApproval {
+            id, root_run_id, parent_run_id,
+            parent_bot_id: parent_bot_id.into(), parent_bot_name: parent_bot_name.into(),
+            child_bot_id: child_bot_id.into(), child_bot_name: child_bot_name.into(),
+            depth, reason: reason.into(), context_json: context_json.into(),
+            status: "pending".into(), created_at: now_iso.into(), decided_at: None,
+        })
+    }
+
+    pub fn list_pending_chain_approvals(&self) -> Result<Vec<crate::models::PendingChainApproval>> {
+        query_all(
+            &*self.connect()?,
+            "SELECT id, root_run_id, parent_run_id, parent_bot_id, parent_bot_name, child_bot_id, child_bot_name, depth, reason, context_json, status, created_at, decided_at FROM pending_chain_approvals WHERE status='pending' ORDER BY id DESC LIMIT 50",
+            [],
+            |r| Ok(crate::models::PendingChainApproval {
+                id: r.get(0)?, root_run_id: r.get(1)?, parent_run_id: r.get(2)?,
+                parent_bot_id: r.get(3)?, parent_bot_name: r.get(4)?,
+                child_bot_id: r.get(5)?, child_bot_name: r.get(6)?,
+                depth: r.get::<_, i64>(7)?.clamp(0, 255) as u8,
+                reason: r.get(8)?, context_json: r.get(9)?,
+                status: r.get(10)?, created_at: r.get(11)?, decided_at: r.get(12)?,
+            }),
+        )
+    }
+
+    pub fn get_chain_approval(&self, id: i64) -> Result<Option<crate::models::PendingChainApproval>> {
+        query_opt(
+            &*self.connect()?,
+            "SELECT id, root_run_id, parent_run_id, parent_bot_id, parent_bot_name, child_bot_id, child_bot_name, depth, reason, context_json, status, created_at, decided_at FROM pending_chain_approvals WHERE id=?1",
+            params![id],
+            |r| Ok(crate::models::PendingChainApproval {
+                id: r.get(0)?, root_run_id: r.get(1)?, parent_run_id: r.get(2)?,
+                parent_bot_id: r.get(3)?, parent_bot_name: r.get(4)?,
+                child_bot_id: r.get(5)?, child_bot_name: r.get(6)?,
+                depth: r.get::<_, i64>(7)?.clamp(0, 255) as u8,
+                reason: r.get(8)?, context_json: r.get(9)?,
+                status: r.get(10)?, created_at: r.get(11)?, decided_at: r.get(12)?,
+            }),
+        )
+    }
+
+    pub fn decide_chain_approval(&self, id: i64, status: &str, decided_at: &str) -> Result<bool> {
+        Ok(self.connect()?.execute(
+            "UPDATE pending_chain_approvals SET status=?1, decided_at=?2 WHERE id=?3 AND status='pending'",
+            params![status, decided_at, id],
+        )? > 0)
     }
     pub fn delete_schedule(&self, schedule_id: &str) -> Result<bool> { Ok(self.connect()?.execute("DELETE FROM schedules WHERE id=?1", params![schedule_id])? > 0) }
     pub(crate) fn schedule_attempt_status(&self, schedule_id: &str, date: &str, bot_id: &str) -> Result<Option<String>> {
@@ -1047,6 +1469,14 @@ fn row_to_schedule_record(r: &Row<'_>) -> rusqlite::Result<ScheduleRecord> {
         bot_ids: serde_json::from_str(&r.get::<_, String>("bot_ids_json")?).unwrap_or_default(),
         last_run_date: r.get("last_run_date")?, last_run_at: r.get("last_run_at")?, last_status: r.get("last_status")?,
         next_run_at: String::new(), created_at: r.get("created_at")?, updated_at: r.get("updated_at")?,
+        active_start: r.get("active_start")?, active_end: r.get("active_end")?,
+        missed_policy: r.get::<_, String>("missed_policy")?,
+        ends_at: r.get("ends_at")?,
+        consecutive_failures: r.get::<_, i64>("consecutive_failures")?.max(0) as u32,
+        failure_kind: r.get::<_, String>("failure_kind")?,
+        backoff_until: r.get("backoff_until")?,
+        auto_paused_reason: r.get("auto_paused_reason")?,
+        failure_streak_since: r.get("failure_streak_since")?,
     })
 }
 
@@ -1961,6 +2391,78 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn metric_series_bulk_fallback_and_chain_approvals_round_trip() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = Database::open(dir.path().join("p1.db"))?;
+        let now = "2026-12-01T10:00:00+08:00";
+
+        let mk_cfg = |cli: &str, model: &str| {
+            let mut c = BotConfig::default();
+            c.agent_runtime = Some(crate::config::ResolvedAgentRuntime { cli_id: cli.into(), command: String::new(), model: model.into(), env: Default::default() });
+            c
+        };
+        db.upsert_bot_with_spec("b1", "B1", "", "agent_task", true, &mk_cfg("claude", "sonnet"), None, now)?;
+        db.upsert_bot_with_spec("b2", "B2", "", "agent_task", true, &mk_cfg("claude", "sonnet"), None, now)?;
+        db.upsert_bot_with_spec("b3", "B3", "", "agent_task", true, &mk_cfg("codex", "gpt-5"), None, now)?;
+
+        // Metric keys & series
+        db.save_observations("b1", "probe", "http-probe", &[RawObservation::new("api", "http_probe", serde_json::json!({ "latency_ms": 120.0, "status_code": 200 }))], "2026-12-01T09:00:00+08:00")?;
+        db.save_observations("b1", "probe", "http-probe", &[RawObservation::new("api", "http_probe", serde_json::json!({ "latency_ms": 180.0, "status_code": 200 }))], "2026-12-01T10:00:00+08:00")?;
+        let keys = db.list_bot_metric_keys("b1")?;
+        assert!(keys.contains(&"latency_ms".to_string()));
+        assert!(keys.contains(&"api · latency_ms".to_string()));
+        let series = db.read_metric_series(&[("b1".into(), "api · latency_ms".into()), ("b1".into(), "missing_key".into())], 10)?;
+        assert_eq!(series[0].latest, Some(180.0));
+        assert_eq!(series[0].prev, Some(120.0));
+        assert_eq!(series[0].points.len(), 2);
+        assert_eq!(series[1].latest, None);
+
+        // Bulk apply fallbacks only to matching primary (skipping self & different primary)
+        let fbs = vec![crate::config::ResolvedAgentRuntime { cli_id: "gemini".into(), command: String::new(), model: "pro".into(), env: Default::default() }];
+        let count = db.bulk_apply_fallback_runtimes("b1", "claude", "sonnet", &fbs, now)?;
+        assert_eq!(count, 1);
+        assert_eq!(db.get_bot("b2")?.unwrap().config.fallback_runtimes[0].cli_id, "gemini");
+        assert!(db.get_bot("b3")?.unwrap().config.fallback_runtimes.is_empty());
+
+        // Chain approval atomic single-win
+        let app = db.create_chain_approval(1, 1, "b1", "B1", "b2", "B2", 1, "disk > 85", "{}", now)?;
+        assert_eq!(db.list_pending_chain_approvals()?.len(), 1);
+        assert!(db.decide_chain_approval(app.id, "approved", now)?);
+        assert!(!db.decide_chain_approval(app.id, "rejected", now)?);
+        assert!(db.list_pending_chain_approvals()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn usage_stats_aggregates_per_bot_and_cli_durations() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = Database::open(dir.path().join("usage.db"))?;
+        let now = "2026-12-16T12:00:00+08:00";
+        let mut c1 = BotConfig::default();
+        c1.agent_runtime = Some(crate::config::ResolvedAgentRuntime { cli_id: "claude".into(), command: String::new(), model: "sonnet".into(), env: Default::default() });
+        db.upsert_bot_with_spec("b1", "Alpha", "", "agent_task", true, &c1, None, now)?;
+        let c2 = BotConfig::default();
+        let s2 = BotSpec { sources: vec![crate::models::SourceSpec { id: "s".into(), adapter: "http-probe".into(), ..Default::default() }], ..Default::default() };
+        db.upsert_bot_with_spec("b2", "Beta", "", "custom", true, &c2, Some(&s2), now)?;
+        let out = BotRunOutput { kind: "agent".into(), title: "t".into(), summary: "s".into(), item_count: 0, markdown: "m".into(), payload: serde_json::json!({}) };
+        // b1: 2s ok + 6s failed (avg 4s, max 6s)
+        db.save_bot_run("b1", None, "manual", "2026-12-16T10:00:00+08:00", "2026-12-16T10:00:02+08:00", "ok", "2026-12-16", "2026-12-16T10:00:00+08:00", "2026-12-16T10:00:02+08:00", 0, 0, false, &out, &[], None)?;
+        db.save_bot_run("b1", None, "manual", "2026-12-16T11:00:00+08:00", "2026-12-16T11:00:06+08:00", "failed", "2026-12-16", "2026-12-16T11:00:00+08:00", "2026-12-16T11:00:06+08:00", 0, 0, false, &out, &[], None)?;
+        // b2: 1s ok + 1 out-of-window run
+        db.save_bot_run("b2", None, "manual", "2026-12-15T10:00:00+08:00", "2026-12-15T10:00:01+08:00", "ok", "2026-12-15", "2026-12-15T10:00:00+08:00", "2026-12-15T10:00:01+08:00", 0, 0, false, &out, &[], None)?;
+        db.save_bot_run("b2", None, "manual", "2026-10-01T10:00:00+08:00", "2026-10-01T10:00:10+08:00", "ok", "2026-10-01", "2026-10-01T10:00:00+08:00", "2026-10-01T10:00:10+08:00", 0, 0, false, &out, &[], None)?;
+
+        let stats = db.usage_stats(chrono::NaiveDate::from_ymd_opt(2026, 12, 16).unwrap(), 30)?;
+        assert_eq!(stats.total_runs, 3);
+        assert_eq!(stats.total_duration_ms, 9_000);
+        assert_eq!(stats.by_bot[0].bot_id, "b1");
+        assert_eq!((stats.by_bot[0].run_count, stats.by_bot[0].ok_count, stats.by_bot[0].fail_count, stats.by_bot[0].avg_duration_ms, stats.by_bot[0].max_duration_ms), (2, 1, 1, 4_000, 6_000));
+        assert_eq!(stats.by_cli[0].runtime_label, "claude / sonnet");
+        assert_eq!(stats.by_cli[1].runtime_label, "http-probe");
         Ok(())
     }
 }

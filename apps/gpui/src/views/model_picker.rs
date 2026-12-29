@@ -94,6 +94,7 @@ impl AppState {
                     .or_else(|| self.bots.iter().find(|b| &b.id == bot_id).and_then(|b| b.config.agent_runtime.clone()));
                 (rt.as_ref().map(|r| r.cli_id.clone()), rt.as_ref().map(|r| r.model.clone()).unwrap_or_default(), String::new())
             }
+            ModelPickerTarget::BotFallbackAdd { .. } => (None, String::new(), String::new()),
             ModelPickerTarget::CreateAgent => {
                 let rt = self.create_draft.as_ref().and_then(|d| d.runtime.clone());
                 (rt.as_ref().map(|r| r.cli_id.clone()), rt.as_ref().map(|r| r.model.clone()).unwrap_or_default(), String::new())
@@ -152,6 +153,21 @@ impl AppState {
                 if let Some(d) = self.edit_draft.as_mut().filter(|d| d.bot_id == bot_id) {
                     let c = d.config.get_or_insert_with(|| self.bots.iter().find(|b| b.id == bot_id).map(|b| b.config.clone()).unwrap_or_default());
                     c.agent_runtime = Some(local.to_resolved()); c.inherit_agent_runtime = false; c.agent_runtime_id.clear();
+                }
+                self.remember_model(&local);
+            }
+            ModelPickerTarget::BotFallbackAdd { bot_id } => {
+                fn norm_m(m: &str) -> &str { let t = m.trim(); if t == "default" { "" } else { t } }
+                if let Some(d) = self.edit_draft.as_mut().filter(|d| d.bot_id == bot_id) {
+                    let c = d.config.get_or_insert_with(|| self.bots.iter().find(|b| b.id == bot_id).map(|b| b.config.clone()).unwrap_or_default());
+                    let cand = local.to_resolved();
+                    let is_primary = c.agent_runtime.as_ref().is_some_and(|p| p.cli_id == cand.cli_id && norm_m(&p.model) == norm_m(&cand.model));
+                    let is_dup = c.fallback_runtimes.iter().any(|f| f.cli_id == cand.cli_id && norm_m(&f.model) == norm_m(&cand.model));
+                    if !is_primary && !is_dup && c.fallback_runtimes.len() < 3 {
+                        c.fallback_runtimes.push(cand);
+                    } else if is_primary || is_dup {
+                        self.toast(t_en(self.language, "该模型已在主模型或备用列表中", "That model is already configured"));
+                    }
                 }
                 self.remember_model(&local);
             }
@@ -215,6 +231,7 @@ impl AppState {
         if picker.level == 1 {
             let title = match &picker.target {
                 ModelPickerTarget::FollowUp { submit_question: Some(_), .. } => t_en(lang, "选择模型并发送", "Select a model and send"),
+                ModelPickerTarget::BotFallbackAdd { .. } => t_en(lang, "添加备用容灾模型", "Add backup model"),
                 ModelPickerTarget::BotBuilder => t_en(lang, "选择 Agent", "Select Agent"),
                 _ => t_en(lang, "选择模型", "Select a model"),
             };

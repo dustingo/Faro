@@ -25,6 +25,25 @@ async fn wait_cancel(cancel: Option<&crate::scheduler::CancelToken>) {
     match cancel { Some(c) => c.cancelled().await, None => pending::<()>().await }
 }
 
+pub fn should_failover_error(error_text: &str) -> bool {
+    let s = error_text.to_lowercase();
+    [
+        "401", "403", "429", "502", "503", "529",
+        "not logged in", "unauthorized", "login required", "set an auth method",
+        "no credits", "insufficient_quota", "insufficient credit",
+        "rate limit", "overloaded",
+        "model not found", "model_not_found", "unknown model", "model is not supported",
+        "找不到 cli", "找不到本机 cli",
+        "timed out", "timeout", "connection refused", "connection reset", "限流", "超时",
+    ].iter().any(|p| s.contains(p))
+}
+
+fn runtime_display_label(rt: &crate::config::ResolvedAgentRuntime) -> String {
+    let m = rt.model.trim();
+    if m.is_empty() || m == "default" { format!("{} / default", rt.cli_id.trim()) }
+    else { format!("{} / {m}", rt.cli_id.trim()) }
+}
+
 pub struct AgentAdapter;
 
 impl Adapter for AgentAdapter {
@@ -41,8 +60,8 @@ impl Adapter for AgentAdapter {
             let runtime = ctx.settings.agent_runtime.clone();
             let paths = runtime_paths(ctx);
             let system_prompt = crate::config::load_agent_system_prompt(paths.prompts_dir.as_deref());
-            let (memory_enabled, alert_enabled) = ctx.db.get_bot(ctx.bot_id).ok().flatten()
-                .map(|b| (b.config.memory_enabled, b.config.alert_enabled)).unwrap_or((true, false));
+            let (memory_enabled, alert_enabled, fallback_runtimes) = ctx.db.get_bot(ctx.bot_id).ok().flatten()
+                .map(|b| (b.config.memory_enabled, b.config.alert_enabled, b.config.fallback_runtimes)).unwrap_or((true, false, Vec::new()));
             let timeout = agent_timeout(ap.timeout_seconds, ctx.execution.no_timeout);
 
             if ap.bridge_script.trim().is_empty() {
@@ -52,36 +71,71 @@ impl Adapter for AgentAdapter {
                 if !crate::agent_cli::supports_execution(&rt.cli_id) {
                     anyhow::bail!("运行时「{}」尚未接入后台执行", rt.cli_id);
                 }
+                fn norm_m(m: &str) -> &str { let t = m.trim(); if t == "default" { "" } else { t } }
+                let mut candidates = vec![rt.clone()];
+                for fb in fallback_runtimes {
+                    let cli = fb.cli_id.trim();
+                    if cli.is_empty() || !crate::agent_cli::supports_execution(cli) { continue; }
+                    if candidates.iter().any(|c| c.cli_id.trim() == cli && norm_m(&c.model) == norm_m(&fb.model)) { continue; }
+                    candidates.push(fb);
+                }
+                let primary_label = runtime_display_label(rt);
                 let prev_mem = memory_enabled.then(|| ctx.db.get_bot_memory(ctx.bot_id).ok().flatten()).flatten();
                 let eff_inst = crate::memory::build_agent_instruction(&instruction, prev_mem.as_ref(), ctx.chain_context, memory_enabled, alert_enabled);
-                let resolved_env = ctx.execution.resolve_environment_with(&rt.env).await?;
                 let session_dir = crate::agent_cli::pi_sessions_dir(&paths.data_dir);
-                let res = crate::agent_cli::execute_cli(crate::agent_cli::CliExecRequest {
-                    runtime: rt, bot_id: ctx.bot_id, instruction: &eff_inst, system_prompt: &system_prompt,
-                    cwd: Some(cwd), session_dir: Some(&session_dir), env: resolved_env.values,
-                    text_only: false, timeout_seconds: timeout, progress: ctx.progress.clone(), cancel: ctx.cancel.clone(),
-                }).await;
-                let redactor = crate::privacy::Redactor::new(resolved_env.secret_values.iter().map(String::as_str));
-                return match res {
-                    Ok(out) => {
-                        let p = crate::memory::parse_agent_memory_output(&redactor.redact(&out.text));
-                        Ok(vec![RawObservation::new("agent_report", "agent_text", json!({
-                            "text": p.clean_markdown,
-                            "delta": if memory_enabled { p.delta } else { "changed".into() },
-                            "next_memory": if memory_enabled { p.next_memory } else { String::new() },
-                            "alert_severity": p.alert_severity.map(|s| s.as_str()), "alert_title": p.alert_title,
-                            "error": Value::Null, "tools_available": 0, "session": out.session,
-                            "tool_events": out.tool_events, "failed": 0.0,
-                        }))])
+                let mut last_err = String::new();
+                for (idx, cand) in candidates.iter().enumerate() {
+                    let cand_label = runtime_display_label(cand);
+                    if idx > 0 {
+                        emit_progress(&ctx.progress, ctx.bot_id, "cli",
+                            format!("主模型受限，自动切换备用模型 {cand_label}"),
+                            Some(last_err.clone()));
                     }
-                    Err(e) => {
-                        if ctx.cancel.as_ref().is_some_and(|c| c.is_cancelled()) { return Err(e); }
-                        Ok(vec![RawObservation::new("agent_report", "agent_text", json!({
-                            "text": "", "error": redactor.redact(&e.to_string()),
-                            "tools_available": 0, "session": Value::Null, "failed": 1.0,
-                        }))])
+                    let resolved_env = ctx.execution.resolve_environment_with(&cand.env).await?;
+                    let res = crate::agent_cli::execute_cli(crate::agent_cli::CliExecRequest {
+                        runtime: cand, bot_id: ctx.bot_id, instruction: &eff_inst, system_prompt: &system_prompt,
+                        cwd: Some(cwd), session_dir: Some(&session_dir), env: resolved_env.values,
+                        text_only: false, timeout_seconds: timeout, progress: ctx.progress.clone(), cancel: ctx.cancel.clone(),
+                    }).await;
+                    let redactor = crate::privacy::Redactor::new(resolved_env.secret_values.iter().map(String::as_str));
+                    match res {
+                        Ok(out) => {
+                            let mut p = crate::memory::parse_agent_memory_output(&redactor.redact(&out.text));
+                            if idx > 0 {
+                                p.clean_markdown = format!(
+                                    "> ℹ️ 主模型（{primary_label}）暂不可用，本次已自动由备用模型（{cand_label}）兜底完成。\n\n{}",
+                                    p.clean_markdown
+                                );
+                            }
+                            return Ok(vec![RawObservation::new("agent_report", "agent_text", json!({
+                                "text": p.clean_markdown,
+                                "delta": if memory_enabled { p.delta } else { "changed".into() },
+                                "next_memory": if memory_enabled { p.next_memory } else { String::new() },
+                                "alert_severity": p.alert_severity.map(|s| s.as_str()), "alert_title": p.alert_title,
+                                "pause_self": p.pause_self,
+                                "fallback_used": idx > 0, "runtime_used": cand_label,
+                                "error": Value::Null, "tools_available": 0, "session": out.session,
+                                "tool_events": out.tool_events, "failed": 0.0,
+                            }))]);
+                        }
+                        Err(e) => {
+                            if ctx.cancel.as_ref().is_some_and(|c| c.is_cancelled()) { return Err(e); }
+                            last_err = redactor.redact(&e.to_string());
+                            if idx + 1 < candidates.len() && should_failover_error(&last_err) {
+                                continue;
+                            }
+                            return Ok(vec![RawObservation::new("agent_report", "agent_text", json!({
+                                "text": "", "error": last_err,
+                                "fallback_used": idx > 0, "runtime_used": cand_label,
+                                "tools_available": 0, "session": Value::Null, "failed": 1.0,
+                            }))]);
+                        }
                     }
-                };
+                }
+                return Ok(vec![RawObservation::new("agent_report", "agent_text", json!({
+                    "text": "", "error": last_err,
+                    "tools_available": 0, "session": Value::Null, "failed": 1.0,
+                }))]);
             }
 
             let bridge = run_bridge(ctx, &ap, runtime.as_ref(), &instruction, &system_prompt, cwd, memory_enabled, timeout);
@@ -182,6 +236,7 @@ async fn run_bridge(
         "text": parsed.clean_markdown, "delta": parsed.delta,
         "next_memory": if memory_enabled { parsed.next_memory } else { String::new() },
         "alert_severity": parsed.alert_severity.map(|s| s.as_str()), "alert_title": parsed.alert_title,
+        "pause_self": parsed.pause_self,
         "error": agent_error, "tools_available": 0, "session": session_info,
         "failed": if agent_error.is_some() { 1.0 } else { 0.0 },
     }))])
@@ -201,5 +256,17 @@ mod tests {
         );
         assert_eq!(agent_timeout(0, true), None);
         assert_eq!(agent_timeout(300, true), None);
+    }
+
+    #[test]
+    fn should_failover_error_matches_recoverable_runtime_errors_only() {
+        assert!(should_failover_error("429 rate limit exceeded"));
+        assert!(should_failover_error("claude · 401 not logged in"));
+        assert!(should_failover_error("insufficient_quota: no credits"));
+        assert!(should_failover_error("model_not_found: bad-model"));
+        assert!(should_failover_error("找不到本机 CLI「claude」"));
+        assert!(should_failover_error("request timed out"));
+        assert!(!should_failover_error("syntax error in user script"));
+        assert!(!should_failover_error("invalid json output"));
     }
 }

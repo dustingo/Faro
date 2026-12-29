@@ -154,6 +154,8 @@ impl CreateDraft {
 pub struct ScheduleDraft {
     pub recurrence: Option<String>, pub id: String, pub name: String, pub enabled: bool,
     pub hour: u32, pub minute: u32, pub weekdays: Vec<u8>, pub bot_ids: Vec<String>, pub for_bot: bool,
+    pub active_window_enabled: bool, pub active_start: String, pub active_end: String,
+    pub missed_policy: String, pub ends_at: String,
 }
 
 #[derive(Debug, Clone)]
@@ -286,16 +288,20 @@ pub fn format_weekdays(lang: UiLanguage, wds: &[u8]) -> String {
 pub fn schedule_label(lang: UiLanguage, s: &ScheduleRecord) -> String {
     let r = s.recurrence.as_str();
     let time = format!("{:02}:{:02}", s.hour, s.minute);
-    if let Some(rest) = r.strip_prefix("once:") { return rest.replace('T', " "); }
-    if let Some(rest) = r.strip_prefix("monthly:") {
-        return if lang == UiLanguage::En { format!("Day {rest} · {time}") } else { format!("每月 {rest} 日 {time}") };
+    let base = if let Some(rest) = r.strip_prefix("once:") { rest.replace('T', " ") }
+    else if let Some(rest) = r.strip_prefix("monthly:") {
+        if lang == UiLanguage::En { format!("Day {rest} · {time}") } else { format!("每月 {rest} 日 {time}") }
     }
-    if let Some(rest) = r.strip_prefix("cron:") { return rest.to_string(); }
-    if let Some(rest) = r.strip_prefix("interval:") {
-        return if lang == UiLanguage::En { format!("Every {rest} min") } else { format!("每 {rest} 分钟") };
+    else if let Some(rest) = r.strip_prefix("cron:") { rest.to_string() }
+    else if let Some(rest) = r.strip_prefix("interval:") {
+        if lang == UiLanguage::En { format!("Every {rest} min") } else { format!("每 {rest} 分钟") }
     }
-    if s.weekdays.is_empty() { return t_en(lang, "未选星期", "No days selected"); }
-    format!("{} {time}", format_weekdays(lang, &s.weekdays))
+    else if s.weekdays.is_empty() { t_en(lang, "未选星期", "No days selected") }
+    else { format!("{} {time}", format_weekdays(lang, &s.weekdays)) };
+    match (s.active_start.as_deref().map(str::trim).filter(|v| !v.is_empty()), s.active_end.as_deref().map(str::trim).filter(|v| !v.is_empty())) {
+        (Some(st), Some(en)) => format!("{base} · {st}–{en}"),
+        _ => base,
+    }
 }
 
 pub fn bot_schedule_label(lang: UiLanguage, schedules: &[ScheduleRecord], bot_id: &str) -> String {
@@ -367,17 +373,35 @@ fn format_dt<Tz: TimeZone>(d: chrono::DateTime<Tz>) -> String {
 pub fn preview_schedule_trigger(
     lang: UiLanguage, recurrence: &str, hour: u32, minute: u32, weekdays: &[u8], enabled: bool, bot_count: usize,
 ) -> SchedulePreviewInfo {
+    preview_schedule_trigger_with_policy(lang, recurrence, hour, minute, weekdays, enabled, bot_count, &SchedulePolicy::default())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn preview_schedule_trigger_with_policy(
+    lang: UiLanguage, recurrence: &str, hour: u32, minute: u32, weekdays: &[u8],
+    enabled: bool, bot_count: usize, policy: &SchedulePolicy,
+) -> SchedulePreviewInfo {
     let now = Local::now();
     let time = format!("{hour:02}:{minute:02}");
     let r = recurrence.trim();
     let active = enabled && bot_count > 0;
     let info = |cadence: String, next_run: Option<String>, invalid_reason: Option<String>| SchedulePreviewInfo { cadence, next_run, invalid_reason };
 
+    let ws = policy.active_start.as_deref().map(str::trim).filter(|v| !v.is_empty());
+    let we = policy.active_end.as_deref().map(str::trim).filter(|v| !v.is_empty());
+    let win_suffix = match (ws, we) { (Some(s), Some(e)) => format!(" · {s}–{e}"), _ => String::new() };
+    let policy_err = if enabled {
+        faro_core::recurrence::validate_policy("", hour, minute, &now.fixed_offset().to_rfc3339(), policy).err().map(|e| e.to_string())
+    } else { None };
+
     if !r.is_empty() {
         let cadence = if let Some(raw) = r.strip_prefix("interval:") {
             let mins = raw.parse::<i64>().unwrap_or(-1);
             if mins < 1 { return info(t_en(lang, "间隔无效", "Invalid interval"), None, Some(t_en(lang, "请填写大于 0 的间隔", "Enter an interval greater than 0"))); }
-            if lang == UiLanguage::En { format!("Every {mins} min") } else { format!("每 {mins} 分钟") }
+            let base = if lang == UiLanguage::En { format!("Every {mins} min") } else { format!("每 {mins} 分钟") };
+            let est = faro_core::recurrence::estimate_runs_per_day(mins as u32, ws, we)
+                .map(|n| if lang == UiLanguage::En { format!(" (~{n}/day)") } else { format!("（约 {n} 次/天）") }).unwrap_or_default();
+            format!("{base}{win_suffix}{est}")
         } else if let Some(raw) = r.strip_prefix("monthly:") {
             let day = raw.parse::<u32>().unwrap_or(0);
             let c = if lang == UiLanguage::En { format!("Day {day} · {time}") } else { format!("每月 {day} 日 {time}") };
@@ -394,19 +418,26 @@ pub fn preview_schedule_trigger(
             c
         } else if let Some(raw) = r.strip_prefix("cron:") {
             let expr = raw.trim();
-            let c = if expr.is_empty() { "Cron".into() } else { format!("Cron · {expr}") };
+            let c = if expr.is_empty() { "Cron".into() } else { format!("Cron · {expr}{win_suffix}") };
             if expr.split_whitespace().count() != 5 {
                 return info(c, None, Some(t_en(lang, "Cron 表达式需要 5 段（分 时 日 月 星期）", "Cron expression requires 5 fields")));
             }
             c
         } else { r.to_string() };
 
+        if !r.starts_with("once:") {
+            if let Some(err) = policy_err { return info(cadence, None, Some(err)); }
+        }
         if !active { return info(cadence, None, None); }
         let rec = ScheduleRecord {
             id: String::new(), name: String::new(), enabled, hour, minute, weekdays: weekdays.to_vec(),
             bot_ids: Vec::new(), recurrence: r.to_string(), last_run_date: None, last_run_at: None,
             last_status: None, next_run_at: String::new(), created_at: String::new(),
             updated_at: now.fixed_offset().to_rfc3339(),
+            active_start: ws.map(str::to_string), active_end: we.map(str::to_string),
+            missed_policy: policy.missed_policy.clone(),
+            ends_at: (!r.starts_with("once:")).then(|| policy.ends_at.clone()).flatten(),
+            ..Default::default()
         };
         let next_run = faro_core::recurrence::next(now.fixed_offset(), &rec).map(format_dt)
             .or_else(|| r.starts_with("cron:").then(|| t_en(lang, "按 Cron 触发", "Triggered by cron")));
@@ -418,12 +449,16 @@ pub fn preview_schedule_trigger(
             enabled.then(|| t_en(lang, "请至少选择一天，或关闭「启用定时」保存为暂停", "Select at least one weekday, or disable to save paused")));
     }
     let cadence = format!("{} {time}", format_weekdays(lang, weekdays));
+    if let Some(err) = policy_err { return info(cadence, None, Some(err)); }
     if !active { return info(cadence, None, None); }
     let allowed: HashSet<u8> = weekdays.iter().copied().collect();
+    let end_dt = policy.ends_at.as_deref().and_then(|e| faro_core::recurrence::parse_ends_at(e, *now.fixed_offset().offset()));
     let next_run = (0..=7).find_map(|off| {
         let d = now.date_naive() + Duration::days(off);
         if !allowed.contains(&(d.weekday().number_from_monday() as u8)) { return None; }
-        Local.from_local_datetime(&d.and_hms_opt(hour, minute, 0)?).earliest().filter(|dt| *dt > now).map(format_dt)
+        Local.from_local_datetime(&d.and_hms_opt(hour, minute, 0)?).earliest()
+            .filter(|dt| *dt > now && end_dt.is_none_or(|e| dt.fixed_offset() <= e))
+            .map(format_dt)
     });
     info(cadence, next_run, None)
 }

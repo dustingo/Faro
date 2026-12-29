@@ -19,6 +19,7 @@ use crate::ui;
 
 const INBOX_DAY_HEADER_H: f32 = 42.0;
 const INBOX_RUN_ROW_H: f32 = 104.0;
+const INBOX_COLLAPSED_ROW_H: f32 = 44.0;
 
 fn run_status_style(status: &str, pal: &Palette) -> (&'static str, Rgba, Rgba) {
     match status {
@@ -43,17 +44,69 @@ pub enum RunRowsSection { Inbox, History }
 pub enum RunListRow {
     DayHeader(String),
     Run { entry: RunEntry, run_idx: usize },
+    CollapsedGroup { key: String, bot_id: String, count: usize, latest_time: String, earliest_time: String },
 }
 
 pub fn build_inbox_rows(items: &[RunEntry], section: RunRowsSection) -> Vec<RunListRow> {
-    let (mut rows, mut last_day) = (Vec::with_capacity(items.len() + 8), String::new());
-    for (run_idx, entry) in items.iter().enumerate() {
-        if section == RunRowsSection::Inbox {
-            let day = entry.finished_at.get(0..10).unwrap_or("");
-            if day != last_day {
-                rows.push(RunListRow::DayHeader(day.to_string()));
-                last_day = day.to_string();
+    build_inbox_rows_with_fold(items, section, false, &HashSet::new())
+}
+
+pub fn build_inbox_rows_with_fold(
+    items: &[RunEntry], section: RunRowsSection, fold_enabled: bool, expanded: &HashSet<String>,
+) -> Vec<RunListRow> {
+    if section != RunRowsSection::Inbox || !fold_enabled {
+        let (mut rows, mut last_day) = (Vec::with_capacity(items.len() + 8), String::new());
+        for (run_idx, entry) in items.iter().enumerate() {
+            if section == RunRowsSection::Inbox {
+                let day = entry.finished_at.get(0..10).unwrap_or("");
+                if day != last_day {
+                    rows.push(RunListRow::DayHeader(day.to_string()));
+                    last_day = day.to_string();
+                }
             }
+            rows.push(RunListRow::Run { entry: entry.clone(), run_idx });
+        }
+        return rows;
+    }
+
+    // First pass: count foldable (older clean read ok, not flagged, not starred) entries per (day, bot_id).
+    let mut seen_first: HashSet<(String, String)> = HashSet::new();
+    let mut foldable_groups: HashMap<(String, String), Vec<(usize, String)>> = HashMap::new();
+    for (run_idx, entry) in items.iter().enumerate() {
+        let day = entry.finished_at.get(0..10).unwrap_or("").to_string();
+        let dk = (day, entry.bot_id.clone());
+        let is_first = seen_first.insert(dk.clone());
+        let is_clean_old = !is_first && entry.read && !is_error_status(&entry.status) && entry.focus_count == 0 && !entry.starred;
+        if is_clean_old {
+            let hhmm = entry.finished_at.get(11..16).unwrap_or("").to_string();
+            foldable_groups.entry(dk).or_default().push((run_idx, hhmm));
+        }
+    }
+
+    let mut rows = Vec::with_capacity(items.len() + 8);
+    let mut last_day = String::new();
+    let mut emitted_group: HashSet<(String, String)> = HashSet::new();
+    for (run_idx, entry) in items.iter().enumerate() {
+        let day = entry.finished_at.get(0..10).unwrap_or("").to_string();
+        if day != last_day {
+            rows.push(RunListRow::DayHeader(day.clone()));
+            last_day = day.clone();
+        }
+        let dk = (day.clone(), entry.bot_id.clone());
+        let key = format!("{day}|{}", entry.bot_id);
+        let group = foldable_groups.get(&dk);
+        let should_fold = group.is_some_and(|g| g.len() >= 2) && !expanded.contains(&key);
+        let is_foldable_member = group.is_some_and(|g| g.iter().any(|(i, _)| *i == run_idx));
+        if should_fold && is_foldable_member {
+            if emitted_group.insert(dk) {
+                let g = group.unwrap();
+                let latest_time = g.first().map(|(_, t)| t.clone()).unwrap_or_default();
+                let earliest_time = g.last().map(|(_, t)| t.clone()).unwrap_or_default();
+                rows.push(RunListRow::CollapsedGroup {
+                    key, bot_id: entry.bot_id.clone(), count: g.len(), latest_time, earliest_time,
+                });
+            }
+            continue;
         }
         rows.push(RunListRow::Run { entry: entry.clone(), run_idx });
     }
@@ -65,6 +118,7 @@ pub struct InboxDerived {
     lang: UiLanguage,
     filter: usize,
     bot_filter: Option<String>,
+    expanded_rev: u64,
     pub filtered: Rc<Vec<RunEntry>>,
     pub rows: Rc<Vec<RunListRow>>,
     pub item_sizes: Rc<Vec<gpui::Size<gpui::Pixels>>>,
@@ -77,6 +131,7 @@ fn make_row_sizes(rows: &[RunListRow]) -> Rc<Vec<gpui::Size<gpui::Pixels>>> {
     Rc::new(rows.iter().map(|r| match r {
         RunListRow::DayHeader(_) => size(px(1080.), px(INBOX_DAY_HEADER_H)),
         RunListRow::Run { .. } => size(px(1080.), px(INBOX_RUN_ROW_H)),
+        RunListRow::CollapsedGroup { .. } => size(px(1080.), px(INBOX_COLLAPSED_ROW_H)),
     }).collect())
 }
 
@@ -84,7 +139,7 @@ pub fn inbox_derived(app: &mut AppState) -> Rc<InboxDerived> {
     let filter = app.inbox_filter.min(3);
     let bot_filter = app.inbox_bot_filter.as_ref().filter(|id| app.bots.iter().any(|b| b.id == **id)).cloned();
     if let Some(c) = &app.inbox_cache {
-        if c.rev == app.data_rev && c.lang == app.language && c.filter == filter && c.bot_filter == bot_filter {
+        if c.rev == app.data_rev && c.lang == app.language && c.filter == filter && c.bot_filter == bot_filter && c.expanded_rev == app.expanded_inbox_groups_rev {
             return c.clone();
         }
     }
@@ -99,17 +154,53 @@ pub fn inbox_derived(app: &mut AppState) -> Rc<InboxDerived> {
             2 => is_error_status(&r.status) || alerts.contains(&r.id) || r.focus_count > 0,
             _ => r.starred,
         }).cloned().collect());
-    let rows = Rc::new(build_inbox_rows(&filtered, RunRowsSection::Inbox));
+    let rows = Rc::new(build_inbox_rows_with_fold(&filtered, RunRowsSection::Inbox, filter == 0, &app.expanded_inbox_groups));
     let item_sizes = make_row_sizes(&rows);
     let names = Rc::new(app.bots.iter().map(|b| (b.id.clone(), b.name.clone())).collect());
     let avatars = Rc::new(app.bots.iter().map(|b| (b.id.clone(), b.config.avatar.clone())).collect());
-    let derived = Rc::new(InboxDerived { rev: app.data_rev, lang: app.language, filter, bot_filter, filtered, rows, item_sizes, names, avatars, unread_in_scope });
+    let derived = Rc::new(InboxDerived {
+        rev: app.data_rev, lang: app.language, filter, bot_filter,
+        expanded_rev: app.expanded_inbox_groups_rev, filtered, rows, item_sizes, names, avatars, unread_in_scope,
+    });
     app.inbox_cache = Some(derived.clone());
     derived
 }
 
-pub fn filtered_inbox_entries(app: &mut AppState) -> Rc<Vec<RunEntry>> { inbox_derived(app).filtered.clone() }
 pub fn is_error_status(status: &str) -> bool { matches!(status, "partial" | "failed") }
+
+pub fn render_approval_cards(app: &AppState, filter_bot_id: Option<&str>, pal: &Palette, cx: &mut Context<AppState>) -> Option<AnyElement> {
+    let lang = app.language;
+    let items: Vec<_> = app.pending_approvals.iter()
+        .filter(|a| filter_bot_id.is_none_or(|bid| a.parent_bot_id == bid || a.child_bot_id == bid))
+        .cloned().collect();
+    if items.is_empty() { return None; }
+    let mut stack = ui::vstack(8.).w_full().mb(px(12.));
+    for a in items {
+        let (id_ok, id_no) = (a.id, a.id);
+        let stamp = a.created_at.get(5..16).unwrap_or("").replace('T', " ");
+        stack = stack.child(
+            div().w_full().px(px(14.)).py(px(10.)).rounded(px(11.))
+                .border_1().border_color(pal.amber).bg(pal.amber_tint)
+                .flex().flex_wrap().items_center().justify_between().gap(px(10.))
+                .child(ui::hstack(9.).flex_1().min_w(px(0.))
+                    .child(icons::icon("shield", 16., pal.amber))
+                    .child(ui::vstack(2.).flex_1().min_w(px(0.))
+                        .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(pal.ink)
+                            .child(if lang == UiLanguage::En {
+                                format!("Approval required · {} → {}", a.parent_bot_name, a.child_bot_name)
+                            } else {
+                                format!("待人工审批 · {} → {}", a.parent_bot_name, a.child_bot_name)
+                            }))
+                        .child(div().truncate().text_size(px(12.)).text_color(pal.ink_secondary).child(format!("{stamp} · {}", a.reason)))))
+                .child(ui::hstack(6.).flex_shrink_0()
+                    .child(ui::button(SharedString::from(format!("approval-reject-{id_no}")), t_en(lang, "拒绝", "Reject"), pal, ui::BtnKind::Ghost, false).h(px(28.)).px(px(10.))
+                        .on_click(cx.listener(move |this, _, _, _| this.bridge.reject_chain_handoff(id_no))))
+                    .child(ui::button(SharedString::from(format!("approval-approve-{id_ok}")), t_en(lang, "批准并执行", "Approve & run"), pal, ui::BtnKind::Primary, false).h(px(28.)).px(px(12.))
+                        .on_click(cx.listener(move |this, _, _, _| this.bridge.approve_chain_handoff(id_ok))))),
+        );
+    }
+    Some(stack.into_any_element())
+}
 
 pub fn render_inbox(app: &mut AppState, _window: &mut Window, cx: &mut Context<AppState>) -> AnyElement {
     let (pal, lang, derived) = (*theme::palette(app.theme), app.language, inbox_derived(app));
@@ -172,9 +263,12 @@ pub fn render_inbox(app: &mut AppState, _window: &mut Window, cx: &mut Context<A
                 .on_click(cx.listener(|this, _, _, _| this.bridge.bootstrap()))));
 
     let show_tools = !(app.bots.is_empty() && app.entries.is_empty());
+    let approval_banner = render_approval_cards(app, None, &pal, cx);
     let rows = render_run_rows_cached(app, &filtered, RunRowsSection::Inbox, None, &pal, cx, Some(&derived));
     ui::vstack(0.).size_full().min_h(px(0.)).max_w(px(1080.)).mx_auto().px(px(32.)).pt(px(22.)).pb(px(18.))
-        .when(show_tools, |el| el.child(tools)).child(rows).into_any_element()
+        .when(show_tools, |el| el.child(tools))
+        .when_some(approval_banner, |el, b| el.child(b))
+        .child(rows).into_any_element()
 }
 
 pub fn render_run_rows(app: &mut AppState, items: &[RunEntry], section: RunRowsSection, selected: Option<i64>, pal: &Palette, cx: &mut Context<AppState>) -> AnyElement {
@@ -227,6 +321,33 @@ fn render_run_rows_cached(
                         .child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(pal_c.ink_secondary).child(day_label(day, lang)))
                         .child(div().flex_1().h(px(1.)).mb(px(4.)).bg(pal_c.hairline)).into_any_element(),
                 ),
+                RunListRow::CollapsedGroup { key, bot_id, count, latest_time, earliest_time, .. } => {
+                    let bname = names.get(bot_id).cloned().unwrap_or_else(|| bot_id.clone());
+                    let txt = if lang == UiLanguage::En {
+                        format!("{bname} · {count} earlier clean runs ({earliest_time} – {latest_time}) · Click to expand")
+                    } else {
+                        format!("{bname} · 已折叠 {count} 条较早的正常记录（{earliest_time} – {latest_time}）· 点击展开")
+                    };
+                    let key_c = key.clone();
+                    let hover_bg = pal_c.hover_bg;
+                    out.push(
+                        div().h(px(INBOX_COLLAPSED_ROW_H)).w_full().pb(px(6.)).child(
+                            ui::hstack(8.).id(SharedString::from(format!("inbox-fold-{key}")))
+                                .h_full().w_full().px(px(14.)).rounded(px(10.))
+                                .border_1().border_color(pal_c.hairline).bg(pal_c.canvas_bg)
+                                .cursor_pointer().hover(move |s| s.bg(hover_bg).border_color(pal_c.hairline_strong))
+                                .child(icons::icon("chevronRight", 13., pal_c.ink_muted))
+                                .child(div().text_size(px(12.5)).text_color(pal_c.ink_muted).truncate().child(txt))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if !this.expanded_inbox_groups.remove(&key_c) {
+                                        this.expanded_inbox_groups.insert(key_c.clone());
+                                    }
+                                    this.expanded_inbox_groups_rev = this.expanded_inbox_groups_rev.wrapping_add(1);
+                                    cx.notify();
+                                })),
+                        ).into_any_element(),
+                    );
+                }
                 RunListRow::Run { entry: row, run_idx } => {
                     let is_hist = section == RunRowsSection::History;
                     let title = if is_hist { row.finished_at.get(5..16).unwrap_or("").replace('T', " ") }
@@ -325,5 +446,31 @@ mod tests {
         let hist_rows = build_inbox_rows(&entries, RunRowsSection::History);
         assert_eq!(hist_rows.len(), 3);
         assert!(hist_rows.iter().all(|r| matches!(r, RunListRow::Run { .. })));
+    }
+
+    #[test]
+    fn build_inbox_rows_with_fold_collapses_only_older_clean_read_runs() {
+        let e = |id: i64, time: &str, read: bool, status: &str, starred: bool, focus: i64| RunEntry {
+            id, bot_id: "b1".into(), trigger_type: "schedule".into(), status: status.into(),
+            finished_at: format!("2026-12-18T{time}:00"), summary: "s".into(), summary_plain: "s".into(),
+            focus_count: focus, read, starred,
+        };
+        let items = vec![
+            e(6, "12:00", true, "ok", false, 0),     // newest: never fold
+            e(5, "11:00", false, "ok", false, 0),    // unread: never fold
+            e(4, "10:00", true, "failed", false, 0), // error: never fold
+            e(3, "09:00", true, "ok", true, 0),      // starred: never fold
+            e(2, "08:00", true, "ok", false, 0),     // foldable
+            e(1, "07:00", true, "ok", false, 0),     // foldable
+        ];
+        let rows = build_inbox_rows_with_fold(&items, RunRowsSection::Inbox, true, &HashSet::new());
+        // DayHeader + 4 pinned runs + 1 CollapsedGroup(count=2)
+        assert_eq!(rows.len(), 6);
+        assert!(matches!(&rows[5], RunListRow::CollapsedGroup { count: 2, latest_time, earliest_time, .. } if latest_time == "08:00" && earliest_time == "07:00"));
+
+        // Expanding reveals all 6 individual run rows + DayHeader = 7.
+        let exp = HashSet::from(["2026-12-18|b1".to_string()]);
+        let expanded_rows = build_inbox_rows_with_fold(&items, RunRowsSection::Inbox, true, &exp);
+        assert_eq!(expanded_rows.len(), 7);
     }
 }

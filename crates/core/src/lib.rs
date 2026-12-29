@@ -22,12 +22,14 @@ pub mod tools;
 pub mod updater;
 
 pub use chain::{
-    should_trigger_downstream, trigger_downstream_chains, validate_chain_trigger, ChainCallback,
-    ChainEvent, MAX_CHAIN_DEPTH,
+    approve_and_run_chain_handoff, evaluate_metric_expr, reject_chain_approval,
+    should_trigger_downstream, should_trigger_downstream_for, trigger_downstream_chains,
+    validate_chain_trigger, validate_metric_expr, ChainCallback, ChainEvent, MAX_CHAIN_DEPTH,
 };
 pub use config::{AppSettings, RuntimePaths};
 pub use db::{
-    prune_companion_dirs, run_storage_maintenance, Database, MaintenanceReport, StorageStats,
+    prune_companion_dirs, run_storage_maintenance, BotUsageRow, CliUsageRow, Database,
+    MaintenanceReport, MetricSeries, MetricSeriesSample, StorageStats, UsageStats,
 };
 pub use memory::{
     build_agent_instruction, build_agent_memory_instruction, parse_agent_memory_output,

@@ -286,9 +286,37 @@ impl AppState {
                 .child(div().h_full().w(px((r * 240.0).max(4.0))).rounded(px(99.)).bg(pal.sky))))
             .when_some(fallback, |el, n| el.child(ui::hint_text(n, pal))).into_any_element();
 
+        let active_custom = self.prefs.custom_theme.clone();
+        let mut theme_chips = div().flex().flex_wrap().items_center().justify_end().gap(px(6.));
+        let is_dark = active_custom.is_none() && self.theme == theme::ThemeKind::Dark;
+        let is_light = active_custom.is_none() && self.theme == theme::ThemeKind::Light;
+        theme_chips = theme_chips
+            .child(ui::button("theme-builtin-dark", t_en(lang, "深色", "Dark"), pal, if is_dark { ui::BtnKind::Primary } else { ui::BtnKind::Normal }, false)
+                .h(px(28.)).px(px(10.))
+                .on_click(cx.listener(|this, _, _, cx| this.select_builtin_theme(theme::ThemeKind::Dark, cx))))
+            .child(ui::button("theme-builtin-light", t_en(lang, "浅色", "Light"), pal, if is_light { ui::BtnKind::Primary } else { ui::BtnKind::Normal }, false)
+                .h(px(28.)).px(px(10.))
+                .on_click(cx.listener(|this, _, _, cx| this.select_builtin_theme(theme::ThemeKind::Light, cx))));
+        for (ti, ct) in self.custom_themes.iter().enumerate() {
+            let is_ct = active_custom.as_deref() == Some(ct.id.as_str());
+            let cid = ct.id.clone();
+            theme_chips = theme_chips.child(ui::button(SharedString::from(format!("theme-custom-{ti}")), ct.name.clone(), pal,
+                if is_ct { ui::BtnKind::Primary } else { ui::BtnKind::Normal }, false).h(px(28.)).px(px(10.))
+                .on_click(cx.listener(move |this, _, _, cx| this.select_custom_theme(&cid, cx))));
+        }
+        theme_chips = theme_chips
+            .child(ui::button("theme-open-dir", t_en(lang, "主题目录", "Themes folder"), pal, ui::BtnKind::Ghost, false).h(px(28.)).px(px(8.))
+                .on_click(cx.listener(|this, _, _, cx| { this.bridge.open_themes_folder(); this.reload_custom_themes(false, cx); })))
+            .child(ui::button("theme-reload", t_en(lang, "重载", "Reload"), pal, ui::BtnKind::Ghost, false).h(px(28.)).px(px(8.))
+                .on_click(cx.listener(|this, _, _, cx| this.reload_custom_themes(true, cx))));
+        let themes_path = crate::theme::themes_dir(&self.paths.data_dir).display().to_string();
+
         ui::vstack(6.).pb(px(12.))
             .child(kv_row(t_en(lang, "界面语言", "Language"), None, ui::button("btn-language", language_label(lang), pal, ui::BtnKind::Normal, false)
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_language(cx)))))
+            .child(kv_row(t_en(lang, "外观主题", "Appearance & Theme"),
+                Some(mono_sub(if lang == UiLanguage::En { format!("Hot-reload JSON palettes from {themes_path}") } else { format!("支持 {themes_path}/*.json 实时热重载") }, pal)),
+                theme_chips))
             .child(kv_row(t(lang, "定时计划"), Some(ui::hint_text(t_en(lang, "管理各 Bot 的定时计划与运行时间", "Manage Bot schedules and run times"), pal).into_any_element()),
                 ui::button("btn-plans", t_en(lang, "管理计划", "Manage schedules"), pal, ui::BtnKind::Normal, false)
                     .on_click(cx.listener(|this, _, _, cx| this.navigate(CenterMode::Automations, cx)))))

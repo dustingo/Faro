@@ -377,6 +377,7 @@ mod tests {
                             enabled: true,
                             upstream_bot_id: "probe_up".into(),
                             when: "on_attention".into(),
+                            ..Default::default()
                         }),
                         ..BotConfig::default()
                     },
@@ -400,6 +401,7 @@ mod tests {
                 weekdays: vec![1, 2, 3, 4, 5, 6, 7],
                 recurrence: "interval:5".into(),
                 bot_ids: vec!["probe_up".into()],
+                ..Default::default()
             }],
         };
         std::fs::write(&bundle_path, serde_json::to_string_pretty(&bundle)?)?;

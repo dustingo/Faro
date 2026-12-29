@@ -57,10 +57,18 @@ pub struct FollowUpPref { pub cli_id: String, pub model: String, pub runtime_id:
 
 fn default_true() -> bool { true }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PinnedMetricCard {
+    pub bot_id: String,
+    pub metric_key: String,
+    #[serde(default)] pub label: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GuiPrefs {
     pub theme: Option<String>,
+    #[serde(default)] pub custom_theme: Option<String>,
     pub language: Option<String>,
     pub notices: String,
     pub inspector_width: f32,
@@ -69,14 +77,17 @@ pub struct GuiPrefs {
     #[serde(default = "default_true")] pub auto_check_updates: bool,
     pub recent_models: Vec<LocalModel>,
     pub last_follow_up: Option<FollowUpPref>,
+    #[serde(default)] pub pinned_metrics: Vec<PinnedMetricCard>,
+    #[serde(default)] pub collapsed_groups: Vec<String>,
 }
 
 impl Default for GuiPrefs {
     fn default() -> Self {
         Self {
-            theme: None, language: None, notices: "off".into(), inspector_width: 344.0,
+            theme: None, custom_theme: None, language: None, notices: "off".into(), inspector_width: 344.0,
             follow_up_split_ratio: 0.40, terminal_font_size: 14.0, auto_check_updates: true,
-            recent_models: Vec::new(), last_follow_up: None,
+            recent_models: Vec::new(), last_follow_up: None, pinned_metrics: Vec::new(),
+            collapsed_groups: Vec::new(),
         }
     }
 }

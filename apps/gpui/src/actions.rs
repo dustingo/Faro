@@ -34,7 +34,7 @@ impl AppState {
             self.pending_schedule_action = None;
             self.bridge.upsert_schedule(
                 format!("bot_daily_{}", created.id), draft.name, true, hour, minute,
-                DAILY_WEEKDAYS.to_vec(), vec![created.id.clone()], None,
+                DAILY_WEEKDAYS.to_vec(), vec![created.id.clone()], None, SchedulePolicy::default(),
             );
             self.toast(format!("{}「{}」", t_en(self.language, "已创建", "Created"), created.name));
         } else if draft.custom_schedule {
@@ -176,6 +176,12 @@ impl AppState {
         let now = now_ms();
         let edge_key = format!("{}->{}", ev.from_bot_id, ev.to_bot_id);
         match ev.kind.as_str() {
+            "handoff_approval_required" => {
+                let msg = format!("{} → {} · {}", ev.from_bot_name, ev.to_bot_name, ev.reason);
+                self.toast(msg.clone());
+                if self.prefs.notices != "off" { self.bridge.notify_desktop(msg); }
+                self.bridge.bootstrap();
+            }
             "handoff_start" => {
                 self.active_relays.insert(edge_key.clone(), ChainRelayState {
                     from_bot_id: ev.from_bot_id.clone(), to_bot_id: ev.to_bot_id.clone(),
@@ -315,9 +321,7 @@ impl AppState {
 
     pub fn toggle_theme(&mut self, cx: &mut Context<Self>) {
         let next = self.theme.toggled();
-        self.set_theme(next);
-        crate::ui::sync_component_theme(crate::theme::palette(next), next, cx);
-        cx.notify();
+        self.select_builtin_theme(next, cx);
     }
 
     pub fn toggle_language(&mut self, cx: &mut Context<Self>) {
@@ -650,6 +654,9 @@ impl AppState {
         let s = linked.first();
         let rec = s.map(|s| s.recurrence.clone()).unwrap_or_default();
         self.load_schedule_fields(&rec);
+        let active_start = s.and_then(|s| s.active_start.clone()).filter(|v| !v.trim().is_empty());
+        let active_end = s.and_then(|s| s.active_end.clone()).filter(|v| !v.trim().is_empty());
+        let active_window_enabled = active_start.is_some() && active_end.is_some();
         self.schedule_modal = Some(ScheduleDraft {
             id: s.map(|s| s.id.clone()).unwrap_or_else(|| format!("bot_daily_{bot_id}")),
             name: s.map(|s| s.name.clone()).or_else(|| self.bots.iter().find(|b| b.id == bot_id).map(|b| b.name.clone())).unwrap_or_default(),
@@ -657,6 +664,11 @@ impl AppState {
             hour: s.map_or(9, |s| s.hour), minute: s.map_or(0, |s| s.minute),
             weekdays: s.map(|s| s.weekdays.clone()).unwrap_or_else(|| DAILY_WEEKDAYS.to_vec()),
             bot_ids: vec![bot_id.into()], for_bot: true,
+            active_window_enabled,
+            active_start: active_start.unwrap_or_else(|| "09:00".into()),
+            active_end: active_end.unwrap_or_else(|| "18:00".into()),
+            missed_policy: s.map(|s| s.missed_policy.clone()).unwrap_or_default(),
+            ends_at: s.and_then(|s| s.ends_at.clone()).unwrap_or_default(),
         });
         cx.notify();
     }
@@ -668,9 +680,17 @@ impl AppState {
         } else if let Some(valid) = s.bot_ids.iter().find(|id| self.bots.iter().any(|b| &b.id == *id)).cloned().or_else(|| self.bots.first().map(|b| b.id.clone())) {
             vec![valid]
         } else { s.bot_ids.clone() };
+        let active_start = s.active_start.clone().filter(|v| !v.trim().is_empty());
+        let active_end = s.active_end.clone().filter(|v| !v.trim().is_empty());
+        let active_window_enabled = active_start.is_some() && active_end.is_some();
         self.schedule_modal = Some(ScheduleDraft {
             id: s.id.clone(), name: s.name.clone(), recurrence: Some(s.recurrence.clone()),
             enabled: s.enabled, hour: s.hour, minute: s.minute, weekdays: s.weekdays.clone(), bot_ids, for_bot: false,
+            active_window_enabled,
+            active_start: active_start.unwrap_or_else(|| "09:00".into()),
+            active_end: active_end.unwrap_or_else(|| "18:00".into()),
+            missed_policy: s.missed_policy.clone(),
+            ends_at: s.ends_at.clone().unwrap_or_default(),
         });
         cx.notify();
     }
@@ -684,6 +704,8 @@ impl AppState {
         self.schedule_modal = Some(ScheduleDraft {
             id: String::new(), name: first.name, recurrence: None, enabled: true,
             hour: 9, minute: 0, weekdays: DAILY_WEEKDAYS.to_vec(), bot_ids: vec![first.id], for_bot: false,
+            active_window_enabled: false, active_start: "09:00".into(), active_end: "18:00".into(),
+            missed_policy: String::new(), ends_at: String::new(),
         });
         cx.notify();
     }
@@ -716,7 +738,26 @@ impl AppState {
         if name.is_empty() { self.schedule_error = t_en(self.language, "请填写计划名称", "Enter a schedule name"); cx.notify(); return; }
         draft.name = name.clone();
         let recurrence = self.schedule_current_recurrence(cx);
-        let preview = preview_schedule_trigger(self.language, &recurrence, hour, minute, &draft.weekdays, draft.enabled, draft.bot_ids.len());
+        let use_win = draft.active_window_enabled && matches!(self.schedule_rule_kind.as_str(), "interval" | "cron");
+        let active_start = use_win.then(|| {
+            let v = self.input_value("schedule:active_start", cx);
+            if v.trim().is_empty() { draft.active_start.clone() } else { v.trim().to_string() }
+        });
+        let active_end = use_win.then(|| {
+            let v = self.input_value("schedule:active_end", cx);
+            if v.trim().is_empty() { draft.active_end.clone() } else { v.trim().to_string() }
+        });
+        let ends_at = (self.schedule_rule_kind != "once").then(|| {
+            let v = self.input_value("schedule:ends_at", cx);
+            let trimmed = v.trim();
+            if trimmed.is_empty() { None } else { Some(trimmed.to_string()) }
+        }).flatten();
+        let policy = SchedulePolicy {
+            active_start, active_end,
+            missed_policy: draft.missed_policy.clone(),
+            ends_at,
+        };
+        let preview = preview_schedule_trigger_with_policy(self.language, &recurrence, hour, minute, &draft.weekdays, draft.enabled, draft.bot_ids.len(), &policy);
         if draft.enabled {
             if let Some(reason) = preview.invalid_reason { self.schedule_error = reason; cx.notify(); return; }
         }
@@ -727,7 +768,7 @@ impl AppState {
         let no_weekdays = self.schedule_rule_kind.is_empty() && draft.weekdays.is_empty();
         let final_enabled = (!no_weekdays) && draft.enabled;
         self.pending_schedule_action = Some(ScheduleActionContext::Upsert { name: name.clone(), no_weekdays });
-        self.bridge.upsert_schedule(draft.id, name, final_enabled, hour, minute, draft.weekdays, draft.bot_ids, (!recurrence.is_empty()).then_some(recurrence));
+        self.bridge.upsert_schedule(draft.id, name, final_enabled, hour, minute, draft.weekdays, draft.bot_ids, (!recurrence.is_empty()).then_some(recurrence), policy);
         cx.notify();
     }
 

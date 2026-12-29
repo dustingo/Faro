@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    canvas, div, img, point, px, relative, Animation, AnimationExt, AnyElement, App, Context,
+    canvas, div, img, point, px, relative, rgb, Animation, AnimationExt, AnyElement, App, Context,
     CursorStyle, Div, ElementId, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
     ParentElement, PathBuilder, Rgba, SharedString, Stateful, StatefulInteractiveElement, Styled,
     Window,
@@ -211,16 +211,124 @@ pub fn spinner_opt(id: impl Into<ElementId>, size_px: f32, track: Rgba, arc: Rgb
     spinner(id, size_px, track, arc)
 }
 
+pub enum AvatarBadge {
+    Count(i64),
+    Error(i64),
+    Running(SharedString, Rgba),
+    Done(SharedString, bool),
+}
+
 pub fn avatar(avatar_id: Option<&str>, size_px: f32) -> AnyElement {
     let crew = crate::avatars::resolve_crew_avatar(avatar_id);
-    let radius = size_px * 0.28;
     if let Some(image) = crate::avatars::avatar_render_image(crew.id) {
-        img(image).size(px(size_px)).rounded(px(radius)).flex_shrink_0().into_any_element()
+        img(image).size(px(size_px)).object_fit(gpui::ObjectFit::Contain).flex_shrink_0().into_any_element()
     } else {
+        let radius = size_px * 0.28;
         div().size(px(size_px)).rounded(px(radius))
             .bg(theme::rgba_from_hex(crew.bg_hex, theme::clear()))
             .flex_shrink_0().into_any_element()
     }
+}
+
+pub fn avatar_cluster(avatar_ids: &[Option<&str>], size_px: f32, ring_bg: Rgba, pal: &Palette) -> AnyElement {
+    if avatar_ids.len() <= 1 {
+        return avatar(avatar_ids.first().copied().flatten(), size_px);
+    }
+    let count = avatar_ids.len();
+    let face = (size_px * 0.56).round();
+    let max_pos = (size_px - face).max(0.0);
+    let mid = max_pos * 0.5;
+    let mut wrap = div().relative().size(px(size_px)).flex_shrink_0();
+    let place = |av: Option<&str>, x: f32, y: f32| {
+        div().absolute().left(px(x)).top(px(y)).size(px(face))
+            .child(avatar(av, face))
+    };
+    match count {
+        2 => {
+            wrap = wrap
+                .child(place(avatar_ids[0], 0.0, mid))
+                .child(place(avatar_ids[1], max_pos, mid));
+        }
+        3 => {
+            wrap = wrap
+                .child(place(avatar_ids[0], 0.0, 0.0))
+                .child(place(avatar_ids[1], max_pos, 0.0))
+                .child(place(avatar_ids[2], mid, max_pos));
+        }
+        4 => {
+            wrap = wrap
+                .child(place(avatar_ids[0], 0.0, 0.0))
+                .child(place(avatar_ids[1], max_pos, 0.0))
+                .child(place(avatar_ids[2], 0.0, max_pos))
+                .child(place(avatar_ids[3], max_pos, max_pos));
+        }
+        _ => {
+            let overflow = count - 3;
+            let pill_h = (size_px * 0.44).clamp(14.0, 18.0);
+            let plum_bg = if pal.is_light { rgb(0x7c3aed) } else { rgb(0x6d4c9f) };
+            wrap = wrap
+                .child(place(avatar_ids[0], 0.0, 0.0))
+                .child(place(avatar_ids[1], max_pos, 0.0))
+                .child(place(avatar_ids[2], 0.0, max_pos))
+                .child(
+                    div().absolute().right(px(-1.)).bottom(px(-1.))
+                        .min_w(px(pill_h)).h(px(pill_h)).px(px(3.5)).rounded(px(pill_h * 0.5))
+                        .bg(plum_bg).border(px(1.5)).border_color(ring_bg)
+                        .flex().items_center().justify_center()
+                        .text_size(px(9.5)).font_weight(FontWeight::BOLD).text_color(rgba_of(255, 255, 255, 1.0))
+                        .child(format!("+{overflow}")),
+                );
+        }
+    }
+    wrap.into_any_element()
+}
+
+pub fn avatar_badge_overlay(
+    base: AnyElement, size_px: f32, badge: Option<AvatarBadge>,
+    ring_bg: Rgba, pal: &Palette, reduced_motion: bool,
+) -> AnyElement {
+    let Some(badge) = badge else {
+        return div().relative().size(px(size_px)).flex_shrink_0().child(base).into_any_element();
+    };
+    let white = rgba_of(255, 255, 255, 1.0);
+    let badge_el: AnyElement = match badge {
+        AvatarBadge::Count(n) => {
+            let bg = if pal.is_light { rgb(0x7c3aed) } else { rgb(0x6d4c9f) };
+            div().absolute().right(px(-3.)).bottom(px(-2.))
+                .min_w(px(17.)).h(px(17.)).px(px(4.)).rounded(px(9.))
+                .bg(bg).border(px(2.)).border_color(ring_bg)
+                .flex().items_center().justify_center()
+                .text_size(px(10.)).font_weight(FontWeight::BOLD).text_color(white)
+                .child(n.max(1).to_string()).into_any_element()
+        }
+        AvatarBadge::Error(n) => {
+            let fg = if pal.is_light { white } else { pal.canvas_bg };
+            let txt = if n > 1 { n.to_string() } else { "!".into() };
+            div().absolute().right(px(-3.)).bottom(px(-2.))
+                .min_w(px(17.)).h(px(17.)).px(px(3.5)).rounded(px(9.))
+                .bg(pal.crit).border(px(2.)).border_color(ring_bg)
+                .flex().items_center().justify_center()
+                .text_size(px(10.)).font_weight(FontWeight::BOLD).text_color(fg)
+                .child(txt).into_any_element()
+        }
+        AvatarBadge::Running(id, color) => {
+            div().absolute().right(px(-2.)).bottom(px(-2.))
+                .size(px(17.)).rounded(px(9.)).bg(ring_bg)
+                .flex().items_center().justify_center()
+                .child(spinner_opt(id, 11.5, Rgba { a: 0.22, ..color }, color, reduced_motion))
+                .into_any_element()
+        }
+        AvatarBadge::Done(id, settled) => {
+            let fg = if pal.is_light { white } else { pal.canvas_bg };
+            let chk = div().size(px(16.)).rounded(px(8.)).bg(pal.ok)
+                .border(px(2.)).border_color(ring_bg)
+                .flex().items_center().justify_center()
+                .child(icons::icon("check", 8.5, fg)).into_any_element();
+            let anim = if settled { chk } else { animate_one_shot_settle(id, chk, 2.0, reduced_motion) };
+            div().absolute().right(px(-2.)).bottom(px(-2.)).child(anim).into_any_element()
+        }
+    };
+    div().relative().size(px(size_px)).flex_shrink_0().child(base).child(badge_el).into_any_element()
 }
 
 pub fn avatar_with_status(avatar_id: Option<&str>, size_px: f32, status: &str, ring_bg: Rgba, pal: &Palette) -> AnyElement {
@@ -278,7 +386,7 @@ impl AppState {
         masked: bool, height: f32, window: &mut Window, cx: &mut Context<Self>,
     ) -> AnyElement {
         let entity = self.single_input(key, default_value, placeholder, masked, window, cx);
-        render_input_ref(&InputRef::Single(entity), theme::palette(self.theme), height)
+        render_input_ref(&InputRef::Single(entity), &theme::palette(self.theme), height)
     }
 
     pub fn textarea_widget(

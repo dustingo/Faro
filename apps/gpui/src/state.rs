@@ -33,7 +33,7 @@ impl InputRef {
 
 #[derive(Debug, Clone)]
 pub enum ModelPickerTarget {
-    BotAgent { bot_id: String }, CreateAgent, BotBuilder,
+    BotAgent { bot_id: String }, BotFallbackAdd { bot_id: String }, CreateAgent, BotBuilder,
     FollowUp { run_id: i64, submit_question: Option<String> }, TerminalModel { run_id: i64 },
 }
 
@@ -200,6 +200,18 @@ pub struct AppState {
     pub pending_snapshot: Option<(u64, String, i64, CenterMode)>,
     pub compare_trend_samples: Vec<(String, i64, String)>, pub pending_run_menu: Option<(u64, String, i64, f32, f32)>,
     pub execution_details_open: bool, pub history_modal_open: bool, pub history_selected_bot: Option<String>,
+    pub chart_table_modes: HashSet<String>,
+    pub overview_tab: u8,
+    pub usage_stats: faro_core::db::UsageStats,
+    pub custom_themes: Vec<crate::theme::LoadedCustomTheme>,
+    pub themes_sig: Vec<(String, u64, u128)>,
+    pub pinned_metric_series: HashMap<(String, String), faro_core::db::MetricSeries>,
+    pub pin_metric_picker_open: bool,
+    pub pin_metric_bot_id: Option<String>,
+    pub bot_metric_keys_cache: HashMap<String, Vec<String>>,
+    pub expanded_inbox_groups: HashSet<String>,
+    pub expanded_inbox_groups_rev: u64,
+    pub pending_approvals: Vec<PendingChainApproval>,
     pub exec_edits: HashMap<String, ExecEditState>,
     pub pending_focus_terminal: bool, pub pending_focus_root: bool,
     pub pending_focus_palette: bool, pub pending_focus_model_picker: bool,
@@ -219,9 +231,21 @@ impl Focusable for AppState { fn focus_handle(&self, _: &gpui::App) -> FocusHand
 impl AppState {
     pub fn new(window: &mut Window, cx: &mut Context<Self>, bridge: Bridge, rx: async_channel::Receiver<BridgeEvent>, prefs: GuiPrefs) -> Self {
         let paths = bridge.paths.clone();
-        let theme = prefs.theme.as_deref().and_then(crate::theme::ThemeKind::from_str).unwrap_or_else(|| {
+        let mut theme = prefs.theme.as_deref().and_then(crate::theme::ThemeKind::from_str).unwrap_or_else(|| {
             if window.appearance() == gpui::WindowAppearance::Light { crate::theme::ThemeKind::Light } else { crate::theme::ThemeKind::Dark }
         });
+        let (custom_themes, _) = crate::theme::load_custom_themes(&paths.data_dir);
+        let themes_sig = crate::theme::themes_dir_signature(&paths.data_dir);
+        if let Some(cid) = prefs.custom_theme.as_deref() {
+            if let Some(ct) = custom_themes.iter().find(|t| t.id == cid) {
+                theme = ct.base;
+                crate::theme::apply_custom_theme(Some(ct.palette));
+            } else {
+                crate::theme::apply_custom_theme(None);
+            }
+        } else {
+            crate::theme::apply_custom_theme(None);
+        }
         let language = prefs.language.as_deref().map(UiLanguage::from_code).unwrap_or(UiLanguage::Zh);
         let inspector_width = if (280.0..=640.0).contains(&prefs.inspector_width) { prefs.inspector_width } else { 344.0 };
         let follow_up_split_ratio = if (0.25..=0.72).contains(&prefs.follow_up_split_ratio) { prefs.follow_up_split_ratio } else { 0.40 };
@@ -275,6 +299,18 @@ impl AppState {
             follow_up_sent_question: String::new(), pending_snapshot: None,
             compare_trend_samples: Vec::new(), pending_run_menu: None,
             execution_details_open: false, history_modal_open: false, history_selected_bot: None,
+            chart_table_modes: HashSet::new(),
+            overview_tab: 0,
+            usage_stats: Default::default(),
+            custom_themes,
+            themes_sig,
+            pinned_metric_series: HashMap::new(),
+            pin_metric_picker_open: false,
+            pin_metric_bot_id: None,
+            bot_metric_keys_cache: HashMap::new(),
+            expanded_inbox_groups: HashSet::new(),
+            expanded_inbox_groups_rev: 0,
+            pending_approvals: Vec::new(),
             exec_edits: HashMap::new(), pending_focus_terminal: false, pending_focus_root: false,
             pending_focus_palette: false, pending_focus_model_picker: false,
             model_picker_focus: cx.focus_handle(),
@@ -287,7 +323,20 @@ impl AppState {
             update_install: UpdateInstallState::Idle, update_cancel: None, update_request_id: 0,
             activity_wake_tx, toast_wake_tx,
         };
-        crate::ui::sync_component_theme(crate::theme::palette(state.theme), state.theme, cx);
+        crate::ui::sync_component_theme(&crate::theme::palette(state.theme), state.theme, cx);
+
+        let watch_dir = state.paths.data_dir.clone();
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(Duration::from_secs(2)).await;
+            let wd = watch_dir.clone();
+            let sig = cx.background_executor().spawn(async move { crate::theme::themes_dir_signature(&wd) }).await;
+            let ok = this.update(cx, |this, cx| {
+                if sig != this.themes_sig {
+                    this.reload_custom_themes(false, cx);
+                }
+            });
+            if ok.is_err() { break; }
+        }).detach();
 
         cx.spawn(async move |this, cx| {
             let elig = cx.background_executor().spawn(async { faro_core::updater::inspect_current_app() }).await;
@@ -486,7 +535,7 @@ impl AppState {
                 self.bridge.refresh_entries();
             }
             BridgeEvent::BotDeleted(Err(err)) => self.toast(err),
-            BridgeEvent::BotRunFinished { bot_id, result } => { self.handle_bot_run_finished(&bot_id, result, cx); self.touch_data(); }
+            BridgeEvent::BotRunFinished { bot_id, result } => { self.handle_bot_run_finished(&bot_id, result, cx); self.refresh_pinned_metrics(); self.touch_data(); }
             BridgeEvent::Progress(ev) => {
                 let bot_id = ev.bot_id.clone();
                 let was_running = self.running_bots.contains(&bot_id);
@@ -495,7 +544,20 @@ impl AppState {
                 if effects.sync_tray { self.touch_data(); }
             }
             BridgeEvent::Chain(ev) => { self.handle_chain_event(ev, cx); self.touch_data(); }
-            BridgeEvent::SchedulerTick { .. } => self.bridge.bootstrap(),
+            BridgeEvent::SchedulerTick { event, schedule_id, error, .. } => {
+                if matches!(event.as_str(), "schedule_auto_paused" | "schedule_ended") {
+                    let sname = schedule_id.as_deref()
+                        .and_then(|sid| self.schedules.iter().find(|s| s.id == sid).map(|s| s.name.as_str()))
+                        .unwrap_or("定时计划");
+                    let reason = error.unwrap_or_else(|| if event == "schedule_ended" { "已到达截止时间".into() } else { "连续失败已自动暂停".into() });
+                    let msg = format!("{sname} · {reason}");
+                    self.toast(msg.clone());
+                    if self.prefs.notices != "off" {
+                        self.bridge.notify_desktop(msg);
+                    }
+                }
+                self.bridge.bootstrap();
+            }
             BridgeEvent::AgentClis(result) => {
                 effects.sync_tray = false;
                 self.probing_agent_clis = false;
@@ -701,6 +763,7 @@ impl AppState {
                 self.bots = payload.bots; self.schedules = payload.schedules;
                 self.status = Some(payload.status); self.scheduler = Some(payload.scheduler);
                 for run in payload.runs { self.latest_runs.insert(run.bot_id.clone(), run); }
+                self.refresh_pinned_metrics();
                 self.touch_data(); self.bridge.refresh_entries();
             }
             BridgeEvent::ScheduleExecuted(Err(err)) => self.toast(format!("{}：{err}", t_en(self.language, "执行失败", "Execution failed"))),
@@ -807,9 +870,69 @@ impl AppState {
                 self.update_cancel = None; self.update_install = UpdateInstallState::Applying;
                 self.prefs.save(&self.paths.data_dir); cx.quit();
             }
+            BridgeEvent::MetricSeriesLoaded(Ok(list)) => {
+                effects.sync_tray = false;
+                for s in list {
+                    self.pinned_metric_series.insert((s.bot_id.clone(), s.metric_key.clone()), s);
+                }
+                self.touch_data();
+            }
+            BridgeEvent::MetricSeriesLoaded(Err(_)) => { effects.sync_tray = false; }
+            BridgeEvent::BotMetricKeysLoaded { bot_id, keys } => {
+                effects.sync_tray = false;
+                self.bot_metric_keys_cache.insert(bot_id, keys);
+            }
+            BridgeEvent::FallbackBulkApplied(Ok((count, bots))) => {
+                self.bots = bots; self.touch_data();
+                self.toast(if self.language == UiLanguage::En {
+                    format!("Copied backup models to {count} matching Bot(s)")
+                } else {
+                    format!("已将备用模型套用到 {count} 个同主模型 Bot")
+                });
+            }
+            BridgeEvent::FallbackBulkApplied(Err(err)) => {
+                self.toast(format!("{}：{err}", t_en(self.language, "批量套用失败", "Bulk apply failed")));
+            }
+            BridgeEvent::ChainApprovalActionFinished { approved, result } => {
+                match result {
+                    Ok(n) => {
+                        self.toast(if approved {
+                            if self.language == UiLanguage::En { format!("Approved & executed ({n} run(s))") } else { format!("已批准并执行（共 {n} 次运行）") }
+                        } else {
+                            t_en(self.language, "已拒绝此次交棒请求", "Handoff request rejected")
+                        });
+                    }
+                    Err(err) => self.toast(format!("{}：{err}", t_en(self.language, "审批处理失败", "Approval failed"))),
+                }
+                self.bridge.bootstrap();
+            }
             BridgeEvent::Toast(msg) => { effects.sync_tray = false; self.toast(msg); }
         }
         effects
+    }
+
+    pub fn refresh_pinned_metrics(&self) {
+        if self.prefs.pinned_metrics.is_empty() { return; }
+        let items = self.prefs.pinned_metrics.iter().map(|c| (c.bot_id.clone(), c.metric_key.clone())).collect();
+        self.bridge.load_metric_series(items);
+    }
+
+    pub fn pin_metric(&mut self, bot_id: String, metric_key: String, label: String, cx: &mut Context<Self>) {
+        if !self.prefs.pinned_metrics.iter().any(|c| c.bot_id == bot_id && c.metric_key == metric_key) {
+            self.prefs.pinned_metrics.push(crate::prefs::PinnedMetricCard { bot_id, metric_key, label });
+            self.prefs.save(&self.paths.data_dir);
+            self.refresh_pinned_metrics();
+            self.toast(t_en(self.language, "已置顶到指标看板", "Pinned to metrics board"));
+        }
+        cx.notify();
+    }
+
+    pub fn unpin_metric(&mut self, bot_id: &str, metric_key: &str, cx: &mut Context<Self>) {
+        self.prefs.pinned_metrics.retain(|c| !(c.bot_id == bot_id && c.metric_key == metric_key));
+        self.prefs.save(&self.paths.data_dir);
+        self.pinned_metric_series.remove(&(bot_id.to_string(), metric_key.to_string()));
+        self.touch_data();
+        cx.notify();
     }
 
     pub fn apply_bootstrap(&mut self, boot: BootstrapPayload, cx: &mut Context<Self>) {
@@ -820,9 +943,12 @@ impl AppState {
         self.latest_runs = merge_bootstrap_runs(&self.latest_runs, boot.latest_runs, &bot_ids);
         self.entries = boot.entries;
         self.status = Some(boot.status); self.overview_stats = Some(boot.overview_stats);
+        self.usage_stats = boot.usage_stats;
         self.storage_stats = boot.storage_stats; self.scheduler = Some(boot.scheduler);
         self.reports_dir = boot.reports_dir;
+        self.pending_approvals = boot.pending_approvals;
         self.sync_running_bots(&boot.running_bot_ids);
+        self.refresh_pinned_metrics();
         self.touch_data();
         if let CenterMode::Bot { bot_id } = self.center.clone() {
             if !self.bots.iter().any(|b| b.id == bot_id) {
@@ -885,6 +1011,45 @@ impl AppState {
     pub fn set_theme(&mut self, theme: crate::theme::ThemeKind) {
         self.theme = theme; self.prefs.theme = Some(theme.as_str().into()); self.save_prefs();
         crate::tray::sync_window_appearance(theme);
+    }
+    pub fn select_builtin_theme(&mut self, kind: crate::theme::ThemeKind, cx: &mut Context<Self>) {
+        self.prefs.custom_theme = None;
+        crate::theme::apply_custom_theme(None);
+        self.set_theme(kind);
+        crate::ui::sync_component_theme(&crate::theme::palette(kind), kind, cx);
+        cx.notify();
+    }
+    pub fn select_custom_theme(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(ct) = self.custom_themes.iter().find(|t| t.id == id).cloned() else { return };
+        self.prefs.custom_theme = Some(ct.id);
+        self.theme = ct.base;
+        self.prefs.theme = Some(ct.base.as_str().into());
+        self.save_prefs();
+        crate::tray::sync_window_appearance(ct.base);
+        crate::theme::apply_custom_theme(Some(ct.palette));
+        crate::ui::sync_component_theme(&crate::theme::palette(self.theme), self.theme, cx);
+        cx.notify();
+    }
+    pub fn reload_custom_themes(&mut self, notify_errors: bool, cx: &mut Context<Self>) {
+        let (themes, warnings) = crate::theme::load_custom_themes(&self.paths.data_dir);
+        self.themes_sig = crate::theme::themes_dir_signature(&self.paths.data_dir);
+        self.custom_themes = themes;
+        if let Some(cid) = self.prefs.custom_theme.clone() {
+            if let Some(ct) = self.custom_themes.iter().find(|t| t.id == cid).cloned() {
+                self.theme = ct.base;
+                crate::theme::apply_custom_theme(Some(ct.palette));
+                crate::tray::sync_window_appearance(ct.base);
+            } else {
+                self.prefs.custom_theme = None;
+                self.save_prefs();
+                crate::theme::apply_custom_theme(None);
+            }
+        }
+        crate::ui::sync_component_theme(&crate::theme::palette(self.theme), self.theme, cx);
+        if notify_errors && !warnings.is_empty() {
+            self.toast(format!("{}：{}", t_en(self.language, "部分主题 JSON 无效", "Some theme JSON failed"), warnings[0]));
+        }
+        cx.notify();
     }
     pub fn set_language(&mut self, lang: UiLanguage) {
         self.language = lang; self.prefs.language = Some(lang.as_str().into()); self.save_prefs(); self.touch_data();

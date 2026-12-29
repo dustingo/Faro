@@ -616,6 +616,7 @@ fn dst_seeded_30day_scheduler_no_duplicate_fires() {
         last_run_date: None,
         last_status: None,
         next_run_at: String::new(),
+        ..Default::default()
     };
 
     let mut fired_slots = BTreeSet::new();
@@ -657,6 +658,7 @@ async fn dst_chain_busy_child_emits_only_handoff_skipped() {
             enabled: true,
             upstream_bot_id: "up".into(),
             when: "always".into(),
+            ..Default::default()
         }),
         ..BotConfig::default()
     };
@@ -709,19 +711,20 @@ fn prop_chain_self_link_cycle_and_total_depth_rejected() {
             enabled: true,
             upstream_bot_id: "a".into(),
             when: "always".into(),
+            ..Default::default()
         }),
     );
     // Self-link & 2-cycle rejected
     assert!(validate_chain_trigger_in_map(
         &map,
         "a",
-        &ChainTrigger { enabled: true, upstream_bot_id: "a".into(), when: "always".into() }
+        &ChainTrigger { enabled: true, upstream_bot_id: "a".into(), when: "always".into(), ..Default::default() }
     )
     .is_err());
     assert!(validate_chain_trigger_in_map(
         &map,
         "a",
-        &ChainTrigger { enabled: true, upstream_bot_id: "b".into(), when: "always".into() }
+        &ChainTrigger { enabled: true, upstream_bot_id: "b".into(), when: "always".into(), ..Default::default() }
     )
     .is_err());
 
@@ -738,6 +741,7 @@ fn prop_chain_self_link_cycle_and_total_depth_rejected() {
                 enabled: true,
                 upstream_bot_id: format!("b{}", i - 1),
                 when: "always".into(),
+                ..Default::default()
             }),
         );
     }
@@ -745,7 +749,7 @@ fn prop_chain_self_link_cycle_and_total_depth_rejected() {
         validate_chain_trigger_in_map(
             &deep,
             "b0",
-            &ChainTrigger { enabled: true, upstream_bot_id: "root0".into(), when: "always".into() }
+            &ChainTrigger { enabled: true, upstream_bot_id: "root0".into(), when: "always".into(), ..Default::default() }
         )
         .is_err(),
         "INV-CHAIN-01: attaching root of depth-5 subtree under another node must be rejected"
@@ -792,7 +796,7 @@ fn counterexample_regressions_all_fixed() {
     let tmp = tempfile::tempdir().unwrap();
     let db = Database::open(tmp.path().join("cx.db")).unwrap();
     db.upsert_bot("up", "Up", "", "cli_task", true, &BotConfig::default(), "2026-12-25T00:00:00+08:00").unwrap();
-    let down_cfg = BotConfig { chain_trigger: Some(ChainTrigger { enabled: true, upstream_bot_id: "up".into(), when: "always".into() }), ..BotConfig::default() };
+    let down_cfg = BotConfig { chain_trigger: Some(ChainTrigger { enabled: true, upstream_bot_id: "up".into(), when: "always".into(), ..Default::default() }), ..BotConfig::default() };
     db.upsert_bot("down", "Down", "", "cli_task", true, &down_cfg, "2026-12-25T00:00:00+08:00").unwrap();
     db.delete_bot("up", "2026-12-25T01:00:00+08:00").unwrap();
     let down_after = db.get_bot("down").unwrap().unwrap();

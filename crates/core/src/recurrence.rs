@@ -1,11 +1,58 @@
 //! Extended schedules use a minute-specific occurrence key. Existing weekly
 //! schedules keep their date keys and the original catch-up semantics.
-use crate::models::ScheduleRecord;
+use crate::models::{SchedulePolicy, ScheduleRecord};
 use anyhow::{ensure, Result};
-use chrono::{DateTime, Datelike, Duration, FixedOffset, NaiveDateTime, TimeZone, Timelike};
+use chrono::{DateTime, Datelike, Duration, FixedOffset, NaiveDate, NaiveDateTime, TimeZone, Timelike};
 
 type Time = DateTime<FixedOffset>;
 enum Rule { Interval(i64), Once(NaiveDateTime), Calendar(Vec<Vec<u32>>, bool) }
+
+pub fn parse_hhmm(raw: &str) -> Option<(u32, u32)> {
+    let (hs, ms) = raw.trim().split_once(':')?;
+    if hs.is_empty() || ms.is_empty() || hs.len() > 2 || ms.len() > 2 { return None; }
+    let (h, m) = (hs.parse::<u32>().ok()?, ms.parse::<u32>().ok()?);
+    (h <= 23 && m <= 59).then_some((h, m))
+}
+
+pub fn time_in_active_window(hour: u32, minute: u32, start: Option<&str>, end: Option<&str>) -> bool {
+    let (Some(s), Some(e)) = (start.map(str::trim).filter(|v| !v.is_empty()), end.map(str::trim).filter(|v| !v.is_empty())) else {
+        return true;
+    };
+    let (Some((sh, sm)), Some((eh, em))) = (parse_hhmm(s), parse_hhmm(e)) else {
+        return true;
+    };
+    let cur = hour * 60 + minute;
+    let lo = sh * 60 + sm;
+    let hi = eh * 60 + em;
+    if lo <= hi { cur >= lo && cur <= hi } else { cur >= lo || cur <= hi }
+}
+
+pub fn parse_ends_at(raw: &str, tz: FixedOffset) -> Option<DateTime<FixedOffset>> {
+    let t = raw.trim();
+    if t.is_empty() { return None; }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(t) { return Some(dt.with_timezone(&tz)); }
+    for fmt in ["%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S"] {
+        if let Ok(ndt) = NaiveDateTime::parse_from_str(t, fmt) {
+            return tz.from_local_datetime(&ndt).single();
+        }
+    }
+    if let Ok(d) = NaiveDate::parse_from_str(t, "%Y-%m-%d") {
+        return tz.from_local_datetime(&d.and_hms_opt(23, 59, 59)?).single();
+    }
+    None
+}
+
+pub fn estimate_runs_per_day(interval_mins: u32, start: Option<&str>, end: Option<&str>) -> Option<u32> {
+    if interval_mins == 0 { return None; }
+    let (Some(s), Some(e)) = (start.map(str::trim).filter(|v| !v.is_empty()), end.map(str::trim).filter(|v| !v.is_empty())) else {
+        return Some((1440 / interval_mins).max(1));
+    };
+    let ((sh, sm), (eh, em)) = (parse_hhmm(s)?, parse_hhmm(e)?);
+    let lo = sh * 60 + sm;
+    let hi = eh * 60 + em;
+    let span = if lo <= hi { hi - lo } else { 1440 - lo + hi };
+    Some((span / interval_mins) + 1)
+}
 
 fn field(expr: &str, min: u32, max: u32) -> Result<Vec<u32>> {
     let mut values = Vec::new();
@@ -58,7 +105,7 @@ fn parse_record(s: &ScheduleRecord) -> Option<(Time, Rule)> {
 }
 
 impl Rule {
-    fn next(&self, after: Time, anchor: Time) -> Option<Time> {
+    fn next_in_window(&self, after: Time, anchor: Time, w_start: Option<&str>, w_end: Option<&str>) -> Option<Time> {
         let tz = *after.offset();
         match self {
             Self::Once(t) => tz.from_local_datetime(t).single().filter(|t| *t > after),
@@ -66,7 +113,28 @@ impl Rule {
                 let start = snap(anchor);
                 let steps = ((after - start).num_minutes().max(0) / n).checked_add(1)?;
                 // Normalize output offset to `after`'s offset (fixes INV-SCHED-01) & checked math (INV-SCHED-02).
-                Some((start + Duration::minutes(steps.checked_mul(*n)?)).with_timezone(&tz))
+                let mut cand = (start + Duration::minutes(steps.checked_mul(*n)?)).with_timezone(&tz);
+                let ws = w_start.map(str::trim).filter(|v| !v.is_empty());
+                let we = w_end.map(str::trim).filter(|v| !v.is_empty());
+                let (Some((sh, sm)), Some((eh, em))) = (ws.and_then(parse_hhmm), we.and_then(parse_hhmm)) else {
+                    return Some(cand);
+                };
+                let lo = sh * 60 + sm;
+                let hi = eh * 60 + em;
+                for _ in 0..368 {
+                    if (cand - after).num_days() > 366 { return None; }
+                    if time_in_active_window(cand.hour(), cand.minute(), ws, we) {
+                        return Some(cand);
+                    }
+                    let cur_mins = cand.hour() * 60 + cand.minute();
+                    let next_day = if lo <= hi && cur_mins > hi { cand.date_naive() + Duration::days(1) } else { cand.date_naive() };
+                    let target_dt = tz.from_local_datetime(&next_day.and_hms_opt(sh, sm, 0)?).single()?;
+                    let delta = (target_dt - start).num_minutes().max(0);
+                    let k = (delta + *n - 1) / *n;
+                    let jumped = (start + Duration::minutes(k.checked_mul(*n)?)).with_timezone(&tz);
+                    cand = if jumped > cand { jumped } else { (cand + Duration::minutes(*n)).with_timezone(&tz) };
+                }
+                None
             }
             Self::Calendar(f, either) => {
                 for offset in 0..=366 * 9 {
@@ -81,6 +149,7 @@ impl Rule {
                         if offset == 0 && hour < after.hour() { continue; }
                         for &minute in &f[0] {
                             if offset == 0 && hour == after.hour() && minute <= after.minute() { continue; }
+                            if !time_in_active_window(hour, minute, w_start, w_end) { continue; }
                             return tz.from_local_datetime(&day.and_hms_opt(hour, minute, 0)?).single();
                         }
                     }
@@ -94,31 +163,77 @@ impl Rule {
 pub fn validate(raw: &str, hour: u32, minute: u32, now: &str) -> Result<()> {
     if raw.is_empty() { return Ok(()); }
     let t = DateTime::parse_from_rfc3339(now)?;
-    ensure!(parse(raw, hour, minute)?.next(t, t).is_some(), "请设置未来时间或有效的 Cron 日期");
+    ensure!(parse(raw, hour, minute)?.next_in_window(t, t, None, None).is_some(), "请设置未来时间或有效的 Cron 日期");
+    Ok(())
+}
+
+pub fn validate_policy(raw: &str, hour: u32, minute: u32, now: &str, policy: &SchedulePolicy) -> Result<()> {
+    let t = DateTime::parse_from_rfc3339(now)?;
+    let ws = policy.active_start.as_deref().map(str::trim).filter(|v| !v.is_empty());
+    let we = policy.active_end.as_deref().map(str::trim).filter(|v| !v.is_empty());
+    ensure!(ws.is_some() == we.is_some(), "活跃时间窗需要同时填写开始和结束时间");
+    if let (Some(s), Some(e)) = (ws, we) {
+        ensure!(parse_hhmm(s).is_some(), "活跃开始时间格式无效（需 HH:MM）");
+        ensure!(parse_hhmm(e).is_some(), "活跃结束时间格式无效（需 HH:MM）");
+    }
+    ensure!(matches!(policy.missed_policy.trim(), "" | "skip" | "run_once"), "不支持的漏跑策略");
+    if let Some(ea) = policy.ends_at.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+        if !raw.starts_with("once:") {
+            let end_dt = parse_ends_at(ea, *t.offset()).ok_or_else(|| anyhow::anyhow!("截止时间格式无效（需 YYYY-MM-DD HH:MM）"))?;
+            ensure!(end_dt > t, "截止时间必须晚于当前时间");
+        }
+    }
+    if !raw.is_empty() {
+        let rule = parse(raw, hour, minute)?;
+        let next_t = rule.next_in_window(t, t, ws, we).ok_or_else(|| anyhow::anyhow!("请设置未来时间或有效的 Cron 日期"))?;
+        if let Some(ea) = policy.ends_at.as_deref().map(str::trim).filter(|v| !v.is_empty() && !raw.starts_with("once:")) {
+            if let Some(end_dt) = parse_ends_at(ea, *t.offset()) {
+                ensure!(next_t <= end_dt, "截止时间早于首次触发时间");
+            }
+        }
+    }
     Ok(())
 }
 
 pub fn next(now: Time, s: &ScheduleRecord) -> Option<Time> {
+    let tz = *now.offset();
+    let end_dt = s.ends_at.as_deref().and_then(|raw| parse_ends_at(raw, tz));
+    if end_dt.is_some_and(|e| now >= e) { return None; }
     let (anchor, rule) = parse_record(s)?;
-    rule.next(now, anchor)
+    let effective_after = match s.backoff_until.as_deref().and_then(|raw| DateTime::parse_from_rfc3339(raw).ok()).map(|d| d.with_timezone(&tz)) {
+        Some(bk) if bk > now => bk - Duration::seconds(1),
+        _ => now,
+    };
+    let cand = rule.next_in_window(effective_after, anchor, s.active_start.as_deref(), s.active_end.as_deref())?;
+    if end_dt.is_some_and(|e| cand > e) { None } else { Some(cand) }
 }
 
 pub fn due(now: Time, s: &ScheduleRecord, hours: u32) -> Option<String> {
+    let tz = *now.offset();
+    let end_dt = s.ends_at.as_deref().and_then(|raw| parse_ends_at(raw, tz));
+    if end_dt.is_some_and(|e| now >= e) { return None; }
+    if let Some(bk) = s.backoff_until.as_deref().and_then(|raw| DateTime::parse_from_rfc3339(raw).ok()) {
+        if now < bk.with_timezone(&tz) { return None; }
+    }
     let (anchor, rule) = parse_record(s)?;
-    let earliest = (snap(now) - Duration::hours(hours.min(48) as i64)).max(anchor);
+    let (ws, we) = (s.active_start.as_deref(), s.active_end.as_deref());
+    let earliest = match s.missed_policy.trim() {
+        "skip" => (snap(now) - Duration::minutes(2)).max(anchor),
+        "run_once" => (snap(now) - Duration::hours(hours.max(24).min(48) as i64)).max(anchor),
+        _ => (snap(now) - Duration::hours(hours.min(48) as i64)).max(anchor),
+    };
     // Coalesce missed ticks; never replay a backlog of side effects.
-    let mut at = rule.next(earliest - Duration::seconds(1), anchor)?;
-    if at < earliest { at = rule.next(at, anchor)?; }
+    let mut at = rule.next_in_window(earliest - Duration::seconds(1), anchor, ws, we)?;
+    if at < earliest { at = rule.next_in_window(at, anchor, ws, we)?; }
     if at > now { return None; }
-    if let Rule::Interval(n) = rule {
-        at += Duration::minutes((now - at).num_minutes() / n * n);
-    } else if let Rule::Calendar(..) = rule {
+    if !matches!(rule, Rule::Once(_)) {
         let mut high = snap(now);
         while high > at {
             let pivot = at + Duration::minutes((high - at).num_minutes() / 2);
-            if let Some(later) = rule.next(pivot, anchor).filter(|t| *t <= now) { at = later; } else { high = pivot; }
+            if let Some(later) = rule.next_in_window(pivot, anchor, ws, we).filter(|t| *t <= now) { at = later; } else { high = pivot; }
         }
     }
+    if end_dt.is_some_and(|e| at > e) { return None; }
     let key = at.format("%Y-%m-%dT%H:%M").to_string();
     (!s.last_run_date.as_ref().is_some_and(|last| last >= &key)).then_some(key)
 }
@@ -139,7 +254,7 @@ mod tests {
             ("once:2027-02-11T08:00", "2027-02-11T08:00:00+08:00"),
             ("cron:*/10 9-18 * * 1,2,3", "2026-12-01T11:10:00+08:00"),
         ] {
-            assert_eq!(parse(raw, 9, 0).unwrap().next(a, a), Some(t(expected)));
+            assert_eq!(parse(raw, 9, 0).unwrap().next_in_window(a, a, None, None), Some(t(expected)));
         }
         for invalid in [
             "interval:0",
@@ -150,5 +265,50 @@ mod tests {
         ] {
             assert!(validate(invalid, 9, 0, &a.to_rfc3339()).is_err());
         }
+    }
+
+    #[test]
+    fn active_window_missed_policy_and_ends_at_behave_cleanly() {
+        assert_eq!(estimate_runs_per_day(60, Some("09:00"), Some("18:00")), Some(10));
+        assert_eq!(estimate_runs_per_day(60, Some("22:00"), Some("02:00")), Some(5));
+        assert!(time_in_active_window(23, 30, Some("22:00"), Some("06:00")));
+        assert!(time_in_active_window(5, 59, Some("22:00"), Some("06:00")));
+        assert!(!time_in_active_window(12, 0, Some("22:00"), Some("06:00")));
+
+        // Daytime window jumps past 18:00 to next day 09:00 without spinning.
+        let s_day = ScheduleRecord {
+            id: "w".into(), name: "W".into(), enabled: true, hour: 9, minute: 0,
+            recurrence: "interval:60".into(), updated_at: "2026-12-01T08:00:00+08:00".into(),
+            active_start: Some("09:00".into()), active_end: Some("18:00".into()),
+            ..Default::default()
+        };
+        assert_eq!(next(t("2026-12-01T18:30:00+08:00"), &s_day), Some(t("2026-12-02T09:00:00+08:00")));
+
+        // Missed policy "skip" ignores >2m late ticks; "run_once" coalesces and fires.
+        let s_skip = ScheduleRecord {
+            missed_policy: "skip".into(),
+            recurrence: "interval:30".into(),
+            updated_at: "2026-12-01T08:00:00+08:00".into(),
+            enabled: true,
+            ..Default::default()
+        };
+        assert_eq!(due(t("2026-12-01T09:05:00+08:00"), &s_skip, 6), None);
+        assert_eq!(due(t("2026-12-01T09:01:00+08:00"), &s_skip, 6).as_deref(), Some("2026-12-01T09:00"));
+
+        let mut s_once = s_skip.clone();
+        s_once.missed_policy = "run_once".into();
+        assert_eq!(due(t("2026-12-01T09:10:00+08:00"), &s_once, 0).as_deref(), Some("2026-12-01T09:00"));
+
+        // ends_at cuts off next() and due().
+        let mut s_end = s_day.clone();
+        s_end.ends_at = Some("2026-12-01T12:00".into());
+        assert_eq!(next(t("2026-12-01T12:00:00+08:00"), &s_end), None);
+        assert_eq!(due(t("2026-12-01T12:01:00+08:00"), &s_end, 6), None);
+
+        // validate_policy rejects unpaired window or past ends_at.
+        let bad_win = SchedulePolicy { active_start: Some("09:00".into()), ..Default::default() };
+        assert!(validate_policy("interval:60", 9, 0, "2026-12-01T08:00:00+08:00", &bad_win).is_err());
+        let past_end = SchedulePolicy { ends_at: Some("2026-12-01T07:00".into()), ..Default::default() };
+        assert!(validate_policy("interval:60", 9, 0, "2026-12-01T08:00:00+08:00", &past_end).is_err());
     }
 }

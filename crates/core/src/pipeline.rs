@@ -94,6 +94,11 @@ pub(crate) async fn run_locked_bot(
 ) -> Result<BotRunRecord> {
     let rec = crate::bots::dispatch_bot_run(db, paths, bot_id, opts).await?;
     if !opts.dry_run {
+        if rec.status == "ok" && opts.trigger_type == "manual" {
+            let now_iso = format_local_sec(local_now());
+            let _ = db.clear_schedule_failure_streaks_for_bot(bot_id);
+            let _ = db.auto_resume_auth_paused_schedules_for_bot(bot_id, &now_iso);
+        }
         if let Ok(settings) = db.get_settings() {
             if settings.max_runs_per_bot > 0 { let _ = db.prune_bot_runs(bot_id, settings.max_runs_per_bot); }
             if settings.retention_days > 0 {
