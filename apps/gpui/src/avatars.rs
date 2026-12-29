@@ -13,6 +13,8 @@ pub struct CrewAvatarDef {
     pub label: &'static str,
     pub label_en: &'static str,
     pub bg_hex: &'static str,
+    pub eye_y: f32,
+    pub eye_gap: f32,
     pub png_bytes: &'static [u8],
 }
 
@@ -22,6 +24,8 @@ pub const CREW_AVATARS: &[CrewAvatarDef] = &[
         label: "守夜人",
         label_en: "Keeper",
         bg_hex: "#3B93F7",
+        eye_y: 0.472,
+        eye_gap: 0.122,
         png_bytes: include_bytes!("../assets/avatars/ink-blue.png"),
     },
     CrewAvatarDef {
@@ -29,6 +33,8 @@ pub const CREW_AVATARS: &[CrewAvatarDef] = &[
         label: "巡检员",
         label_en: "Scout",
         bg_hex: "#F88628",
+        eye_y: 0.464,
+        eye_gap: 0.123,
         png_bytes: include_bytes!("../assets/avatars/warm-terracotta.png"),
     },
     CrewAvatarDef {
@@ -36,6 +42,8 @@ pub const CREW_AVATARS: &[CrewAvatarDef] = &[
         label: "值班工程师",
         label_en: "Engineer",
         bg_hex: "#9364F5",
+        eye_y: 0.497,
+        eye_gap: 0.118,
         png_bytes: include_bytes!("../assets/avatars/silver-lilac.png"),
     },
     CrewAvatarDef {
@@ -43,6 +51,8 @@ pub const CREW_AVATARS: &[CrewAvatarDef] = &[
         label: "分析师",
         label_en: "Analyst",
         bg_hex: "#38D49E",
+        eye_y: 0.471,
+        eye_gap: 0.146,
         png_bytes: include_bytes!("../assets/avatars/teal-night.png"),
     },
     CrewAvatarDef {
@@ -50,6 +60,8 @@ pub const CREW_AVATARS: &[CrewAvatarDef] = &[
         label: "记录官",
         label_en: "Chronicler",
         bg_hex: "#F2608C",
+        eye_y: 0.434,
+        eye_gap: 0.126,
         png_bytes: include_bytes!("../assets/avatars/rose-noon.png"),
     },
     CrewAvatarDef {
@@ -57,6 +69,8 @@ pub const CREW_AVATARS: &[CrewAvatarDef] = &[
         label: "发布员",
         label_en: "Shipper",
         bg_hex: "#F5B62C",
+        eye_y: 0.494,
+        eye_gap: 0.120,
         png_bytes: include_bytes!("../assets/avatars/golden-hour.png"),
     },
     CrewAvatarDef {
@@ -64,6 +78,8 @@ pub const CREW_AVATARS: &[CrewAvatarDef] = &[
         label: "护航员",
         label_en: "Warden",
         bg_hex: "#70C858",
+        eye_y: 0.473,
+        eye_gap: 0.126,
         png_bytes: include_bytes!("../assets/avatars/soft-sage.png"),
     },
     CrewAvatarDef {
@@ -71,6 +87,8 @@ pub const CREW_AVATARS: &[CrewAvatarDef] = &[
         label: "调度员",
         label_en: "Coordinator",
         bg_hex: "#C55DE6",
+        eye_y: 0.457,
+        eye_gap: 0.129,
         png_bytes: include_bytes!("../assets/avatars/plum-dusk.png"),
     },
 ];

@@ -240,7 +240,7 @@ fn build_status_card(pal: &Palette, lang: UiLanguage, totals: &DayStats, recent_
             .child(div().font_family(theme::mono_font()).text_size(px(11.5)).text_color(pal.ink_secondary).child(share)))
 }
 
-fn render_bot_card(pulse: &BotPulse, pal: &Palette, lang: UiLanguage, width: f32, reduced_motion: bool, cx: &mut Context<AppState>) -> AnyElement {
+fn render_bot_card(pulse: &BotPulse, pal: &Palette, lang: UiLanguage, width: f32, reduced_motion: bool, is_waiting: bool, hover_nonce: Option<u64>, cx: &mut Context<AppState>) -> AnyElement {
     let (pill_label, pill_fg, pill_bg) = if pulse.running { (t_en(lang, "运行中", "Running"), pal.sky, pal.sky_tint) }
         else if !pulse.bot.enabled { (t_en(lang, "已暂停", "Paused"), pal.ink_muted, pal.pill_bg) }
         else if let Some(s) = pulse.latest_status.as_deref() { let (fg, bg) = status_colors(s, pal); (run_status_label(lang, s), fg, bg) }
@@ -254,13 +254,25 @@ fn render_bot_card(pulse: &BotPulse, pal: &Palette, lang: UiLanguage, width: f32
         else if lang == UiLanguage::En { format!("{} total", pulse.total_runs) } else { format!("累计 {} 次", pulse.total_runs) };
     let focus_badge = (pulse.latest_focus > 0).then(|| ui::badge_pill(if lang == UiLanguage::En { format!("{} flagged", pulse.latest_focus) } else { format!("{} 项关注", pulse.latest_focus) }, pal.amber_tint, pal.amber).text_size(px(11.)));
     let bid = pulse.bot.id.clone();
+    let av_mood = if pulse.running { ui::AvatarMood::Working }
+        else if is_waiting { ui::AvatarMood::Waiting }
+        else if !pulse.bot.enabled { ui::AvatarMood::Paused }
+        else { ui::AvatarMood::Idle };
+    let ov_hk = format!("overview:{}", pulse.bot.id);
+    let ov_hk_ev = ov_hk;
     ui::vstack(12.).id(SharedString::from(format!("overview-bot-{bid}"))).w(px(width)).p(px(14.)).rounded(px(14.))
         .border_1().border_color(pal.hairline).bg(pal.well_bg).cursor_pointer()
         .when(!pulse.bot.enabled && !pulse.running, |el| el.opacity(0.82))
         .hover(move |s| s.bg(pal.hover_bg).border_color(pal.hairline_strong))
         .on_click(cx.listener(move |this, _, _, cx| this.show_bot(&bid, None, cx)))
         .child(ui::hstack(10.)
-            .child(ui::avatar((!pulse.bot.config.avatar.is_empty()).then_some(pulse.bot.config.avatar.as_str()), 36.))
+            .child(div().id(SharedString::from(format!("ov-av-hit-{}", pulse.bot.id))).flex_shrink_0()
+                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| this.trigger_avatar_hover(&ov_hk_ev, *hovered, cx)))
+                .child(ui::animated_avatar(
+                    format!("ov-av-{}", pulse.bot.id),
+                    (!pulse.bot.config.avatar.is_empty()).then_some(pulse.bot.config.avatar.as_str()),
+                    36., av_mood, pal, reduced_motion, hover_nonce,
+                )))
             .child(ui::vstack(2.).flex_1().min_w(px(0.))
                 .child(div().truncate().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(pal.ink).child(pulse.bot.name.clone()))
                 .child(div().text_size(px(11.5)).text_color(pal.ink_muted).child(subtitle)))
@@ -344,7 +356,11 @@ pub fn render_overview(app: &mut AppState, window: &mut Window, cx: &mut Context
     let card_w = ((inner_w - gap * (cols - 1.0)) / cols).floor().max(220.0);
     let mut cards = div().flex().flex_wrap().gap(px(gap)).w_full();
     if data.pulses.is_empty() { cards = cards.child(div().w_full().py(px(24.)).text_center().text_size(px(13.)).text_color(pal.ink_muted).child(t_en(lang, "还没有 Bot", "No Bots yet"))); }
-    else { for p in &data.pulses { cards = cards.child(render_bot_card(p, &pal, lang, card_w, app.reduced_motion, cx)); } }
+    else { for p in &data.pulses {
+        let is_wait = app.pending_approvals.iter().any(|a| a.child_bot_id == p.bot.id);
+        let h_nonce = app.avatar_hover_bounce.get(&format!("overview:{}", p.bot.id)).copied();
+        cards = cards.child(render_bot_card(p, &pal, lang, card_w, app.reduced_motion, is_wait, h_nonce, cx));
+    } }
     let usage_el = (app.usage_stats.total_runs > 0).then(|| render_usage_section(app, &pal, inner_w, cx));
     page.child(kpis).child(charts).child(ui::vstack(10.).w_full()
         .child(ui::vstack(2.)

@@ -73,10 +73,17 @@ fn empty_state(
             .on_click(cx.listener(move |this, _, _, cx| this.edit_task_or_inspector(&bot_for_edit, cx))),
     );
     let avatar_id = (!bot.config.avatar.is_empty()).then_some(bot.config.avatar.as_str());
+    let empty_mood = if !bot.enabled { ui::AvatarMood::Paused } else { ui::AvatarMood::Idle };
+    let empty_hk = format!("empty:{}", bot.id);
+    let empty_nonce = app.avatar_hover_bounce.get(&empty_hk).copied();
+    let empty_hk_ev = empty_hk;
     content_wrap(
         ui::vstack(0.).items_center().justify_center().min_h(px(430.)).py(px(42.)).text_center()
-            .child(div().size(px(72.)).rounded(px(20.)).border_1().border_color(pal.hairline)
-                .bg(pal.well_bg).flex().items_center().justify_center().child(ui::avatar(avatar_id, 44.)))
+            .child(div().id(SharedString::from(format!("empty-av-{}", bot.id)))
+                .size(px(72.)).rounded(px(20.)).border_1().border_color(pal.hairline)
+                .bg(pal.well_bg).flex().items_center().justify_center()
+                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| this.trigger_avatar_hover(&empty_hk_ev, *hovered, cx)))
+                .child(ui::animated_avatar(format!("empty-av-anim-{}", bot.id), avatar_id, 44., empty_mood, pal, app.reduced_motion, empty_nonce)))
             .child(div().mt(px(18.)).text_size(px(20.)).font_weight(FontWeight::SEMIBOLD).text_color(pal.ink).child(title))
             .child(div().mt(px(6.)).max_w(px(390.)).text_size(px(14.)).line_height(px(24.)).text_color(pal.ink_secondary).child(message))
             .child(div().mt(px(10.)).text_size(px(13.)).text_color(pal.ink_muted).child(status))
@@ -397,12 +404,24 @@ fn render_progress(app: &mut AppState, bot: &BotRecord, chain_banner: AnyElement
             .into_any_element()
     };
 
+    let is_relay_target = app.node_pulse.get(&bot.id).is_some_and(|p| p.phase == "receiving")
+        || app.active_relays.values().any(|r| r.to_bot_id == bot.id && matches!(r.phase.as_str(), "relaying" | "streaming"));
+    let hero_mood = if is_relay_target { ui::AvatarMood::Relaying } else { ui::AvatarMood::Working };
+    let hero_av = ui::animated_avatar(
+        format!("run-hero-av-{}", bot.id),
+        (!bot.config.avatar.is_empty()).then_some(bot.config.avatar.as_str()),
+        48., hero_mood, pal, app.reduced_motion, None,
+    );
+    let dots_pill = div().px(px(7.)).py(px(4.)).rounded(px(99.)).bg(pal.sheet_elevated)
+        .border_1().border_color(pal.hairline)
+        .child(ui::plush_thinking_dots(format!("run-hero-dots-{}", bot.id), 5.5, app.reduced_motion));
     content_wrap(
         ui::vstack(0.).w_full().child(chain_banner).child(
             ui::vstack(0.).mt(px(6.)).p(px(20.)).rounded(px(12.)).border_1().border_color(pal.hairline_strong).bg(pal.well_bg)
-                .child(ui::hstack(8.)
-                    .child(ui::spinner_opt(SharedString::from(format!("bot-run-spinner-{}", bot.id)), 14., pal.hairline_strong, pal.sky, app.reduced_motion))
+                .child(ui::hstack(12.)
+                    .child(hero_av)
                     .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(pal.ink).child(progress_phase_label(lang, step_idx)))
+                    .child(dots_pill)
                     .child(ui::mono_pill(elapsed, pal, None))
                     .child(header_actions))
                 .child(focus_bar)

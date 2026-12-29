@@ -148,6 +148,8 @@ pub struct AppState {
     pub inspector_collapsed: bool, pub inspector_width: f32, pub follow_up_split_ratio: f32,
     pub active_drag: Option<ActiveDrag>, pub bots_expanded: bool,
     pub avatar_picker: Option<AvatarPickerState>,
+    pub avatar_hover_bounce: HashMap<String, u64>,
+    pub avatar_hover_seq: u64,
     pub chain_stage_expanded: HashSet<String>,
     pub chain_stage_collapsed_live: HashSet<String>,
     pub recent_completions: HashMap<String, i64>,
@@ -264,6 +266,8 @@ impl AppState {
             inspector_collapsed: true, inspector_width, follow_up_split_ratio, active_drag: None,
             bots_expanded: true,
             avatar_picker: None,
+            avatar_hover_bounce: HashMap::new(),
+            avatar_hover_seq: 0,
             chain_stage_expanded: HashSet::new(),
             chain_stage_collapsed_live: HashSet::new(),
             recent_completions: HashMap::new(),
@@ -1055,6 +1059,17 @@ impl AppState {
         self.language = lang; self.prefs.language = Some(lang.as_str().into()); self.save_prefs(); self.touch_data();
     }
     pub fn touch_data(&mut self) { self.data_rev = self.data_rev.wrapping_add(1); }
+    pub fn trigger_avatar_hover(&mut self, key: &str, hovered: bool, cx: &mut Context<Self>) {
+        if hovered {
+            if !self.reduced_motion {
+                self.avatar_hover_seq = self.avatar_hover_seq.wrapping_add(1);
+                self.avatar_hover_bounce.insert(key.to_string(), self.avatar_hover_seq);
+                cx.notify();
+            }
+        } else if self.avatar_hover_bounce.remove(key).is_some() {
+            cx.notify();
+        }
+    }
 
     pub fn handle_drag_mouse_move(&mut self, ev: &gpui::MouseMoveEvent, cx: &mut Context<Self>) {
         let Some(drag) = self.active_drag.clone() else { return };

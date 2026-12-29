@@ -132,7 +132,7 @@ impl AppState {
                 if run_id > 0 {
                     let bid = bot_id.to_string();
                     self.recent_completions.insert(bid.clone(), run_id);
-                    delay(cx, 350, move |this, cx| {
+                    delay(cx, 950, move |this, cx| {
                         if this.recent_completions.get(&bid) == Some(&run_id) {
                             this.recent_completions.remove(&bid);
                             cx.notify();
@@ -246,7 +246,7 @@ impl AppState {
                 self.bridge.bootstrap();
                 if !failed {
                     let to_id_settle = ev.to_bot_id.clone();
-                    delay(cx, 350, move |this, cx| {
+                    delay(cx, 950, move |this, cx| {
                         if let Some(p) = this.node_pulse.get_mut(&to_id_settle).filter(|p| p.ts == now && p.phase == "done" && !p.settled) {
                             p.settled = true;
                             this.touch_data();

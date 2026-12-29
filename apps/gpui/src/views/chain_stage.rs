@@ -308,10 +308,21 @@ fn render_compact_chain_strip(
         let border = if is_active { wa(pal.sky, 0.36) } else if is_done { wa(pal.ok, 0.36) } else if is_cur { pal.hairline_strong } else { theme::clear() };
         let bg = if is_cur { pal.active_bg } else if is_active { wa(pal.sky, 0.08) } else if is_done { wa(pal.ok, 0.08) } else { theme::clear() };
         let has_approval_gate = node.config.chain_trigger.as_ref().is_some_and(|t| t.enabled && t.require_approval);
+        let is_wait_node = app.pending_approvals.iter().any(|a| a.child_bot_id == node.id);
+        let mini_mood = if matches!(pulse_phase, Some("sending" | "receiving")) { ui::AvatarMood::Relaying }
+            else if is_run { ui::AvatarMood::Working }
+            else if is_wait_node { ui::AvatarMood::Waiting }
+            else if is_done && pulse.is_some_and(|p| !p.settled) { ui::AvatarMood::Done }
+            else if !node.enabled { ui::AvatarMood::Paused }
+            else { ui::AvatarMood::Idle };
         let chip = ui::hstack(6.).id(SharedString::from(format!("mini-chain-node-{}", node.id)))
             .h(px(28.)).pl(px(5.)).pr(px(8.)).rounded(px(8.)).border_1().border_color(border).bg(bg)
             .flex_shrink_0().cursor_pointer().hover(move |s| s.bg(pal.hover_bg))
-            .child(ui::avatar((!node.config.avatar.is_empty()).then_some(node.config.avatar.as_str()), 20.))
+            .child(ui::animated_avatar(
+                format!("mini-av-{}", node.id),
+                (!node.config.avatar.is_empty()).then_some(node.config.avatar.as_str()),
+                20., mini_mood, &pal, app.reduced_motion, None,
+            ))
             .child(div().max_w(px(name_max_w)).truncate().text_size(px(12.))
                 .font_weight(if is_cur || is_active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
                 .text_color(if is_cur || is_active { pal.ink } else { pal.ink_secondary }).child(node.name.clone()))
@@ -421,11 +432,22 @@ fn render_chain_stage_inner(
                 Some(ui::animate_one_shot_settle(SharedString::from(format!("chain-done-{}-{}", n.id, p.ts)), chk, 2.5, app.reduced_motion))
             } else { Some(chk) }
         } else { None };
+        let is_wait_node = app.pending_approvals.iter().any(|a| a.child_bot_id == n.id);
+        let chain_mood = if matches!(pulse_phase, Some("sending" | "receiving")) { ui::AvatarMood::Relaying }
+            else if is_run { ui::AvatarMood::Working }
+            else if is_wait_node { ui::AvatarMood::Waiting }
+            else if is_done && pulse.is_some_and(|p| !p.settled) { ui::AvatarMood::Done }
+            else if !n.enabled { ui::AvatarMood::Paused }
+            else { ui::AvatarMood::Idle };
         ui::hstack(10.).id(SharedString::from(format!("chain-node-{}", n.id))).w_full().px(px(12.)).py(px(8.))
             .rounded(px(10.)).border_1().border_color(border).bg(bg).cursor_pointer()
             .hover(move |s| s.border_color(pal.hairline_strong).bg(pal.hover_bg)).when(!n.enabled, |el| el.opacity(0.6))
             .child(div().size(px(28.)).flex().items_center().justify_center().flex_shrink_0()
-                .child(ui::avatar((!n.config.avatar.is_empty()).then_some(n.config.avatar.as_str()), 26.)))
+                .child(ui::animated_avatar(
+                    format!("chain-av-{}", n.id),
+                    (!n.config.avatar.is_empty()).then_some(n.config.avatar.as_str()),
+                    26., chain_mood, &pal, app.reduced_motion, None,
+                )))
             .child(ui::vstack(0.).flex_1().min_w(px(0.))
                 .child(div().truncate().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(pal.ink).child(n.name.clone()))
                 .child(div().text_size(px(11.)).text_color(if is_active { pal.sky } else if is_done { pal.ok } else { pal.ink_muted }).child(status_text)))
