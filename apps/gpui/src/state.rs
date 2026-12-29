@@ -596,7 +596,9 @@ impl AppState {
                 if self.bot_builder.bundle_stamp != Some(stamp) { return effects; }
                 self.bot_builder.bundle_status = match result {
                     Ok(Some((bundle, preview))) => {
-                        if !self.bot_builder.imported_bot_ids.is_empty() { self.bot_builder.bundle_dirty_since_import = true; }
+                        if !self.bot_builder.imported_bot_ids.is_empty() {
+                            self.bot_builder.bundle_dirty_since_import = self.bot_builder.committed_stamp != Some(stamp);
+                        }
                         BuilderBundleStatus::Ready { bundle, preview }
                     }
                     Ok(None) => BuilderBundleStatus::Idle,
@@ -619,7 +621,10 @@ impl AppState {
                         let warn_n = out.warnings.len();
                         self.bot_builder.last_import_warnings = out.warnings;
                         self.bot_builder.bundle_dirty_since_import = false;
-                        if stamp.is_some() { self.bot_builder.bundle_stamp = stamp; }
+                        if stamp.is_some() {
+                            self.bot_builder.bundle_stamp = stamp;
+                            self.bot_builder.committed_stamp = stamp;
+                        }
                         if let (Some(work_dir), Some(st)) = (self.bot_builder.work_dir.clone(), self.bot_builder.bundle_stamp) {
                             self.bridge.inspect_builder_bundle(
                                 work_dir.join(faro_core::bot_builder::BUILDER_BUNDLE_FILENAME), st,

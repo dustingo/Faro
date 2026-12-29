@@ -84,7 +84,7 @@ impl AppState {
             error: String::new(), has_output: false, layout: TerminalLayout::Focus,
         });
         let b = &mut self.bot_builder;
-        b.work_dir = None; b.bundle_stamp = None; b.bundle_status = BuilderBundleStatus::Idle;
+        b.work_dir = None; b.bundle_stamp = None; b.committed_stamp = None; b.bundle_status = BuilderBundleStatus::Idle;
         b.bundle_dirty_since_import = false; b.importing = false;
         b.imported_bot_ids.clear(); b.imported_schedule_ids.clear();
         b.bot_remaps.clear(); b.schedule_remaps.clear(); b.last_import_warnings.clear();
@@ -143,11 +143,19 @@ impl AppState {
     }
 
     pub fn send_builder_error_to_ai(&mut self, err: String, cx: &mut Context<Self>) {
-        let Some(sid) = self.terminal_dock.as_ref().filter(|d| d.run_id == BUILDER_RUN_ID).and_then(|d| d.session_id.clone()) else { return };
-        let msg = if self.language == UiLanguage::En {
-            format!("Faro failed to validate ./bundle.json:\n{err}\nPlease fix and overwrite ./bundle.json in place.\r")
+        let Some(dock) = self.terminal_dock.as_ref() else { return };
+        let Some(sid) = dock.session_id.clone() else { return };
+        let path_hint = if dock.resumed == Some(true) {
+            self.bot_builder.work_dir.as_ref()
+                .map(|d| d.join(faro_core::bot_builder::BUILDER_BUNDLE_FILENAME).display().to_string())
+                .unwrap_or_else(|| "./bundle.json".into())
         } else {
-            format!("Faro 校验 ./bundle.json 失败：\n{err}\n请修复并原地覆盖更新 ./bundle.json。\r")
+            "./bundle.json".into()
+        };
+        let msg = if self.language == UiLanguage::En {
+            format!("Faro failed to validate {path_hint}:\n{err}\nPlease fix and overwrite {path_hint} in place.\r")
+        } else {
+            format!("Faro 校验 {path_hint} 失败：\n{err}\n请修复并原地覆盖更新 {path_hint}。\r")
         };
         self.bridge.pty_write(sid, msg.into_bytes());
         self.pending_focus_terminal = true;
@@ -219,7 +227,7 @@ fn render_active_builder(
                 .on_click(cx.listener(|this, _, _, cx| this.close_builder_session(cx))),
                 t_en(lang, "结束工作台", "Close Builder"))));
 
-    let bundle_bar = render_bundle_bar(app, &pal, lang, is_live, cx);
+    let bundle_bar = render_bundle_bar(app, &pal, lang, is_live, false, cx);
     let error_banner = (!dock.error.is_empty()).then(|| {
         div().flex_shrink_0().px(px(14.)).py(px(7.)).bg(pal.crit_tint)
             .border_b_1().border_color(pal.hairline).text_size(px(12.)).text_color(pal.crit).child(dock.error.clone())
@@ -239,7 +247,9 @@ fn render_active_builder(
         .child(term_area).into_any_element()
 }
 
-fn render_bundle_bar(app: &AppState, pal: &Palette, lang: UiLanguage, pty_live: bool, cx: &mut Context<AppState>) -> Option<AnyElement> {
+pub(crate) fn render_bundle_bar(
+    app: &AppState, pal: &Palette, lang: UiLanguage, pty_live: bool, is_followup: bool, cx: &mut Context<AppState>,
+) -> Option<AnyElement> {
     let pal = *pal;
     let state = &app.bot_builder;
     match &state.bundle_status {
@@ -277,14 +287,17 @@ fn render_bundle_bar(app: &AppState, pal: &Palette, lang: UiLanguage, pty_live: 
                     .on_click(cx.listener(|this, _, _, cx| { this.bot_builder.details_expanded = !this.bot_builder.details_expanded; cx.notify(); })),
             );
             if imported && !dirty {
-                if let Some(bid) = primary_bid {
+                if is_followup {
+                    actions = actions.child(div().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(pal.ok)
+                        .child(t_en(lang, "已应用", "Applied")));
+                } else if let Some(bid) = primary_bid {
                     let bname = app.bots.iter().find(|b| b.id == bid).map(|b| b.name.clone()).unwrap_or_else(|| bid.clone());
                     let lbl = if lang == UiLanguage::En { format!("Open \"{bname}\"") } else { format!("打开「{bname}」") };
                     actions = actions.child(ui::button("builder-open-bot", lbl, &pal, ui::BtnKind::Primary, false)
                         .h(px(24.)).px(px(10.)).on_click(cx.listener(move |this, _, _, cx| this.show_bot(&bid, None, cx))));
                 }
             } else {
-                if imported {
+                if imported && !is_followup {
                     if let Some(bid) = primary_bid {
                         actions = actions.child(ui::button("builder-open-bot-secondary", t_en(lang, "打开", "Open"), &pal, ui::BtnKind::Ghost, false)
                             .h(px(24.)).px(px(8.)).on_click(cx.listener(move |this, _, _, cx| this.show_bot(&bid, None, cx))));

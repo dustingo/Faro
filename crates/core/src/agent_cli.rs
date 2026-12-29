@@ -487,22 +487,108 @@ pub fn build_headless_cli_args(cli_id: &str, model: &str, system_prompt: &str, i
     args
 }
 
-pub fn prepare_explore_dir(explore_root: &Path, bot_name: &str, run: &crate::models::BotRunRecord) -> Result<PathBuf> {
+pub const FOLLOW_UP_BOT_BUNDLE_FILENAME: &str = "bot_bundle.json";
+
+pub fn write_follow_up_bot_bundle(dir: &Path, bundle: &crate::portability::BotExportBundle) -> Result<PathBuf> {
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join(FOLLOW_UP_BOT_BUNDLE_FILENAME);
+    std::fs::write(&path, format!("{}\n", serde_json::to_string_pretty(bundle)?))?;
+    privacy::enforce_private_file(&path);
+    Ok(path)
+}
+
+fn bot_config_summary(bot: &crate::models::BotRecord) -> String {
+    let spec = bot.effective_spec();
+    let exec = &bot.config.execution;
+    let mut out = format!("## Bot 当前配置\n\n- 名称: {} (`{}`)\n- 类型: `{}` · 状态: {}\n",
+        bot.name, bot.id, bot.bot_type, if bot.enabled { "enabled" } else { "paused" });
+    if !bot.description.trim().is_empty() { out.push_str(&format!("- 说明: {}\n", bot.description.trim())); }
+    if !exec.cwd.trim().is_empty() { out.push_str(&format!("- 工作目录: `{}`\n", exec.cwd.trim())); }
+    if exec.no_timeout { out.push_str("- 超时: 不限制\n"); }
+    else if exec.timeout > 0 { out.push_str(&format!("- 超时: {}s\n", exec.timeout)); }
+    if exec.retries > 0 { out.push_str(&format!("- 重试: {} 次\n", exec.retries)); }
+    if let Some(t) = bot.config.chain_trigger.as_ref().filter(|t| t.enabled && !t.upstream_bot_id.trim().is_empty()) {
+        out.push_str(&format!("- 上游联动: `{}` (`{}`)\n", t.upstream_bot_id.trim(), t.when));
+    }
+    for src in &spec.sources {
+        match src.adapter.as_str() {
+            "cli" => {
+                let cmd = src.params["script_command"].as_str().unwrap_or("").trim();
+                let args: Vec<String> = src.params.get("script_args").cloned()
+                    .and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
+                if !cmd.is_empty() { out.push_str(&format!("- 脚本命令: `{cmd}`\n")); }
+                if !args.is_empty() { out.push_str(&format!("- 脚本参数: `{}`\n", serde_json::to_string(&args).unwrap_or_default())); }
+            }
+            "agent" => {
+                if let Some(rt) = bot.config.agent_runtime.as_ref().filter(|r| !r.cli_id.is_empty()) {
+                    out.push_str(&format!("- 运行时: `{}` / `{}`\n", rt.cli_id, if rt.model.is_empty() { "default" } else { &rt.model }));
+                }
+                let inst = src.params["instruction"].as_str().unwrap_or("").trim();
+                if !inst.is_empty() {
+                    let clipped: String = inst.chars().take(4_000).collect();
+                    out.push_str(&format!("- 任务指令:\n```\n{clipped}\n```\n"));
+                }
+            }
+            "http-probe" => {
+                let target = src.target.trim();
+                if !target.is_empty() { out.push_str(&format!("- 探活目标: `{target}`\n")); }
+                if let Some(targets) = src.params.get("targets") {
+                    out.push_str(&format!("- 探活列表: `{}`\n", targets));
+                }
+                if let Some(st) = src.params.get("expect_status").and_then(Value::as_u64) {
+                    out.push_str(&format!("- 预期状态码: `{st}`\n"));
+                }
+                if let Some(kw) = src.params.get("keyword").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+                    out.push_str(&format!("- 预期关键字: `{kw}`\n"));
+                }
+            }
+            other if !other.is_empty() => out.push_str(&format!("- 数据源: `{other}` `{}`\n", src.target)),
+            _ => {}
+        }
+    }
+    if !spec.judge.predicates.is_empty() {
+        out.push_str("- 判定规则:\n");
+        for p in &spec.judge.predicates {
+            out.push_str(&format!("  - `{}` {:?} `{}` (severity={}, windows={})\n", p.metric, p.op, p.value, p.severity, p.require_windows));
+        }
+    }
+    out
+}
+
+pub fn prepare_explore_dir(
+    explore_root: &Path,
+    bot: &crate::models::BotRecord,
+    bundle: Option<&crate::portability::BotExportBundle>,
+    run: &crate::models::BotRunRecord,
+) -> Result<PathBuf> {
     let clean_bot: String = run.bot_id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect();
     let dir = explore_root.join(format!("{}_run_{}", if clean_bot.is_empty() { "bot" } else { &clean_bot }, run.id));
     std::fs::create_dir_all(&dir)?;
     let mut md = format!(
-        "# {bot_name} — 运行记录 #{}\n\n- Bot ID: `{}`\n- 状态: `{}`\n- 触发: `{}`\n- 开始时间: `{}`\n- 完成时间: `{}`\n- 摘要: {}\n",
-        run.id, run.bot_id, run.status, run.trigger_type, run.started_at, run.finished_at, run.output.summary
+        "# {} — 运行记录 #{}\n\n- Bot ID: `{}`\n- 状态: `{}`\n- 触发: `{}`\n- 开始时间: `{}`\n- 完成时间: `{}`\n- 摘要: {}\n",
+        bot.name, run.id, run.bot_id, run.status, run.trigger_type, run.started_at, run.finished_at, run.output.summary
     );
     if let Some(err) = &run.error { md.push_str(&format!("- 错误: {err}\n")); }
     md.push_str(&format!("\n---\n\n{}", run.output.markdown));
     if !md.ends_with('\n') { md.push('\n'); }
-    std::fs::write(dir.join("run.md"), &md)?;
-    std::fs::write(dir.join("run.json"), serde_json::to_string_pretty(run)?)?;
+    let (run_md, run_json) = (dir.join("run.md"), dir.join("run.json"));
+    std::fs::write(&run_md, &md)?;
+    std::fs::write(&run_json, serde_json::to_string_pretty(run)?)?;
+    privacy::enforce_private_file(&run_md);
+    privacy::enforce_private_file(&run_json);
+    if let Some(b) = bundle { write_follow_up_bot_bundle(&dir, b)?; }
+
     let mut body: String = md.chars().take(20_000).collect();
     if md.chars().count() > 20_000 { body.push_str("\n\n（正文已截断，完整内容请查看当前目录的 run.md 与 run.json）\n"); }
-    let doc = format!("以下是 Faro 本次 Bot 运行的完整记录。\n不要主动重复总结，直接等待并回答用户的追问；需要更多原始字段时读取当前目录的 `run.md` 或 `run.json`。\n\n{body}");
+    let bundle_hint = if bundle.is_some() {
+        format!("\n- 当前 Bot 的完整配置快照位于 `./{FOLLOW_UP_BOT_BUNDLE_FILENAME}`（`faro-bots-v1` 格式；敏感环境变量已脱敏为 `${{KEY}}`，回写时未改动的占位符会自动保留原值）。\n- 如需修改此 Bot 或关联定时任务的配置，请基于 `./{FOLLOW_UP_BOT_BUNDLE_FILENAME}` 修改后写入当前目录的 `./bundle.json`（保持原 Bot ID / Schedule ID），Faro 顶部会自动校验并提供一键「更新」按钮。\n")
+    } else {
+        String::new()
+    };
+    let doc = format!(
+        "以下是 Faro 当前 Bot 的配置与本次运行记录。\n不要主动重复总结，直接等待并回答用户的追问；需要更多原始字段时读取当前目录的 `run.md`、`run.json`{bundle_hint}\n\n{}\n---\n\n{body}",
+        bot_config_summary(bot)
+    );
     for name in ["AGENTS.md", "CLAUDE.md", "GEMINI.md"] { std::fs::write(dir.join(name), &doc)?; }
     Ok(dir)
 }
@@ -529,7 +615,7 @@ pub fn remove_legacy_explore_files(data_dir: &Path) -> std::io::Result<()> {
         if !record.symlink_metadata().is_ok_and(|m| m.is_file()) { continue; }
         let Ok(val) = serde_json::from_slice::<Value>(&std::fs::read(record)?) else { continue };
         if val["id"].as_i64() != Some(run_id) || !val["bot_id"].is_string() { continue; }
-        for f in ["run.md", "AGENTS.md", "CLAUDE.md", "GEMINI.md", "run.json"] {
+        for f in ["run.md", "AGENTS.md", "CLAUDE.md", "GEMINI.md", "run.json", FOLLOW_UP_BOT_BUNDLE_FILENAME, "bundle.json"] {
             if let Err(e) = std::fs::remove_file(dir.join(f)) { if e.kind() != std::io::ErrorKind::NotFound { return Err(e); } }
         }
         if std::fs::read_dir(&dir)?.next().is_none() {
@@ -1287,6 +1373,25 @@ mod tests {
     fn prepare_explore_dir_writes_markdown_and_json() {
         let dir = tempfile::tempdir().unwrap();
         let legacy_root = dir.path().join("runs/explore");
+        let bot = crate::models::BotRecord {
+            id: "my/bot".into(), name: "测试 Bot".into(), description: "巡检脚本".into(),
+            bot_type: "cli_task".into(), enabled: true,
+            config: crate::models::BotConfig {
+                execution: crate::execution::Execution { cwd: "/tmp/repo".into(), timeout: 60, ..Default::default() },
+                params: json!({ "script_command": "/bin/sh", "script_args": ["-c", "echo hi"] }),
+                ..Default::default()
+            },
+            spec: None, created_at: String::new(), updated_at: String::new(),
+            last_run_at: None, last_status: None, last_focus_count: 0, last_secondary_count: 0, last_error: None,
+        };
+        let bundle = crate::portability::BotExportBundle {
+            schema: crate::portability::EXPORT_SCHEMA_V1.into(), exported_at: "2026-12-10T10:00:05+08:00".into(),
+            bots: vec![crate::portability::ExportedBot {
+                id: bot.id.clone(), name: bot.name.clone(), description: bot.description.clone(),
+                bot_type: bot.bot_type.clone(), enabled: true, config: bot.config.clone(), spec: bot.effective_spec(),
+            }],
+            schedules: vec![],
+        };
         let run = crate::models::BotRunRecord {
             id: 42, bot_id: "my/bot".into(), schedule_id: None, trigger_type: "manual".into(),
             started_at: "2026-12-10T10:00:00+08:00".into(), finished_at: "2026-12-10T10:00:05+08:00".into(),
@@ -1295,17 +1400,18 @@ mod tests {
             output: crate::models::BotRunOutput { kind: "observation".into(), title: "Test".into(), summary: "1 条结论".into(), item_count: 1, markdown: "# Report\n\nAll good".into(), payload: json!({}) },
             deliveries: vec![], error: None, parent_run_id: None, parent_bot_id: None, root_run_id: None, chain_depth: 0,
         };
-        let out_dir = prepare_explore_dir(&legacy_root, "测试 Bot", &run).unwrap();
+        let out_dir = prepare_explore_dir(&legacy_root, &bot, Some(&bundle), &run).unwrap();
         assert!(out_dir.ends_with("my_bot_run_42"));
         assert!(std::fs::read_to_string(out_dir.join("run.md")).unwrap().contains("# Report"));
         assert!(std::fs::read_to_string(out_dir.join("run.json")).unwrap().contains("\"id\": 42"));
+        assert!(std::fs::read_to_string(out_dir.join(FOLLOW_UP_BOT_BUNDLE_FILENAME)).unwrap().contains("faro-bots-v1"));
         for f in ["AGENTS.md", "CLAUDE.md", "GEMINI.md"] {
             let c = std::fs::read_to_string(out_dir.join(f)).unwrap();
-            assert!(c.contains("# Report") && c.contains("不要主动重复总结"));
+            assert!(c.contains("# Report") && c.contains("不要主动重复总结") && c.contains("/bin/sh") && c.contains("./bundle.json"));
         }
         std::fs::write(out_dir.join("user-notes.txt"), "keep").unwrap();
         remove_legacy_explore_files(dir.path()).unwrap();
-        assert!(!out_dir.join("run.json").exists() && !out_dir.join("AGENTS.md").exists() && out_dir.join("user-notes.txt").is_file());
+        assert!(!out_dir.join("run.json").exists() && !out_dir.join(FOLLOW_UP_BOT_BUNDLE_FILENAME).exists() && !out_dir.join("AGENTS.md").exists() && out_dir.join("user-notes.txt").is_file());
     }
 
     #[test]

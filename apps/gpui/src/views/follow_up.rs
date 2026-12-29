@@ -109,6 +109,7 @@ impl AppState {
             .or_else(|| self.selected_snapshot.as_ref().filter(|r| r.id == run_id && r.bot_id == bot_id).map(|r| r.finished_at.as_str()))
             .and_then(|s| s.get(5..16)).map(|s| s.replace('T', " ")).unwrap_or_default();
         self.dispose_terminal_sessions();
+        self.bot_builder.reset_session();
         self.remove_inputs_with_prefix("followup:");
         let (session_id, cols, rows) = self.alloc_terminal_session(run_id);
         let dq = question.clone().unwrap_or_default();
@@ -139,6 +140,7 @@ impl AppState {
     pub fn relaunch_terminal(&mut self, run_id: i64, question: Option<String>, cx: &mut Context<Self>) {
         let Some(dock) = self.terminal_dock.clone().filter(|d| d.run_id == run_id) else { return };
         self.dispose_terminal_sessions();
+        self.bot_builder.reset_session();
         let (session_id, cols, rows) = self.alloc_terminal_session(run_id);
         if let Some(d) = self.terminal_dock.as_mut() {
             d.session_id = Some(session_id.clone()); d.status = TerminalStatus::Starting;
@@ -170,6 +172,7 @@ impl AppState {
             }
             cx.notify(); return;
         }
+        self.bot_builder.reset_session();
         self.terminal_dock = None;
         if self.selected_snapshot.as_ref().is_some_and(|r| r.id == run_id)
             && self.latest_runs.get(&dock.bot_id).is_some_and(|r| r.id == run_id) { self.selected_snapshot = None; }
@@ -191,7 +194,7 @@ impl AppState {
         }
         let Some(bot) = self.bots.iter().find(|b| b.id == bot_id).cloned() else { return };
         if self.running_bots.contains(bot_id) { self.stop_bot(bot_id, cx); }
-        self.dispose_terminal_sessions(); self.remove_inputs_with_prefix("followup:");
+        self.dispose_terminal_sessions(); self.bot_builder.reset_session(); self.remove_inputs_with_prefix("followup:");
         let (session_id, cols, rows) = self.alloc_terminal_session(0);
         let runtime_id = (!bot.config.agent_runtime_id.trim().is_empty()).then(|| bot.config.agent_runtime_id.clone());
         self.terminal_dock = Some(TerminalDockState {
@@ -287,10 +290,23 @@ impl AppState {
         };
         match result {
             Ok(p) if dock.status == TerminalStatus::Starting && dock.session_id.as_deref() == Some(p.session_id.as_str()) => {
+                let bot_id = dock.bot_id.clone();
                 dock.status = TerminalStatus::Running; dock.session_id = Some(p.session_id); dock.resumed = Some(p.resumed);
                 if run_id == BUILDER_RUN_ID {
                     let prev_model = self.bot_builder.selected_model.take();
                     self.bot_builder = BotBuilderState { selected_model: prev_model, work_dir: Some(std::path::PathBuf::from(p.work_dir)), ..Default::default() };
+                    self.wake_activity_ticker();
+                } else if let Some(bdir) = p.bundle_dir {
+                    let prev_model = self.bot_builder.selected_model.take();
+                    let imported_schedule_ids = self.schedules.iter()
+                        .filter(|s| s.bot_ids.iter().any(|id| id == &bot_id)).map(|s| s.id.clone()).collect();
+                    self.bot_builder = BotBuilderState {
+                        selected_model: prev_model,
+                        work_dir: Some(std::path::PathBuf::from(bdir)),
+                        imported_bot_ids: vec![bot_id],
+                        imported_schedule_ids,
+                        ..Default::default()
+                    };
                     self.wake_activity_ticker();
                 }
             }
@@ -376,10 +392,13 @@ impl AppState {
                 .on_click(cx.listener(|this, _, _, cx| { this.snap_terminal_to_bottom(); cx.notify(); })));
         }
 
+        let is_live = matches!(dock.status, TerminalStatus::Starting | TerminalStatus::Running);
+        let bundle_bar = crate::views::bot_builder::render_bundle_bar(self, &pal, lang, is_live, true, cx);
         let mut dock_el = ui::vstack(0.).id("dock").flex_1().min_w(px(0.)).min_h(px(0.))
             .when(!vertical_split, |el| el.h_full().border_l_1()).when(vertical_split, |el| el.w_full().border_t_1())
             .bg(pal.canvas_bg).border_color(pal.hairline_strong).child(header)
             .child(div().mx(px(20.)).py(px(14.)).border_b_1().border_color(pal.hairline).text_size(px(15.)).font_weight(FontWeight::MEDIUM).line_height(px(23.)).text_color(pal.ink).child(dock.question))
+            .when_some(bundle_bar, |el, b| el.child(b))
             .when(!dock.error.is_empty(), |el| el.child(div().flex_shrink_0().mx(px(20.)).mt(px(10.)).text_size(px(13.)).text_color(pal.crit).child(dock.error.clone())));
         if show_edit {
             let can_edit = run_id > 0;

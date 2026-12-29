@@ -91,6 +91,18 @@ fn sanitize_env_map(bot_id: &str, env: &mut BTreeMap<String, String>, out: &mut 
     }
 }
 
+fn restore_sanitized_env(new_env: &mut BTreeMap<String, String>, old_env: &BTreeMap<String, String>) {
+    for (k, v) in new_env.iter_mut() {
+        if v.trim() == format!("${{{}}}", k.trim()) {
+            if let Some(prev) = old_env.get(k) {
+                if !prev.trim().is_empty() && !is_dynamic_secret_ref(prev) {
+                    *v = prev.clone();
+                }
+            }
+        }
+    }
+}
+
 fn expand_chain_ids(all_bots: &[BotRecord], seeds: &[String]) -> HashSet<String> {
     let (mut children, mut parent): (HashMap<&str, Vec<&str>>, HashMap<&str, &str>) = (HashMap::new(), HashMap::new());
     for b in all_bots {
@@ -140,6 +152,17 @@ fn topo_sort_exported(bots: Vec<ExportedBot>) -> Result<Vec<ExportedBot>> {
 }
 
 pub fn export_bots(db: &Database, bot_ids: &[String], include_chain: bool, include_schedules: bool) -> Result<ExportOutcome> {
+    export_bots_inner(db, bot_ids, include_chain, include_schedules, false)
+}
+
+/// Export Bot configuration for local inspection/editing: keeps machine-local paths while sanitizing secrets.
+pub fn export_bots_local(db: &Database, bot_ids: &[String], include_schedules: bool) -> Result<ExportOutcome> {
+    export_bots_inner(db, bot_ids, false, include_schedules, true)
+}
+
+fn export_bots_inner(
+    db: &Database, bot_ids: &[String], include_chain: bool, include_schedules: bool, preserve_local_paths: bool,
+) -> Result<ExportOutcome> {
     let all_bots = db.list_bots()?;
     let selected: HashSet<String> = if bot_ids.is_empty() {
         all_bots.iter().map(|b| b.id.clone()).collect()
@@ -151,11 +174,13 @@ pub fn export_bots(db: &Database, bot_ids: &[String], include_chain: bool, inclu
     let mut exported = Vec::new();
     for bot in all_bots.into_iter().filter(|b| selected.contains(&b.id)) {
         let mut config = bot.config.clone();
-        config.execution.cwd.clear();
-        config.execution.output_dir.clear();
+        if !preserve_local_paths {
+            config.execution.cwd.clear();
+            config.execution.output_dir.clear();
+        }
         sanitize_env_map(&bot.id, &mut config.execution.env, &mut sanitized_env_keys);
         if let Some(rt) = config.agent_runtime.as_mut() {
-            rt.command.clear();
+            if !preserve_local_paths { rt.command.clear(); }
             sanitize_env_map(&bot.id, &mut rt.env, &mut sanitized_env_keys);
         }
         let spec = bot.effective_spec();
@@ -228,7 +253,8 @@ fn prepare_import<'a>(
     let ordered = topo_sort_exported(bundle.bots.clone())?;
     let existing_bots = db.list_bots()?;
     let mut existing_bot_ids: HashSet<_> = existing_bots.iter().map(|b| b.id.clone()).collect();
-    let mut sim_triggers: HashMap<String, Option<ChainTrigger>> = existing_bots.into_iter().map(|b| (b.id, b.config.chain_trigger)).collect();
+    let existing_by_id: HashMap<String, BotRecord> = existing_bots.into_iter().map(|b| (b.id.clone(), b)).collect();
+    let mut sim_triggers: HashMap<String, Option<ChainTrigger>> = existing_by_id.iter().map(|(id, b)| (id.clone(), b.config.chain_trigger.clone())).collect();
     let existing_targets = db.get_settings()?.delivery_targets;
     let now_iso = format_local_sec(local_now());
 
@@ -247,6 +273,14 @@ fn prepare_import<'a>(
         let target_id = id_map.get(&orig_id).cloned().unwrap_or_else(|| orig_id.clone());
         let will_update = will_update_map.get(&target_id).copied().unwrap_or(false);
         let mut config = bot.config;
+        if will_update {
+            if let Some(old) = existing_by_id.get(&target_id) {
+                restore_sanitized_env(&mut config.execution.env, &old.config.execution.env);
+                if let (Some(new_rt), Some(old_rt)) = (config.agent_runtime.as_mut(), old.config.agent_runtime.as_ref()) {
+                    restore_sanitized_env(&mut new_rt.env, &old_rt.env);
+                }
+            }
+        }
         let cwd = config.execution.cwd.trim().to_string();
         if !cwd.is_empty() && !std::path::Path::new(&cwd).is_dir() {
             config.execution.cwd.clear();
@@ -443,6 +477,51 @@ mod tests {
         assert_eq!(db.get_bot("alpha_imported")?.unwrap().name, "AI 新建 v2");
         assert_eq!(db.get_schedule("sch_alpha")?.unwrap().name, "原有计划");
         assert_eq!(db.get_schedule("sch_alpha_imported")?.unwrap().name, "AI 计划 v2");
+        Ok(())
+    }
+
+    #[test]
+    fn local_export_keeps_paths_and_in_place_update_preserves_sanitized_secrets() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let work_dir = dir.path().join("repo");
+        std::fs::create_dir_all(&work_dir)?;
+        let db = Database::open(dir.path().join("faro.db"))?;
+        let now = "2026-12-29T11:00:00+08:00";
+        let mut cfg = BotConfig::default();
+        cfg.execution.cwd = work_dir.display().to_string();
+        cfg.execution.timeout = 30;
+        cfg.execution.env.insert("API_TOKEN".into(), "sk-live-secret-123".into());
+        cfg.execution.env.insert("HOST_REF".into(), "${HOST_REF}".into());
+        cfg.execution.env.insert("REPLACE_ME".into(), "old-secret".into());
+        cfg.execution.env.insert("DELETE_ME".into(), "bye-secret".into());
+        cfg.agent_runtime = Some(crate::config::ResolvedAgentRuntime {
+            cli_id: "claude".into(), command: "/opt/homebrew/bin/claude".into(), model: "sonnet".into(),
+            env: BTreeMap::from([("ANTHROPIC_API_KEY".into(), "sk-ant-secret-999".into())]),
+        });
+        db.upsert_bot_with_spec("fixme", "脚本 Bot", "old", "cli_task", true, &cfg, Some(&BotSpec::default()), now)?;
+
+        let mut bundle = export_bots_local(&db, &["fixme".into()], true)?.bundle;
+        assert_eq!(bundle.bots[0].config.execution.cwd, work_dir.display().to_string());
+        assert_eq!(bundle.bots[0].config.agent_runtime.as_ref().unwrap().command, "/opt/homebrew/bin/claude");
+        assert_eq!(bundle.bots[0].config.execution.env["API_TOKEN"], "${API_TOKEN}");
+        assert_eq!(bundle.bots[0].config.agent_runtime.as_ref().unwrap().env["ANTHROPIC_API_KEY"], "${ANTHROPIC_API_KEY}");
+
+        // Simulate AI editing timeout, replacing one secret ref, deleting another, and keeping untouched placeholders.
+        bundle.bots[0].config.execution.timeout = 90;
+        bundle.bots[0].config.execution.env.insert("REPLACE_ME".into(), "op://vault/new".into());
+        bundle.bots[0].config.execution.env.remove("DELETE_ME");
+        let allowed = HashSet::from(["fixme".to_string()]);
+        let out = import_bots_scoped(&db, &bundle, false, &allowed, &HashSet::new(), &HashMap::new(), &HashMap::new())?;
+        assert_eq!(out.imported_bot_ids, vec!["fixme"]);
+
+        let saved = db.get_bot("fixme")?.unwrap();
+        assert_eq!(saved.config.execution.timeout, 90);
+        assert_eq!(saved.config.execution.cwd, work_dir.display().to_string());
+        assert_eq!(saved.config.execution.env["API_TOKEN"], "sk-live-secret-123");
+        assert_eq!(saved.config.execution.env["HOST_REF"], "${HOST_REF}");
+        assert_eq!(saved.config.execution.env["REPLACE_ME"], "op://vault/new");
+        assert!(!saved.config.execution.env.contains_key("DELETE_ME"));
+        assert_eq!(saved.config.agent_runtime.as_ref().unwrap().env["ANTHROPIC_API_KEY"], "sk-ant-secret-999");
         Ok(())
     }
 }

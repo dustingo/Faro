@@ -87,6 +87,7 @@ pub struct BotBuilderState {
     pub selected_model: Option<FollowUpModel>,
     pub work_dir: Option<std::path::PathBuf>,
     pub bundle_stamp: Option<(u64, std::time::SystemTime)>,
+    pub committed_stamp: Option<(u64, std::time::SystemTime)>,
     pub bundle_status: BuilderBundleStatus,
     pub bundle_dirty_since_import: bool,
     pub importing: bool,

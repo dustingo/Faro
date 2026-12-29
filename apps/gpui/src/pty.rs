@@ -15,7 +15,7 @@ const CHUNK: usize = 16 * 1024;
 #[derive(Debug, Clone, Serialize)]
 pub struct PtySpawnPayload {
     pub session_id: String, pub cli_id: String, pub cli_name: String,
-    pub work_dir: String, pub resumed: bool,
+    pub work_dir: String, pub resumed: bool, pub bundle_dir: Option<String>,
 }
 
 pub struct PtySession {
@@ -93,7 +93,7 @@ impl PtyManager {
             }
             let _ = tx.send_blocking(BridgeEvent::PtyExit { session_id: sid_thread });
         });
-        Ok(PtySpawnPayload { session_id, cli_id: cli_id.into(), cli_name: cli_name.into(), work_dir: cwd.display().to_string(), resumed })
+        Ok(PtySpawnPayload { session_id, cli_id: cli_id.into(), cli_name: cli_name.into(), work_dir: cwd.display().to_string(), resumed, bundle_dir: None })
     }
 
     pub fn parsed(&self, id: &str) {

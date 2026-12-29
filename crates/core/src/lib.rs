@@ -38,9 +38,9 @@ pub use pipeline::{
     ensure_initialized, run_bot, BotRunOptions, ProgressCallback, RunProgressEvent,
 };
 pub use portability::{
-    export_bots, import_bots, import_bots_scoped, preview_import_bots, BotExportBundle,
-    ExportOutcome, ExportedBot, ExportedSchedule, ImportOutcome, ImportPreview, PreviewBotItem,
-    PreviewScheduleItem, EXPORT_SCHEMA_V1,
+    export_bots, export_bots_local, import_bots, import_bots_scoped, preview_import_bots,
+    BotExportBundle, ExportOutcome, ExportedBot, ExportedSchedule, ImportOutcome, ImportPreview,
+    PreviewBotItem, PreviewScheduleItem, EXPORT_SCHEMA_V1,
 };
 pub use power::{is_on_ac_power, PowerManager};
 pub use scheduler::{
