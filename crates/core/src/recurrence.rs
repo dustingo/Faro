@@ -219,7 +219,7 @@ pub fn due(now: Time, s: &ScheduleRecord, hours: u32) -> Option<String> {
     let (ws, we) = (s.active_start.as_deref(), s.active_end.as_deref());
     let earliest = match s.missed_policy.trim() {
         "skip" => (snap(now) - Duration::minutes(2)).max(anchor),
-        "run_once" => (snap(now) - Duration::hours(hours.max(24).min(48) as i64)).max(anchor),
+        "run_once" => (snap(now) - Duration::hours(hours.clamp(24, 48) as i64)).max(anchor),
         _ => (snap(now) - Duration::hours(hours.min(48) as i64)).max(anchor),
     };
     // Coalesce missed ticks; never replay a backlog of side effects.

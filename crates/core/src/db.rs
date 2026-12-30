@@ -1113,7 +1113,7 @@ impl Database {
         let mut out = Vec::with_capacity(requests.len());
         for (bot_id, metric_key) in requests {
             let rows: Vec<(String, String, String)> = query_all(
-                &*conn,
+                &conn,
                 "SELECT subject, observed_at, payload_json FROM observations WHERE bot_id=?1 ORDER BY id DESC LIMIT ?2",
                 params![bot_id, scan],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
@@ -2400,10 +2400,9 @@ mod tests {
         let db = Database::open(dir.path().join("p1.db"))?;
         let now = "2026-12-01T10:00:00+08:00";
 
-        let mk_cfg = |cli: &str, model: &str| {
-            let mut c = BotConfig::default();
-            c.agent_runtime = Some(crate::config::ResolvedAgentRuntime { cli_id: cli.into(), command: String::new(), model: model.into(), env: Default::default() });
-            c
+        let mk_cfg = |cli: &str, model: &str| BotConfig {
+            agent_runtime: Some(crate::config::ResolvedAgentRuntime { cli_id: cli.into(), command: String::new(), model: model.into(), env: Default::default() }),
+            ..Default::default()
         };
         db.upsert_bot_with_spec("b1", "B1", "", "agent_task", true, &mk_cfg("claude", "sonnet"), None, now)?;
         db.upsert_bot_with_spec("b2", "B2", "", "agent_task", true, &mk_cfg("claude", "sonnet"), None, now)?;
@@ -2442,8 +2441,10 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let db = Database::open(dir.path().join("usage.db"))?;
         let now = "2026-12-16T12:00:00+08:00";
-        let mut c1 = BotConfig::default();
-        c1.agent_runtime = Some(crate::config::ResolvedAgentRuntime { cli_id: "claude".into(), command: String::new(), model: "sonnet".into(), env: Default::default() });
+        let c1 = BotConfig {
+            agent_runtime: Some(crate::config::ResolvedAgentRuntime { cli_id: "claude".into(), command: String::new(), model: "sonnet".into(), env: Default::default() }),
+            ..Default::default()
+        };
         db.upsert_bot_with_spec("b1", "Alpha", "", "agent_task", true, &c1, None, now)?;
         let c2 = BotConfig::default();
         let s2 = BotSpec { sources: vec![crate::models::SourceSpec { id: "s".into(), adapter: "http-probe".into(), ..Default::default() }], ..Default::default() };

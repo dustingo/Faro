@@ -391,6 +391,7 @@ pub enum EyeKind {
     HappyArc,
     SleepArc,
     SadLid,
+    SquintChevron,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -399,12 +400,13 @@ pub struct SingleEyePose {
     pub dy: f32,
     pub scale_x: f32,
     pub scale_y: f32,
+    pub tilt_deg: f32,
     pub kind: EyeKind,
 }
 
 impl SingleEyePose {
     pub const fn neutral() -> Self {
-        Self { dx: 0.0, dy: 0.0, scale_x: 1.0, scale_y: 1.0, kind: EyeKind::Pill }
+        Self { dx: 0.0, dy: 0.0, scale_x: 1.0, scale_y: 1.0, tilt_deg: 0.0, kind: EyeKind::Pill }
     }
 }
 
@@ -419,14 +421,22 @@ fn ease_io(u: f32) -> f32 {
     x * x * (3.0 - 2.0 * x)
 }
 
+fn ease_back_out(u: f32) -> f32 {
+    let x = u.clamp(0.0, 1.0) - 1.0;
+    let c1 = 1.70158_f32;
+    let c3 = c1 + 1.0;
+    1.0 + c3 * x * x * x + c1 * x * x
+}
+
 fn lerp(a: f32, b: f32, u: f32) -> f32 { a + (b - a) * u }
 
 fn eye_lerp(a: SingleEyePose, b: SingleEyePose, u: f32) -> SingleEyePose {
     SingleEyePose {
         dx: lerp(a.dx, b.dx, u),
         dy: lerp(a.dy, b.dy, u),
-        scale_x: lerp(a.scale_x, b.scale_x, u),
-        scale_y: lerp(a.scale_y, b.scale_y, u),
+        scale_x: lerp(a.scale_x, b.scale_x, u).max(0.1),
+        scale_y: lerp(a.scale_y, b.scale_y, u).max(0.08),
+        tilt_deg: lerp(a.tilt_deg, b.tilt_deg, u),
         kind: if u < 0.5 { a.kind } else { b.kind },
     }
 }
@@ -435,183 +445,267 @@ pub fn plush_idle_face() -> FaceFrame {
     FaceFrame { left: SingleEyePose::neutral(), right: SingleEyePose::neutral() }
 }
 
-/// Reading/thinking gaze scan + natural blink modeled on OpenBot's `THINK_GLANCES` (3600ms loop).
+/// Bold, mischievous reading/thinking gaze scan + "aha!" asymmetry + double-blink (3200ms loop).
 pub fn plush_working_face(t: f32) -> FaceFrame {
     let t = t.clamp(0.0, 1.0);
-    let (dx, dy, sy) = if t < 0.14 {
-        let u = ease_io(t / 0.14);
-        (lerp(0.0, -0.85, u), lerp(0.0, -0.55, u), 1.0)
-    } else if t < 0.22 {
-        (-0.85, -0.55, 1.0)
-    } else if t < 0.38 {
-        let u = ease_io((t - 0.22) / 0.16);
-        (lerp(-0.85, 0.85, u), lerp(-0.55, -0.45, u), 1.0)
+    let n = SingleEyePose::neutral();
+    let up_left = SingleEyePose { dx: -1.05, dy: -0.75, scale_x: 1.02, scale_y: 0.88, tilt_deg: -8.0, kind: EyeKind::Pill };
+    let up_right = SingleEyePose { dx: 1.05, dy: -0.65, scale_x: 1.02, scale_y: 0.90, tilt_deg: 8.0, kind: EyeKind::Pill };
+    let aha_l = SingleEyePose { dx: -0.18, dy: -0.92, scale_x: 1.06, scale_y: 1.18, tilt_deg: -6.0, kind: EyeKind::Pill };
+    let aha_r = SingleEyePose { dx: 0.12, dy: -0.52, scale_x: 1.06, scale_y: 0.76, tilt_deg: 10.0, kind: EyeKind::Pill };
+    let blink = SingleEyePose { dx: 0.0, dy: 0.0, scale_x: 1.06, scale_y: 0.10, tilt_deg: 0.0, kind: EyeKind::Pill };
+
+    if t < 0.12 {
+        let u = ease_back_out(t / 0.12);
+        FaceFrame { left: eye_lerp(n, up_left, u), right: eye_lerp(n, up_left, u) }
+    } else if t < 0.24 {
+        FaceFrame { left: up_left, right: up_left }
+    } else if t < 0.36 {
+        let u = ease_back_out((t - 0.24) / 0.12);
+        FaceFrame { left: eye_lerp(up_left, up_right, u), right: eye_lerp(up_left, up_right, u) }
     } else if t < 0.48 {
-        (0.85, -0.45, 1.0)
-    } else if t < 0.60 {
-        let u = ease_io((t - 0.48) / 0.12);
-        (lerp(0.85, -0.15, u), lerp(-0.45, -0.78, u), lerp(1.0, 0.92, u))
-    } else if t < 0.68 {
-        (-0.15, -0.78, 0.92)
+        FaceFrame { left: up_right, right: up_right }
+    } else if t < 0.58 {
+        let u = ease_back_out((t - 0.48) / 0.10);
+        FaceFrame { left: eye_lerp(up_right, aha_l, u), right: eye_lerp(up_right, aha_r, u) }
+    } else if t < 0.70 {
+        FaceFrame { left: aha_l, right: aha_r }
+    } else if t < 0.78 {
+        let u = ease_io((t - 0.70) / 0.08);
+        FaceFrame { left: eye_lerp(aha_l, n, u), right: eye_lerp(aha_r, n, u) }
     } else if t < 0.82 {
-        let u = ease_io((t - 0.68) / 0.14);
-        (lerp(-0.15, 0.0, u), lerp(-0.78, -0.10, u), lerp(0.92, 1.0, u))
+        let u = ease_io((t - 0.78) / 0.04);
+        FaceFrame { left: eye_lerp(n, blink, u), right: eye_lerp(n, blink, u) }
     } else if t < 0.86 {
-        (0.0, -0.10, 1.0)
+        let u = ease_io((t - 0.82) / 0.04);
+        FaceFrame { left: eye_lerp(blink, n, u), right: eye_lerp(blink, n, u) }
     } else if t < 0.90 {
         let u = ease_io((t - 0.86) / 0.04);
-        (0.0, lerp(-0.10, 0.0, u), lerp(1.0, 0.12, u))
+        FaceFrame { left: eye_lerp(n, blink, u), right: eye_lerp(n, blink, u) }
     } else if t < 0.94 {
         let u = ease_io((t - 0.90) / 0.04);
-        (0.0, 0.0, lerp(0.12, 1.0, u))
+        FaceFrame { left: eye_lerp(blink, n, u), right: eye_lerp(blink, n, u) }
     } else {
-        (0.0, 0.0, 1.0)
-    };
-    let eye = SingleEyePose { dx, dy, scale_x: 1.0, scale_y: sy, kind: EyeKind::Pill };
-    FaceFrame { left: eye, right: eye }
+        plush_idle_face()
+    }
 }
 
-/// Rightward handoff gaze with upbeat wink on the right eye (1600ms loop).
+/// Eager far-right handoff gaze with cheeky `<` SquintChevron wink (1400ms loop).
 pub fn plush_relaying_face(t: f32) -> FaceFrame {
     let t = t.clamp(0.0, 1.0);
-    let left = SingleEyePose { dx: 0.95, dy: -0.10, scale_x: 1.0, scale_y: 1.02, kind: EyeKind::Pill };
-    let right = if (0.55..0.78).contains(&t) {
-        SingleEyePose { dx: 0.95, dy: -0.05, scale_x: 1.05, scale_y: 1.0, kind: EyeKind::HappyArc }
+    let left = SingleEyePose { dx: 1.12, dy: -0.18, scale_x: 1.04, scale_y: 1.16, tilt_deg: -6.0, kind: EyeKind::Pill };
+    let right = if (0.48..0.80).contains(&t) {
+        SingleEyePose { dx: 1.08, dy: -0.14, scale_x: 1.14, scale_y: 1.06, tilt_deg: 0.0, kind: EyeKind::SquintChevron }
     } else {
-        SingleEyePose { dx: 0.95, dy: -0.10, scale_x: 1.0, scale_y: 1.0, kind: EyeKind::Pill }
+        SingleEyePose { dx: 1.12, dy: -0.18, scale_x: 1.02, scale_y: 1.08, tilt_deg: 0.0, kind: EyeKind::Pill }
     };
     FaceFrame { left, right }
 }
 
-/// Curious quizzical gaze when awaiting approval (3200ms loop).
+/// Big inquisitive asymmetric gaze when awaiting approval (2800ms loop).
 pub fn plush_waiting_face(t: f32) -> FaceFrame {
     let t = t.clamp(0.0, 1.0);
-    let blink = if t >= 0.84 && t < 0.88 {
-        lerp(1.0, 0.12, ease_io((t - 0.84) / 0.04))
-    } else if t >= 0.88 && t < 0.92 {
-        lerp(0.12, 1.0, ease_io((t - 0.88) / 0.04))
+    let blink = if (0.82..0.86).contains(&t) {
+        lerp(1.0, 0.10, ease_io((t - 0.82) / 0.04))
+    } else if (0.86..0.90).contains(&t) {
+        lerp(0.10, 1.0, ease_io((t - 0.86) / 0.04))
     } else {
         1.0
     };
-    let sway = (t * std::f32::consts::TAU).sin() * 0.18;
+    let wander = (t * std::f32::consts::TAU).sin() * 0.65;
     FaceFrame {
-        left: SingleEyePose { dx: sway, dy: -0.35, scale_x: 1.02, scale_y: 1.08 * blink, kind: EyeKind::Pill },
-        right: SingleEyePose { dx: sway, dy: -0.17, scale_x: 0.98, scale_y: 0.86 * blink, kind: EyeKind::Pill },
+        left: SingleEyePose { dx: wander, dy: -0.55, scale_x: 1.06, scale_y: 1.22 * blink, tilt_deg: -8.0, kind: EyeKind::Pill },
+        right: SingleEyePose { dx: wander, dy: 0.05, scale_x: 1.02, scale_y: 0.72 * blink, tilt_deg: 10.0, kind: EyeKind::Pill },
     }
 }
 
-/// Warm one-shot smiling crescent eyes on completion (900ms, returns to neutral Pill at t=1.0).
+/// Joyful big smiling crescent eyes on completion (1050ms, returns to neutral Pill at t=0.0 and t=1.0).
 pub fn plush_done_face(t: f32) -> FaceFrame {
     let t = t.clamp(0.0, 1.0);
     if t <= 0.001 || t >= 0.999 { return plush_idle_face(); }
-    let kind = if (0.08..=0.80).contains(&t) { EyeKind::HappyArc } else { EyeKind::Pill };
+    let kind = if (0.08..=0.82).contains(&t) { EyeKind::HappyArc } else { EyeKind::Pill };
+    let bob = if kind == EyeKind::HappyArc { ((t - 0.08) / 0.74 * std::f32::consts::PI * 2.0).sin() * -0.10 } else { 0.0 };
     let (sx, sy) = if t < 0.08 {
         let u = ease_io(t / 0.08);
-        (lerp(1.0, 1.08, u), lerp(1.0, 0.18, u))
-    } else if t > 0.80 {
-        let u = ease_io((t - 0.80) / 0.20);
-        (lerp(1.08, 1.0, u), lerp(0.18, 1.0, u))
+        (lerp(1.0, 1.22, u), lerp(1.0, 0.18, u))
+    } else if t > 0.82 {
+        let u = ease_io((t - 0.82) / 0.18);
+        (lerp(1.22, 1.0, u), lerp(0.18, 1.0, u))
     } else {
-        (1.08, 1.0)
+        (1.22, 1.0)
     };
-    let eye = SingleEyePose { dx: 0.0, dy: if kind == EyeKind::HappyArc { -0.08 } else { 0.0 }, scale_x: sx, scale_y: sy, kind };
+    let dy = if kind == EyeKind::HappyArc { -0.30 + bob } else { 0.0 };
+    let eye = SingleEyePose { dx: 0.0, dy, scale_x: sx, scale_y: sy, tilt_deg: 0.0, kind };
     FaceFrame { left: eye, right: eye }
 }
 
-/// Calm drooped sad eyes on failure (static, 0% CPU).
+/// Expressive drooped sad eyes on failure (static, 0% CPU).
 pub fn plush_failed_face() -> FaceFrame {
     FaceFrame {
-        left: SingleEyePose { dx: -0.12, dy: 0.30, scale_x: 1.04, scale_y: 0.62, kind: EyeKind::SadLid },
-        right: SingleEyePose { dx: 0.12, dy: 0.30, scale_x: 1.04, scale_y: 0.62, kind: EyeKind::SadLid },
+        left: SingleEyePose { dx: -0.14, dy: 0.42, scale_x: 1.08, scale_y: 0.68, tilt_deg: -16.0, kind: EyeKind::SadLid },
+        right: SingleEyePose { dx: 0.14, dy: 0.42, scale_x: 1.08, scale_y: 0.68, tilt_deg: 16.0, kind: EyeKind::SadLid },
     }
 }
 
-/// Peaceful closed sleeping curves when paused (static, 0% CPU).
+/// Peaceful curved sleeping eyes when paused (static, 0% CPU).
 pub fn plush_paused_face() -> FaceFrame {
-    let eye = SingleEyePose { dx: 0.0, dy: 0.16, scale_x: 1.08, scale_y: 1.0, kind: EyeKind::SleepArc };
+    let eye = SingleEyePose { dx: 0.0, dy: 0.28, scale_x: 1.16, scale_y: 1.0, tilt_deg: 0.0, kind: EyeKind::SleepArc };
     FaceFrame { left: eye, right: eye }
 }
 
-/// One-shot playful eye expression on mouse hover enter (680ms, cycles 4 OpenBot HOVER_FACES).
+/// One-shot bold playful eye expression on hover enter (920ms, cycles 6 mischievous variants).
 /// Strictly returns neutral `Pill` at `t=0.0` and `t=1.0`.
 pub fn plush_hover_face(t: f32, variant: u64) -> FaceFrame {
     let t = t.clamp(0.0, 1.0);
     if t <= 0.001 || t >= 0.999 { return plush_idle_face(); }
-    match variant % 4 {
+    let n = SingleEyePose::neutral();
+    match variant % 6 {
         0 => {
-            // Playful wink: right eye closes into smiling HappyArc, left eye peeks slightly right.
-            let n = SingleEyePose::neutral();
-            let left_peek = SingleEyePose { dx: 0.25, dy: -0.05, scale_x: 1.02, scale_y: 1.06, kind: EyeKind::Pill };
-            let right_wink = SingleEyePose { dx: 0.08, dy: 0.0, scale_x: 1.08, scale_y: 1.0, kind: EyeKind::HappyArc };
-            if t < 0.18 {
-                let u = ease_io(t / 0.18);
-                FaceFrame { left: eye_lerp(n, left_peek, u), right: SingleEyePose { scale_y: lerp(1.0, 0.18, u), ..n } }
-            } else if t < 0.74 {
+            // Cheeky Wink & Side-Eye: right eye snaps into `<` SquintChevron, left eye peeks wide right-up.
+            let left_peek = SingleEyePose { dx: 0.92, dy: -0.35, scale_x: 1.08, scale_y: 1.24, tilt_deg: -10.0, kind: EyeKind::Pill };
+            let right_wink = SingleEyePose { dx: 0.22, dy: -0.05, scale_x: 1.16, scale_y: 1.10, tilt_deg: 0.0, kind: EyeKind::SquintChevron };
+            if t < 0.16 {
+                let u = ease_back_out(t / 0.16);
+                FaceFrame { left: eye_lerp(n, left_peek, u), right: eye_lerp(n, SingleEyePose { scale_y: 0.16, ..n }, u) }
+            } else if t < 0.78 {
                 FaceFrame { left: left_peek, right: right_wink }
             } else {
-                let u = ease_io((t - 0.74) / 0.26);
-                FaceFrame { left: eye_lerp(left_peek, n, u), right: SingleEyePose { scale_y: lerp(0.18, 1.0, u), ..n } }
+                let u = ease_io((t - 0.78) / 0.22);
+                FaceFrame { left: eye_lerp(left_peek, n, u), right: eye_lerp(SingleEyePose { scale_y: 0.16, ..n }, n, u) }
             }
         }
         1 => {
-            // Curious glance up-left with subtle asymmetry.
-            let n = SingleEyePose::neutral();
-            let gl = SingleEyePose { dx: -0.90, dy: -0.45, scale_x: 1.02, scale_y: 1.06, kind: EyeKind::Pill };
-            let gr = SingleEyePose { dx: -0.82, dy: -0.35, scale_x: 0.98, scale_y: 0.92, kind: EyeKind::Pill };
-            if t < 0.24 {
-                let u = ease_io(t / 0.24);
-                FaceFrame { left: eye_lerp(n, gl, u), right: eye_lerp(n, gr, u) }
-            } else if t < 0.68 {
-                FaceFrame { left: gl, right: gr }
+            // Double-take hard Left -> hard Right dart + quick blink back to center.
+            let left_dart = SingleEyePose { dx: -1.08, dy: -0.30, scale_x: 1.05, scale_y: 1.08, tilt_deg: -10.0, kind: EyeKind::Pill };
+            let right_dart = SingleEyePose { dx: 1.08, dy: -0.25, scale_x: 1.05, scale_y: 1.08, tilt_deg: 10.0, kind: EyeKind::Pill };
+            let blink = SingleEyePose { dx: 0.0, dy: 0.0, scale_x: 1.08, scale_y: 0.10, tilt_deg: 0.0, kind: EyeKind::Pill };
+            if t < 0.14 {
+                let u = ease_back_out(t / 0.14);
+                FaceFrame { left: eye_lerp(n, left_dart, u), right: eye_lerp(n, left_dart, u) }
+            } else if t < 0.36 {
+                FaceFrame { left: left_dart, right: left_dart }
+            } else if t < 0.50 {
+                let u = ease_back_out((t - 0.36) / 0.14);
+                FaceFrame { left: eye_lerp(left_dart, right_dart, u), right: eye_lerp(left_dart, right_dart, u) }
+            } else if t < 0.72 {
+                FaceFrame { left: right_dart, right: right_dart }
+            } else if t < 0.84 {
+                let u = ease_io((t - 0.72) / 0.12);
+                FaceFrame { left: eye_lerp(right_dart, blink, u), right: eye_lerp(right_dart, blink, u) }
             } else {
-                let u = ease_io((t - 0.68) / 0.32);
-                FaceFrame { left: eye_lerp(gl, n, u), right: eye_lerp(gr, n, u) }
+                let u = ease_io((t - 0.84) / 0.16);
+                FaceFrame { left: eye_lerp(blink, n, u), right: eye_lerp(blink, n, u) }
             }
         }
         2 => {
-            // Surprised wide eyes followed by a quick cute blink.
-            let n = SingleEyePose::neutral();
-            let wide = SingleEyePose { dx: 0.0, dy: -0.25, scale_x: 1.12, scale_y: 1.18, kind: EyeKind::Pill };
-            let (l, r) = if t < 0.16 {
-                let u = ease_io(t / 0.16);
-                (eye_lerp(n, wide, u), eye_lerp(n, wide, u))
-            } else if t < 0.56 {
-                (wide, wide)
+            // Big Surprise Pop + quick cute double-blink back to neutral.
+            let wide_l = SingleEyePose { dx: 0.0, dy: -0.62, scale_x: 1.28, scale_y: 1.38, tilt_deg: -12.0, kind: EyeKind::Pill };
+            let wide_r = SingleEyePose { dx: 0.0, dy: -0.62, scale_x: 1.28, scale_y: 1.38, tilt_deg: 12.0, kind: EyeKind::Pill };
+            let blink = SingleEyePose { dx: 0.0, dy: -0.10, scale_x: 1.12, scale_y: 0.10, tilt_deg: 0.0, kind: EyeKind::Pill };
+            if t < 0.14 {
+                let u = ease_back_out(t / 0.14);
+                FaceFrame { left: eye_lerp(n, wide_l, u), right: eye_lerp(n, wide_r, u) }
+            } else if t < 0.52 {
+                FaceFrame { left: wide_l, right: wide_r }
+            } else if t < 0.62 {
+                let u = ease_io((t - 0.52) / 0.10);
+                FaceFrame { left: eye_lerp(wide_l, blink, u), right: eye_lerp(wide_r, blink, u) }
             } else if t < 0.72 {
-                let u = ease_io((t - 0.56) / 0.16);
-                let b = SingleEyePose { dx: 0.0, dy: 0.0, scale_x: 1.02, scale_y: 0.12, kind: EyeKind::Pill };
-                (eye_lerp(wide, b, u), eye_lerp(wide, b, u))
+                let u = ease_io((t - 0.62) / 0.10);
+                FaceFrame { left: eye_lerp(blink, wide_l, u), right: eye_lerp(blink, wide_r, u) }
+            } else if t < 0.84 {
+                let u = ease_io((t - 0.72) / 0.12);
+                FaceFrame { left: eye_lerp(wide_l, blink, u), right: eye_lerp(wide_r, blink, u) }
             } else {
-                let u = ease_io((t - 0.72) / 0.28);
-                let b = SingleEyePose { dx: 0.0, dy: 0.0, scale_x: 1.02, scale_y: 0.12, kind: EyeKind::Pill };
-                (eye_lerp(b, n, u), eye_lerp(b, n, u))
+                let u = ease_io((t - 0.84) / 0.16);
+                FaceFrame { left: eye_lerp(blink, n, u), right: eye_lerp(blink, n, u) }
+            }
+        }
+        3 => {
+            // Big joyful smile arches (^ ^) lifting playfully.
+            let kind = if (0.08..=0.80).contains(&t) { EyeKind::HappyArc } else { EyeKind::Pill };
+            let (sx, sy) = if t < 0.08 {
+                let u = ease_io(t / 0.08);
+                (lerp(1.0, 1.24, u), lerp(1.0, 0.18, u))
+            } else if t > 0.80 {
+                let u = ease_io((t - 0.80) / 0.20);
+                (lerp(1.24, 1.0, u), lerp(0.18, 1.0, u))
+            } else {
+                (1.24, 1.0)
             };
-            FaceFrame { left: l, right: r }
+            let dy = if kind == EyeKind::HappyArc { -0.34 } else { 0.0 };
+            let eye = SingleEyePose { dx: 0.0, dy, scale_x: sx, scale_y: sy, tilt_deg: 0.0, kind };
+            FaceFrame { left: eye, right: eye }
+        }
+        4 => {
+            // Sly plotting side-eye sliding slowly far right, holding, blinking innocent back to center.
+            let sly_l = SingleEyePose { dx: 1.10, dy: 0.22, scale_x: 1.18, scale_y: 0.54, tilt_deg: 10.0, kind: EyeKind::Pill };
+            let sly_r = SingleEyePose { dx: 1.10, dy: 0.22, scale_x: 1.18, scale_y: 0.54, tilt_deg: -10.0, kind: EyeKind::Pill };
+            let blink = SingleEyePose { dx: 0.25, dy: 0.0, scale_x: 1.05, scale_y: 0.10, tilt_deg: 0.0, kind: EyeKind::Pill };
+            if t < 0.28 {
+                let u = ease_io(t / 0.28);
+                FaceFrame { left: eye_lerp(n, sly_l, u), right: eye_lerp(n, sly_r, u) }
+            } else if t < 0.72 {
+                FaceFrame { left: sly_l, right: sly_r }
+            } else if t < 0.84 {
+                let u = ease_io((t - 0.72) / 0.12);
+                FaceFrame { left: eye_lerp(sly_l, blink, u), right: eye_lerp(sly_r, blink, u) }
+            } else {
+                let u = ease_io((t - 0.84) / 0.16);
+                FaceFrame { left: eye_lerp(blink, n, u), right: eye_lerp(blink, n, u) }
+            }
         }
         _ => {
-            // Warm happy smile eyes (^ ^).
-            plush_done_face(t)
+            // Mischievous `> <` scrunch pulling inward, then popping wide open back to neutral.
+            let scrunch_l = SingleEyePose { dx: 0.22, dy: 0.0, scale_x: 1.18, scale_y: 1.12, tilt_deg: 0.0, kind: EyeKind::SquintChevron };
+            let scrunch_r = SingleEyePose { dx: -0.22, dy: 0.0, scale_x: 1.18, scale_y: 1.12, tilt_deg: 0.0, kind: EyeKind::SquintChevron };
+            let pop = SingleEyePose { dx: 0.0, dy: -0.18, scale_x: 1.16, scale_y: 1.22, tilt_deg: 0.0, kind: EyeKind::Pill };
+            if t < 0.14 {
+                let u = ease_io(t / 0.14);
+                FaceFrame { left: eye_lerp(n, SingleEyePose { scale_y: 0.18, ..n }, u), right: eye_lerp(n, SingleEyePose { scale_y: 0.18, ..n }, u) }
+            } else if t < 0.62 {
+                FaceFrame { left: scrunch_l, right: scrunch_r }
+            } else if t < 0.78 {
+                let u = ease_back_out((t - 0.62) / 0.16);
+                FaceFrame { left: eye_lerp(scrunch_l, pop, u), right: eye_lerp(scrunch_r, pop, u) }
+            } else {
+                let u = ease_io((t - 0.78) / 0.22);
+                FaceFrame { left: eye_lerp(pop, n, u), right: eye_lerp(pop, n, u) }
+            }
         }
     }
 }
 
-fn fill_capsule(w: &mut Window, cx: f32, cy: f32, rx: f32, ry: f32, color: Rgba) {
+fn fill_capsule(w: &mut Window, cx: f32, cy: f32, rx: f32, ry: f32, tilt_deg: f32, color: Rgba) {
     let rx = rx.max(0.5);
     let ry = ry.max(0.4);
     let cap_r = rx.min(ry);
     let straight = (ry - cap_r).max(0.0);
+    let rad = tilt_deg.to_radians();
+    let (sn, cs) = rad.sin_cos();
+    let rot = |lx: f32, ly: f32| point(px(cx + lx * cs - ly * sn), px(cy + lx * sn + ly * cs));
     let mut pb = PathBuilder::fill();
     let segs = 10usize;
     for i in 0..=segs {
         let a = std::f32::consts::PI + (i as f32 / segs as f32) * std::f32::consts::PI;
-        let p = point(px(cx + cap_r * a.cos()), px(cy - straight + cap_r * a.sin()));
+        let p = rot(cap_r * a.cos(), -straight + cap_r * a.sin());
         if i == 0 { pb.move_to(p); } else { pb.line_to(p); }
     }
     for i in 0..=segs {
         let a = (i as f32 / segs as f32) * std::f32::consts::PI;
-        pb.line_to(point(px(cx + cap_r * a.cos()), px(cy + straight + cap_r * a.sin())));
+        pb.line_to(rot(cap_r * a.cos(), straight + cap_r * a.sin()));
     }
     pb.close();
+    if let Ok(path) = pb.build() { w.paint_path(path, color); }
+}
+
+fn stroke_chevron(w: &mut Window, cx: f32, cy: f32, half: (f32, f32), stroke_w: f32, point_right: bool, color: Rgba) {
+    let (half_w, half_h) = half;
+    let mut pb = PathBuilder::stroke(px(stroke_w));
+    let (x_back, x_tip) = if point_right { (cx - half_w, cx + half_w) } else { (cx + half_w, cx - half_w) };
+    pb.move_to(point(px(x_back), px(cy - half_h)));
+    pb.line_to(point(px(x_tip), px(cy)));
+    pb.line_to(point(px(x_back), px(cy + half_h)));
     if let Ok(path) = pb.build() { w.paint_path(path, color); }
 }
 
@@ -633,52 +727,59 @@ fn stroke_eye_arc(w: &mut Window, cx: f32, cy: f32, half_w: f32, bend_y: f32, st
 }
 
 fn paint_single_eye(w: &mut Window, base_x: f32, base_y: f32, size_px: f32, pose: SingleEyePose, side_sign: f32) {
-    let shift_x = size_px * 0.058;
-    let shift_y = size_px * 0.055;
+    let shift_x = size_px * 0.105;
+    let shift_y = size_px * 0.095;
     let cx = base_x + pose.dx * shift_x;
     let cy = base_y + pose.dy * shift_y;
-    let rx = (size_px * 0.032 * pose.scale_x).max(0.95);
-    let ry = (size_px * 0.054 * pose.scale_y).max(0.55);
+    let rx = (size_px * 0.036 * pose.scale_x).max(1.05);
+    let ry = (size_px * 0.060 * pose.scale_y).max(0.6);
     let eye_white = rgba_of(250, 251, 253, 1.0);
     let recess = rgba_of(18, 16, 26, 0.24);
     let shadow_dy = (size_px * 0.015).clamp(0.45, 1.4);
 
     match pose.kind {
         EyeKind::Pill => {
-            fill_capsule(w, cx, cy + shadow_dy, rx, ry, recess);
-            fill_capsule(w, cx, cy, rx, ry, eye_white);
+            fill_capsule(w, cx, cy + shadow_dy, rx, ry, pose.tilt_deg, recess);
+            fill_capsule(w, cx, cy, rx, ry, pose.tilt_deg, eye_white);
         }
         EyeKind::HappyArc => {
-            let sw = (size_px * 0.046).clamp(1.25, 2.8);
-            let hw = (size_px * 0.044 * pose.scale_x).max(2.0);
-            let bend = -(size_px * 0.072);
+            let sw = (size_px * 0.050).clamp(1.35, 3.0);
+            let hw = (size_px * 0.050 * pose.scale_x).max(2.2);
+            let bend = -(size_px * 0.095);
             stroke_eye_arc(w, cx, cy + shadow_dy, hw, bend, sw, recess);
             stroke_eye_arc(w, cx, cy, hw, bend, sw, eye_white);
         }
         EyeKind::SleepArc => {
-            let sw = (size_px * 0.042).clamp(1.2, 2.5);
-            let hw = (size_px * 0.046 * pose.scale_x).max(2.0);
-            let bend = size_px * 0.058;
+            let sw = (size_px * 0.044).clamp(1.25, 2.7);
+            let hw = (size_px * 0.050 * pose.scale_x).max(2.2);
+            let bend = size_px * 0.072;
             stroke_eye_arc(w, cx, cy + shadow_dy * 0.8, hw, bend, sw, rgba_of(18, 16, 26, 0.18));
-            stroke_eye_arc(w, cx, cy, hw, bend, sw, rgba_of(250, 251, 253, 0.90));
+            stroke_eye_arc(w, cx, cy, hw, bend, sw, rgba_of(250, 251, 253, 0.92));
+        }
+        EyeKind::SquintChevron => {
+            let sw = (size_px * 0.048).clamp(1.35, 3.0);
+            let hw = (size_px * 0.044 * pose.scale_x).max(2.0);
+            let hh = (size_px * 0.046 * pose.scale_y).max(1.8);
+            let point_right = side_sign < 0.0;
+            stroke_chevron(w, cx, cy + shadow_dy, (hw, hh), sw, point_right, recess);
+            stroke_chevron(w, cx, cy, (hw, hh), sw, point_right, eye_white);
         }
         EyeKind::SadLid => {
-            let sry = (ry * 0.85).max(0.9);
-            fill_capsule(w, cx, cy + shadow_dy, rx, sry, recess);
-            fill_capsule(w, cx, cy, rx, sry, rgba_of(250, 251, 253, 0.94));
-            // Subtle drooped outer brow lid line for unmistakable gentle concern.
-            let sw = (size_px * 0.032).clamp(1.0, 2.0);
+            let sry = (ry * 0.85).max(0.95);
+            fill_capsule(w, cx, cy + shadow_dy, rx, sry, pose.tilt_deg, recess);
+            fill_capsule(w, cx, cy, rx, sry, pose.tilt_deg, rgba_of(250, 251, 253, 0.94));
+            let sw = (size_px * 0.036).clamp(1.1, 2.2);
             let mut pb = PathBuilder::stroke(px(sw));
-            let lx = cx - rx * 1.15;
-            let r_x = cx + rx * 1.15;
-            let y_in = cy - sry * 1.25;
-            let y_out = cy - sry * 0.45;
+            let lx = cx - rx * 1.25;
+            let r_x = cx + rx * 1.25;
+            let y_in = cy - sry * 1.35;
+            let y_out = cy - sry * 0.35;
             if side_sign < 0.0 {
                 pb.move_to(point(px(lx), px(y_out))); pb.line_to(point(px(r_x), px(y_in)));
             } else {
                 pb.move_to(point(px(lx), px(y_in))); pb.line_to(point(px(r_x), px(y_out)));
             }
-            if let Ok(path) = pb.build() { w.paint_path(path, rgba_of(250, 251, 253, 0.82)); }
+            if let Ok(path) = pb.build() { w.paint_path(path, rgba_of(250, 251, 253, 0.85)); }
         }
     }
 }
@@ -727,7 +828,7 @@ pub fn animated_avatar(
             if reduced_motion { return wrap(paint_plush_eyes(plush_idle_face(), eye_y, eye_gap, size_px), 1.0); }
             let eyes = div().absolute().inset_0().with_animation(
                 id_str,
-                Animation::new(Duration::from_millis(3600)).repeat(),
+                Animation::new(Duration::from_millis(3200)).repeat(),
                 move |d, t| d.child(paint_plush_eyes(plush_working_face(t), eye_y, eye_gap, size_px)),
             ).into_any_element();
             wrap(eyes, 1.0)
@@ -736,7 +837,7 @@ pub fn animated_avatar(
             if reduced_motion { return wrap(paint_plush_eyes(plush_relaying_face(0.1), eye_y, eye_gap, size_px), 1.0); }
             let eyes = div().absolute().inset_0().with_animation(
                 id_str,
-                Animation::new(Duration::from_millis(1600)).repeat(),
+                Animation::new(Duration::from_millis(1400)).repeat(),
                 move |d, t| d.child(paint_plush_eyes(plush_relaying_face(t), eye_y, eye_gap, size_px)),
             ).into_any_element();
             wrap(eyes, 1.0)
@@ -745,7 +846,7 @@ pub fn animated_avatar(
             if reduced_motion { return wrap(paint_plush_eyes(plush_waiting_face(0.0), eye_y, eye_gap, size_px), 1.0); }
             let eyes = div().absolute().inset_0().with_animation(
                 id_str,
-                Animation::new(Duration::from_millis(3200)).repeat(),
+                Animation::new(Duration::from_millis(2800)).repeat(),
                 move |d, t| d.child(paint_plush_eyes(plush_waiting_face(t), eye_y, eye_gap, size_px)),
             ).into_any_element();
             wrap(eyes, 1.0)
@@ -754,7 +855,7 @@ pub fn animated_avatar(
             if reduced_motion { return wrap(paint_plush_eyes(plush_done_face(0.4), eye_y, eye_gap, size_px), 1.0); }
             let eyes = div().absolute().inset_0().with_animation(
                 id_str,
-                Animation::new(Duration::from_millis(900)),
+                Animation::new(Duration::from_millis(1050)),
                 move |d, t| d.child(paint_plush_eyes(plush_done_face(t), eye_y, eye_gap, size_px)),
             ).into_any_element();
             wrap(eyes, 1.0)
@@ -766,7 +867,7 @@ pub fn animated_avatar(
                 let h_id = SharedString::from(format!("{id_str}-h-{nonce}"));
                 let eyes = div().absolute().inset_0().with_animation(
                     h_id,
-                    Animation::new(Duration::from_millis(680)),
+                    Animation::new(Duration::from_millis(920)),
                     move |d, t| d.child(paint_plush_eyes(plush_hover_face(t, nonce), eye_y, eye_gap, size_px)),
                 ).into_any_element();
                 return wrap(eyes, 1.0);
@@ -1010,8 +1111,9 @@ mod tests {
     fn plush_eye_expressions_cover_all_moods_and_settle_cleanly() {
         let check = |name: &str, f: FaceFrame| {
             for e in [f.left, f.right] {
-                assert!(e.dx.is_finite() && e.dy.is_finite() && e.dx.abs() <= 1.2 && e.dy.abs() <= 1.2, "{name} offset");
+                assert!(e.dx.is_finite() && e.dy.is_finite() && e.dx.abs() <= 1.5 && e.dy.abs() <= 1.5, "{name} offset");
                 assert!(e.scale_x.is_finite() && e.scale_y.is_finite() && e.scale_x > 0.05 && e.scale_y > 0.05, "{name} scale");
+                assert!(e.tilt_deg.is_finite() && e.tilt_deg.abs() <= 20.0, "{name} tilt");
             }
         };
         check("idle", plush_idle_face());
@@ -1019,24 +1121,32 @@ mod tests {
         check("paused", plush_paused_face());
         assert_eq!(plush_failed_face().left.kind, EyeKind::SadLid);
         assert_eq!(plush_paused_face().left.kind, EyeKind::SleepArc);
+        let mut max_work_dx = 0.0_f32;
         for i in 0..=20 {
             let t = i as f32 / 20.0;
-            check("working", plush_working_face(t));
+            let wf = plush_working_face(t);
+            max_work_dx = max_work_dx.max(wf.left.dx.abs());
+            check("working", wf);
             check("relaying", plush_relaying_face(t));
             check("waiting", plush_waiting_face(t));
             check("done", plush_done_face(t));
-            for v in 0..4 {
+            for v in 0..6 {
                 check("hover", plush_hover_face(t, v));
             }
         }
+        assert!(max_work_dx >= 1.0, "working gaze should sweep boldly");
+        assert_eq!(plush_done_face(0.0), plush_idle_face());
         assert_eq!(plush_done_face(1.0), plush_idle_face());
-        for v in 0..4 {
+        for v in 0..6 {
             assert_eq!(plush_hover_face(0.0, v), plush_idle_face());
             assert_eq!(plush_hover_face(1.0, v), plush_idle_face());
         }
-        // Hover variant 0 must wink (right eye HappyArc, left eye Pill).
+        // Variant 0: cheeky wink with `<` SquintChevron; variant 5: double `> <` scrunch.
         let wink = plush_hover_face(0.45, 0);
         assert_eq!(wink.left.kind, EyeKind::Pill);
-        assert_eq!(wink.right.kind, EyeKind::HappyArc);
+        assert_eq!(wink.right.kind, EyeKind::SquintChevron);
+        let scrunch = plush_hover_face(0.40, 5);
+        assert_eq!(scrunch.left.kind, EyeKind::SquintChevron);
+        assert_eq!(scrunch.right.kind, EyeKind::SquintChevron);
     }
 }

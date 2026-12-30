@@ -240,6 +240,7 @@ fn build_status_card(pal: &Palette, lang: UiLanguage, totals: &DayStats, recent_
             .child(div().font_family(theme::mono_font()).text_size(px(11.5)).text_color(pal.ink_secondary).child(share)))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_bot_card(pulse: &BotPulse, pal: &Palette, lang: UiLanguage, width: f32, reduced_motion: bool, is_waiting: bool, hover_nonce: Option<u64>, cx: &mut Context<AppState>) -> AnyElement {
     let (pill_label, pill_fg, pill_bg) = if pulse.running { (t_en(lang, "运行中", "Running"), pal.sky, pal.sky_tint) }
         else if !pulse.bot.enabled { (t_en(lang, "已暂停", "Paused"), pal.ink_muted, pal.pill_bg) }

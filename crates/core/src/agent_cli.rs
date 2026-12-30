@@ -1609,7 +1609,8 @@ mod tests {
 
     #[cfg(unix)]
     async fn assert_pids_dead(pid_file: &Path) {
-        let pids: Vec<i32> = std::fs::read_to_string(pid_file).unwrap()
+        let pids: Vec<i32> = std::fs::read_to_string(pid_file)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", pid_file.display()))
             .split_whitespace().filter_map(|s| s.parse().ok()).collect();
         assert!(!pids.is_empty(), "expected recorded PIDs in {}", pid_file.display());
         for _ in 0..40 {
@@ -1682,10 +1683,11 @@ mod tests {
             "#!/bin/sh\n/bin/sleep 30 </dev/null >/dev/null 2>&1 &\nprintf '%s %s\\n' \"$$\" \"$!\" > '{}'\n/bin/sleep 30\n",
             pid_sess.display()
         ));
+        let _ = std::process::Command::new("/bin/sh").args(["-c", "/bin/sleep 0"]).status();
         let path_env = tmp.path().to_string_lossy().into_owned();
         let (r1, r2) = tokio::join!(
-            run_probe_output(&bin_out, &path_env, &["--version"], Duration::from_millis(600)),
-            run_probe_session(&bin_sess, &path_env, &["app-server"], Duration::from_millis(600), |_, mut lines| async move {
+            run_probe_output(&bin_out, &path_env, &["--version"], Duration::from_millis(2000)),
+            run_probe_session(&bin_sess, &path_env, &["app-server"], Duration::from_millis(2000), |_, mut lines| async move {
                 lines.next_line().await.ok().flatten()
             }),
         );

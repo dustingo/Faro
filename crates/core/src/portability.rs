@@ -594,8 +594,10 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let db1 = Database::open(dir.path().join("f1.db"))?;
         let now = format_local_sec(local_now());
-        let mut cfg = BotConfig::default();
-        cfg.agent_runtime = Some(crate::config::ResolvedAgentRuntime { cli_id: "claude".into(), command: "/usr/bin/claude".into(), model: "sonnet".into(), env: BTreeMap::new() });
+        let mut cfg = BotConfig {
+            agent_runtime: Some(crate::config::ResolvedAgentRuntime { cli_id: "claude".into(), command: "/usr/bin/claude".into(), model: "sonnet".into(), env: BTreeMap::new() }),
+            ..Default::default()
+        };
         cfg.fallback_runtimes.push(crate::config::ResolvedAgentRuntime {
             cli_id: "codex".into(), command: "/usr/bin/codex".into(), model: "gpt-5".into(),
             env: BTreeMap::from([("OPENAI_API_KEY".into(), "sk-secret-abc".into())]),
