@@ -482,28 +482,6 @@ fn render_rail_node(
     } else {
         None
     };
-    let is_waiting = app.pending_approvals.iter().any(|a| a.child_bot_id == bot.id);
-    let recent_run = app.recent_completions.get(&bot.id).copied();
-    let (av_mood, av_anim_id) = if is_relay_active || matches!(state, "sending" | "receiving") {
-        (ui::AvatarMood::Relaying, SharedString::from(format!("rail-av-relay-{}", bot.id)))
-    } else if is_run {
-        (ui::AvatarMood::Working, SharedString::from(format!("rail-av-work-{}", bot.id)))
-    } else if is_waiting {
-        (ui::AvatarMood::Waiting, SharedString::from(format!("rail-av-wait-{}", bot.id)))
-    } else if state == "done" && pulse.is_some_and(|p| !p.settled) {
-        (ui::AvatarMood::Done, SharedString::from(format!("rail-av-done-{}-{}", bot.id, pulse.map(|p| p.ts).unwrap_or(0))))
-    } else if let Some(rid) = recent_run.filter(|rid| latest.is_some_and(|r| r.id == *rid)) {
-        let ok = latest.is_some_and(|r| r.status == "ok");
-        (if ok { ui::AvatarMood::Done } else { ui::AvatarMood::Failed }, SharedString::from(format!("rail-av-fin-{}-{rid}", bot.id)))
-    } else if cur_attn > 0 || state == "attention" {
-        (ui::AvatarMood::Failed, SharedString::from(format!("rail-av-fail-{}", bot.id)))
-    } else if !bot.enabled {
-        (ui::AvatarMood::Paused, SharedString::from(format!("rail-av-pause-{}", bot.id)))
-    } else {
-        (ui::AvatarMood::Idle, SharedString::from(format!("rail-av-idle-{}", bot.id)))
-    };
-    let hover_key = format!("rail:{}", bot.id);
-    let hover_nonce = app.avatar_hover_bounce.get(&hover_key).copied();
     let avatar_core = if is_collapsed && !child_bots.is_empty() {
         let mut seen_av = HashSet::new();
         let mut av_owned = Vec::new();
@@ -511,16 +489,9 @@ fn render_rail_node(
         let av_refs: Vec<Option<&str>> = av_owned.iter().map(|s| (!s.is_empty()).then_some(s.as_str())).collect();
         ui::avatar_cluster(&av_refs, 38., ring_bg, pal)
     } else {
-        ui::animated_avatar(
-            av_anim_id,
-            (!bot.config.avatar.is_empty()).then_some(bot.config.avatar.as_str()),
-            38., av_mood, pal, app.reduced_motion, hover_nonce,
-        )
+        ui::avatar((!bot.config.avatar.is_empty()).then_some(bot.config.avatar.as_str()), 38.)
     };
-    let hk_ev = hover_key;
-    let avatar_el = div().id(SharedString::from(format!("rail-av-hit-{}", bot.id))).flex_shrink_0()
-        .on_hover(cx.listener(move |this, hovered: &bool, _, cx| this.trigger_avatar_hover(&hk_ev, *hovered, cx)))
-        .child(ui::avatar_badge_overlay(avatar_core, 38., avatar_badge, ring_bg, pal, app.reduced_motion));
+    let avatar_el = ui::avatar_badge_overlay(avatar_core, 38., avatar_badge, ring_bg, pal, app.reduced_motion);
     let role_pill = rail_role_badge(bot, lang);
     let short_time = rail_short_time(latest.map(|r| r.finished_at.as_str()).or(bot.last_run_at.as_deref()));
 

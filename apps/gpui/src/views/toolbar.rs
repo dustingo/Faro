@@ -32,30 +32,13 @@ pub fn render_toolbar(app: &AppState, window: &mut gpui::Window, cx: &mut Contex
     if let Some(b) = &bot {
         let av_bid = b.id.clone();
         let picker_open = app.avatar_picker.as_ref().is_some_and(|p| p.bot_id == b.id);
-        let is_run = app.running_bots.contains(&b.id);
-        let is_relay = app.node_pulse.get(&b.id).is_some_and(|p| matches!(p.phase.as_str(), "sending" | "receiving"))
-            || app.active_relays.values().any(|r| (r.from_bot_id == b.id || r.to_bot_id == b.id) && matches!(r.phase.as_str(), "relaying" | "streaming"));
-        let is_wait = app.pending_approvals.iter().any(|a| a.child_bot_id == b.id);
-        let tb_mood = if is_relay { ui::AvatarMood::Relaying }
-            else if is_run { ui::AvatarMood::Working }
-            else if is_wait { ui::AvatarMood::Waiting }
-            else if !b.enabled { ui::AvatarMood::Paused }
-            else { ui::AvatarMood::Idle };
-        let tb_hk = format!("toolbar:{}", b.id);
-        let tb_nonce = app.avatar_hover_bounce.get(&tb_hk).copied();
-        let tb_hk_ev = tb_hk;
         title_row = title_row.child(ui::with_tooltip(
             div().id("toolbar-bot-avatar").p(px(2.)).rounded(px(10.)).flex().items_center().justify_center()
                 .flex_shrink_0().cursor_pointer().border_1()
                 .border_color(if picker_open { pal.sky } else { theme::clear() })
                 .bg(if picker_open { pal.active_bg } else { theme::clear() })
                 .hover(move |s| s.bg(pal.hover_bg))
-                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| this.trigger_avatar_hover(&tb_hk_ev, *hovered, cx)))
-                .child(ui::animated_avatar(
-                    format!("tb-av-{}", b.id),
-                    (!b.config.avatar.is_empty()).then_some(b.config.avatar.as_str()),
-                    30., tb_mood, &pal, app.reduced_motion, tb_nonce,
-                ))
+                .child(ui::avatar((!b.config.avatar.is_empty()).then_some(b.config.avatar.as_str()), 30.))
                 .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
                     this.context_menu = None;
                     this.dropdown = None;
